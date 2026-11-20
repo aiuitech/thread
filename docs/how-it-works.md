@@ -50,7 +50,7 @@ flowchart LR
 **Watch: how a vector finds its neighbours** (3 minutes). The film draws the cells, shows the neighbour that a
 query misses across a cell border, and shows the fix.
 
-[![A query point between cells. Two cells are scanned, and a neighbour sits just across the border of a third.](img/how-a-vector-finds-its-neighbours.png)](https://www.inseam.io/thread/video/how-a-vector-finds-its-neighbours.mp4)
+[![A query point between cells. Two cells are scanned, and a neighbour sits just across the border of a third.](img/how-a-vector-finds-its-neighbours.png)](https://retween.app/v/hst_myy4f6vcwcqgk2m0)
 
 ### Step 1: route
 
