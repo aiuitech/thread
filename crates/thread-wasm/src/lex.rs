@@ -879,6 +879,42 @@ impl SegmentReader {
         Ok(ranges_value(plan.ranges()))
     }
 
+    /// `docs` section header fields only (for lazy `ensureDocs` when `meta.docs` was omitted).
+    pub fn docs_info(&mut self) -> Result<JsValue, JsValue> {
+        if !self.seg()?.has_docs() {
+            return Ok(JsValue::NULL);
+        }
+        let json = self.with_docs(|d| {
+            Ok(format!(
+                r#"{{"n":{},"hasText":{},"bucketDocs":{},"directoryBytes":{},"textBytes":{},"nbytes":{}}}"#,
+                d.n(),
+                d.has_text(),
+                d.bucket_docs(),
+                d.directory_nbytes(),
+                d.text_nbytes(),
+                d.nbytes()
+            ))
+        })?;
+        Ok(json_parse(&json))
+    }
+
+    /// `keys` section header fields only (for lazy `ensureKeys` when `meta.keys` was omitted).
+    pub fn keys_info(&mut self) -> Result<JsValue, JsValue> {
+        if !self.seg()?.has_keys() {
+            return Ok(JsValue::NULL);
+        }
+        let json = self.with_keys(|k| {
+            Ok(format!(
+                r#"{{"n":{},"bucketKeys":{},"directoryBytes":{},"nbytes":{}}}"#,
+                k.n(),
+                k.bucket_keys(),
+                k.directory_nbytes(),
+                k.nbytes()
+            ))
+        })?;
+        Ok(json_parse(&json))
+    }
+
     /// The segment's counts for the corpus-wide statistics: `[numDocs, totalLen]` (needs the
     /// terms header).
     pub fn stats(&mut self) -> Result<Vec<f64>, JsValue> {

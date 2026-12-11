@@ -416,7 +416,9 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		// Store B caches the whole object into the same cache, then the origin object is deleted.
 		cache.objects.set(`https://t.cache/${KEY}`, obj);
 		await inner.delete(KEY);
-		// Store A reads block 1: fillBlock returns null from origin, so A retries matchWhole and recovers the cached bytes.
-		expect(await a.get(KEY, { offset: B + 5, length: 16 }, { size })).toEqual(obj.slice(B + 5, B + 21));
+		// Store A reads block 1 concurrently from two callers: both must retry matchWhole and recover the cached bytes.
+		const [r1, r2] = await Promise.all([a.get(KEY, { offset: B + 5, length: 16 }, { size }), a.get(KEY, { offset: B + 5, length: 16 }, { size })]);
+		expect(r1).toEqual(obj.slice(B + 5, B + 21));
+		expect(r2).toEqual(obj.slice(B + 5, B + 21));
 	});
 });

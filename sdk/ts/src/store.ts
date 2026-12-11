@@ -1065,13 +1065,19 @@ export class CachedBlobStore implements BlobStore {
 			}),
 		);
 		if (anyBlockHit) this.noteWholeMissed(key);
-		if (missed.length && !wholeTried && !this.wholeMissed.has(key)) {
-			const want = missed.flatMap((i) => pieces.get(i)!);
-			const parts = await this.matchWhole(key, mergeRanges(want), trace);
-			if (parts) {
-				for (const i of missed) got.set(i, sliceRanges(parts, pieces.get(i)!, key).map((b) => copyOut(b)));
-				missed.length = 0;
-			} else this.noteWholeMissed(key);
+		let skippedWhole = false;
+		if (missed.length && !wholeTried) {
+			if (this.wholeMissed.has(key)) {
+				skippedWhole = true;
+			} else {
+				wholeTried = true;
+				const want = missed.flatMap((i) => pieces.get(i)!);
+				const parts = await this.matchWhole(key, mergeRanges(want), trace);
+				if (parts) {
+					for (const i of missed) got.set(i, sliceRanges(parts, pieces.get(i)!, key).map((b) => copyOut(b)));
+					missed.length = 0;
+				} else this.noteWholeMissed(key);
+			}
 		}
 		let absent = false;
 		await Promise.all(
@@ -1088,9 +1094,9 @@ export class CachedBlobStore implements BlobStore {
 			}),
 		);
 		if (absent) {
-			// If we skipped `matchWhole` due to an earlier miss, another store/isolate may have cached the whole
+			// If this call skipped `matchWhole` due to an earlier miss, another store/isolate may have cached the whole
 			// object before the origin object was removed; retry the whole-object cache entry before returning null.
-			if (!wholeTried && this.wholeMissed.has(key)) {
+			if (skippedWhole) {
 				this.wholeMissed.delete(key);
 				const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace);
 				if (parts) return cut(parts, ranges);

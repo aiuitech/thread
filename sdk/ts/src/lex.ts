@@ -198,7 +198,8 @@ export class LexSegment {
 		try {
 			// Prefetch into transient tracking first; only actual headers + directories are promoted to `resident`,
 			// so `trim()` can evict prefetched bodies when `transientBudget` is small (e.g. many small segments).
-			const prefetch = seg.fillBytes > 0 && size <= Math.min(WHOLE_SEG_BYTES, seg.fillBytes) ? size : Math.min(size, seg.fillBytes > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
+			const wholeOk = seg.fillBytes > 0 && seg.transientBudget >= size && size <= Math.min(WHOLE_SEG_BYTES, seg.fillBytes);
+			const prefetch = wholeOk ? size : Math.min(size, seg.fillBytes > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
 			await seg.fetch([{ offset: 0, len: prefetch }], io, trace, false);
 			const o = (await seg.run(() => seg.reader.open(), io, trace, true, true)) as {
 				hasLex: boolean;
@@ -261,8 +262,8 @@ export class LexSegment {
 					termsDirectoryBytes: li?.termsDirectoryBytes ?? 0,
 					termsBytes: li?.termsBytes ?? 0,
 					postingsBytes: li?.postingsBytes ?? 0,
-					docs: seg.hasDocs ? { n: md?.n ?? 0, hasText: Boolean(md?.text), bucketDocs: md?.bucket_docs ?? 128, directoryBytes: 0, textBytes: 0, nbytes: md?.nbytes ?? seg.sections.get("docs")?.len ?? 0 } : null,
-					keys: seg.hasKeys ? { n: mk?.n ?? 0, bucketKeys: mk?.bucket_keys ?? 128, directoryBytes: 0, nbytes: mk?.nbytes ?? seg.sections.get("keys")?.len ?? 0 } : null,
+					docs: seg.hasDocs && md && typeof md.n === "number" ? { n: md.n, hasText: Boolean(md.text), bucketDocs: md.bucket_docs ?? 128, directoryBytes: 0, textBytes: 0, nbytes: md.nbytes ?? seg.sections.get("docs")?.len ?? 0 } : null,
+					keys: seg.hasKeys && mk && typeof mk.n === "number" ? { n: mk.n, bucketKeys: mk.bucket_keys ?? 128, directoryBytes: 0, nbytes: mk.nbytes ?? seg.sections.get("keys")?.len ?? 0 } : null,
 				};
 				seg.docsReady = !seg.hasDocs;
 				seg.keysReady = !seg.hasKeys;
@@ -323,11 +324,14 @@ export class LexSegment {
 			// Prefetch up to WHOLE_DOCS_BYTES (128 KiB) starting at `docs` offset so header, directory and
 			// initial buckets arrive in one round trip; bytes past header+dir are tracked as transient.
 			// Pending reads stay scoped to the calling request so an abandoned speculative read cannot hang later callers.
-			const prefetchLen = this.fillBytes > 0 ? Math.min(sec.len, Math.max(r.len, WHOLE_DOCS_BYTES)) : r.len;
+			const prefetchLen = this.fillBytes > 0 && this.transientBudget > 0 ? Math.min(sec.len, Math.max(r.len, WHOLE_DOCS_BYTES)) : r.len;
 			if (prefetchLen > r.len) {
 				await this.fetch([{ offset: r.offset, len: prefetchLen }], io, trace, true, r.offset + r.len);
 			} else {
 				await this.fetch([r], io, trace, true);
+			}
+			if (this.info && !this.info.docs) {
+				this.info.docs = (await this.run(() => this.reader.docs_info(), io, trace, true)) as LexSegmentInfo["docs"];
 			}
 		}
 		this.docsReady = true;
@@ -338,9 +342,12 @@ export class LexSegment {
 		if (this.keysReady || !this.hasKeys) return;
 		const sec = this.sections.get("keys");
 		if (sec && sec.len) {
-			const prefetch = Math.min(sec.len, this.fillBytes > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
+			const prefetch = Math.min(sec.len, this.fillBytes > 0 && this.transientBudget > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
 			const resEnd = sec.offset + Math.min(sec.len, 64);
 			await this.fetch([{ offset: sec.offset, len: prefetch }], io, trace, true, resEnd);
+			if (this.info && !this.info.keys) {
+				this.info.keys = (await this.run(() => this.reader.keys_info(), io, trace, true)) as LexSegmentInfo["keys"];
+			}
 		}
 		this.keysReady = true;
 	}
@@ -743,17 +750,15 @@ export class LexIndex {
 		};
 		const runPass = async (reqs: { want: number[]; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[] }> }[]) => {
 			if (!reqs.length) return;
-			const settled = await Promise.allSettled(reqs.map((r) => r.p));
-			// Assemble newest segment first so the newest live copy always wins; only propagate a segment's error
-			// if at least one id it was queried for is still unresolved by every newer segment.
+			// All candidate segment reads are already in flight in parallel. Suppress unhandled rejections from older
+			// segments in case newer segments resolve every id (or fail first) and we stop early.
+			for (const req of reqs) req.p.catch(() => {});
+			// Await newest-first so a definitive result or error from a newer segment returns immediately without
+			// waiting for pending or failed reads on older segments.
 			for (let k = reqs.length - 1; k >= 0; k--) {
-				const s = settled[k];
 				const req = reqs[k];
-				if (s.status === "rejected") {
-					if (req.want.some((id) => !out.has(id))) throw s.reason;
-					continue;
-				}
-				const r = s.value;
+				if (!req.want.some((id) => !out.has(id))) continue;
+				const r = await req.p;
 				for (let j = 0; j < r.got.length; j++) {
 					const g = r.got[j];
 					const id = r.want[j];
@@ -813,15 +818,13 @@ export class LexIndex {
 				})(),
 			});
 		}
-		const settled = await Promise.allSettled(reqs.map((r) => r.p));
+		for (const req of reqs) req.p.catch(() => {});
 		const decided = new Set<string>();
+		// Await newest-first while all reads run in parallel: stop as soon as every key is decided, and surface a
+		// newer segment's error immediately without waiting for pending older reads.
 		for (let i = reqs.length - 1; i >= 0; i--) {
-			const s = settled[i];
-			if (s.status === "rejected") {
-				if (unique.some((key) => !decided.has(key))) throw s.reason;
-				continue;
-			}
-			const got = s.value;
+			if (decided.size === unique.length) break;
+			const got = await reqs[i].p;
 			const ref = reqs[i].ref;
 			for (let j = 0; j < unique.length; j++) {
 				const key = unique[j];

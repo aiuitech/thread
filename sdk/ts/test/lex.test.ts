@@ -659,4 +659,42 @@ describe("LexSegment paging", () => {
 		reader.close();
 		ix.close();
 	});
+
+	it("newest-segment error surfaces immediately without waiting for a pending older read", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "ne", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		await ix.upsert({ keys: ["old"], texts: ["old text"], metas: ["m-old"] });
+		await ix.upsert({ keys: ["new"], texts: ["new text"], metas: ["m-new"], replace: false });
+		const [oldKey, newKey] = ix.segments.map((s) => s.key);
+		ix.close();
+
+		const reader = await thread.open({ store, cache: false, refreshInterval: 0, lexTransientBytes: 0 });
+		await reader.search({ text: "new", topK: 5 });
+		const origGet = store.get.bind(store);
+		const origGetRanges = store.getRanges.bind(store);
+		let releaseOld!: () => void;
+		const oldPending = new Promise<void>((res) => (releaseOld = res));
+		store.get = async (key, range, opts) => {
+			if (key === oldKey) {
+				await oldPending;
+				return origGet(key, range, opts);
+			}
+			if (key === newKey) throw new Error("newest segment failed");
+			return origGet(key, range, opts);
+		};
+		store.getRanges = async (key, ranges, opts) => {
+			if (key === oldKey) {
+				await oldPending;
+				return origGetRanges(key, ranges, opts);
+			}
+			if (key === newKey) throw new Error("newest segment failed");
+			return origGetRanges(key, ranges, opts);
+		};
+		// Must reject immediately with newest segment's error even while oldKey's read is still pending.
+		await expect(reader.resolveKeys(["new"])).rejects.toThrow("newest segment failed");
+		await expect(reader.docs([1])).rejects.toThrow("newest segment failed");
+		releaseOld();
+		reader.close();
+	});
 });

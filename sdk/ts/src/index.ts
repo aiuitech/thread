@@ -401,9 +401,7 @@ export class ThreadIndex {
 	private readonly unsubscribe: () => void;
 	/** Lexical segment readers by key (wasm objects of `epoch`), shared across revisions with refcount protection. */
 	private segCache = new Map<string, SegSlot>();
-	private segLoading = new Map<string, Promise<SegSlot>>();
 	private lex: LexSlot | null = null;
-	private lexLoading: { rev: RevState; p: Promise<LexSlot> } | null = null;
 	/**
 	 * The warm-pack prefix layer in front of the store (`OpenOptions.warmPack` without an in-process cache that holds
 	 * the prefixes itself), else null.
@@ -440,10 +438,8 @@ export class ThreadIndex {
 			this.coldPromise = null;
 			for (const v of this.segCache.values()) v.dropped = true;
 			this.segCache.clear();
-			this.segLoading.clear();
 			if (this.lex) this.lex.dropped = true;
 			this.lex = null;
-			this.lexLoading = null;
 		});
 	}
 
@@ -687,7 +683,7 @@ export class ThreadIndex {
 			pre = { ...b, users: 0, dropped: false };
 		}
 		const total = next.deltas.reduce((a, d) => a + d.bytes, 0);
-		if (total <= this.deltaBudget) await Promise.all(next.deltas.filter((d) => !this.deltaCache.has(d.key)).map((d) => this.getDelta(d, newTrace(), next).catch(() => {})));
+		if (total <= this.deltaBudget) await Promise.all(next.deltas.filter((d) => !this.deltaCache.has(d.key)).map((d) => this.getDelta(d, newTrace(), next, true).catch(() => {})));
 		if (this.closed) {
 			if (pre && pre.epoch === this.thread.epoch) freeBase(pre);
 			return;
@@ -706,7 +702,6 @@ export class ThreadIndex {
 			this.dropSeg(v);
 		}
 		this.dropLex();
-		this.lexLoading = null;
 		if (this.base && this.base.key !== next.baseKey) this.dropBase();
 		if (this.cold && this.cold.key !== coldKeyOf(next)) this.dropCold();
 		if (pre) {
@@ -1249,86 +1244,93 @@ export class ThreadIndex {
 		}
 	}
 
-	/** Acquires a refcounted `LexSlot` for `rev` (segments opened on first use and cached by key). */
-	private acquireLex(rev: RevState = this.revState): Promise<LexSlot> {
+	/** Acquires a refcounted `LexSlot` for `rev` (segments opened on first use with bounded concurrency and cached by key). */
+	private async acquireLex(rev: RevState = this.revState): Promise<LexSlot> {
 		const cfg = resolveLexConfig(rev.manifest);
 		if (!cfg) throw new ThreadError("this generation has no lexical index (index.configureLexical first)", 400);
-		const borrow = (slot: LexSlot): LexSlot => {
-			slot.users++;
-			for (const s of slot.segs) s.users++;
-			return slot;
-		};
-		if (this.lex && !this.lex.dropped && this.lex.rev === rev.rev && this.lex.gen === rev.gen && this.lex.epoch === this.thread.epoch) {
-			return Promise.resolve(borrow(this.lex));
-		}
-		if (this.lexLoading && this.lexLoading.rev === rev) return this.lexLoading.p.then(borrow);
 		const epoch = this.thread.epoch;
-		const p = (async () => {
-			const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
-			const held: SegSlot[] = [];
-			let pairs: { ref: SegmentRef; slot: SegSlot }[];
-			try {
-				pairs = await Promise.all(
-					rev.segments.map(async (ref) => {
-						const cached = this.segCache.get(ref.key);
-						if (cached && cached.epoch === epoch && !cached.dropped) {
-							cached.users++;
-							held.push(cached);
-							return { ref, slot: cached };
-						}
-						let loading = this.segLoading.get(ref.key);
-						if (!loading) {
-							loading = LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true }).then((seg) => {
-								const slot: SegSlot = { seg, epoch, users: 0, dropped: false };
-								const currentKeys = new Set(this.revState.segments.map((s) => s.key));
-								if (epoch === this.thread.epoch && !this.closed && currentKeys.has(ref.key)) this.segCache.set(ref.key, slot);
-								else slot.dropped = true;
-								return slot;
-							});
-							this.segLoading.set(ref.key, loading);
-							loading.finally(() => this.segLoading.get(ref.key) === loading && this.segLoading.delete(ref.key)).catch(() => {});
-						}
-						const slot = await loading;
-						slot.users++;
-						held.push(slot);
-						return { ref, slot };
-					}),
-				);
-			} catch (e) {
-				for (const s of held) this.releaseSeg(s);
-				throw e;
-			}
-			const segSlots = pairs.map((o) => o.slot);
-			const index = new LexIndex(
-				W,
-				cfg,
-				pairs.map((o) => ({ ref: o.ref, seg: o.slot.seg })),
-				rev.tomb,
-			);
-			const lexSlot: LexSlot = { rev: rev.rev, gen: rev.gen, index, segs: segSlots, epoch, users: 0, dropped: false };
-			if (epoch === this.thread.epoch && !this.closed && this.revState === rev) {
-				this.dropLex();
-				this.lex = lexSlot;
-			} else {
-				lexSlot.dropped = true;
-			}
-			return lexSlot;
-		})();
-		// Release the build-time segment holds after all synchronous `.then(borrow)` reactions have acquired their own.
-		p.then(
-			(slot) =>
-				queueMicrotask(() => {
-					for (const s of slot.segs) this.releaseSeg(s);
-				}),
-			() => {},
-		);
-		if (this.revState === rev) {
-			this.lexLoading = { rev, p };
-			p.finally(() => {
-				if (this.lexLoading?.p === p) this.lexLoading = null;
-			}).catch(() => {});
+		if (this.lex && !this.lex.dropped && this.lex.rev === rev.rev && this.lex.gen === rev.gen && this.lex.epoch === epoch) {
+			this.lex.users++;
+			for (const s of this.lex.segs) s.users++;
+			return this.lex;
 		}
-		return p.then(borrow);
+		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+		const out: ({ ref: SegmentRef; slot: SegSlot } | null)[] = new Array(rev.segments.length).fill(null);
+		const toOpen: number[] = [];
+		const held: SegSlot[] = [];
+		for (let i = 0; i < rev.segments.length; i++) {
+			const ref = rev.segments[i];
+			const cached = this.segCache.get(ref.key);
+			if (cached && cached.epoch === epoch && !cached.dropped) {
+				cached.users++;
+				held.push(cached);
+				out[i] = { ref, slot: cached };
+			} else {
+				toOpen.push(i);
+			}
+		}
+		// Bound concurrent cold segment opens so opening hundreds of segments does not spike Wasm memory before
+		// each segment trims, and keep pending opens request-scoped so an abandoned request cannot hang later callers.
+		let aborted = false;
+		let cursor = 0;
+		const openOne = async (idx: number) => {
+			const ref = rev.segments[idx];
+			const seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true });
+			if (aborted) {
+				if (epoch === this.thread.epoch) seg.free();
+				return;
+			}
+			const existing = this.segCache.get(ref.key);
+			if (existing && existing.epoch === epoch && !existing.dropped) {
+				if (epoch === this.thread.epoch) seg.free();
+				existing.users++;
+				held.push(existing);
+				out[idx] = { ref, slot: existing };
+				return;
+			}
+			// Acquire the caller's reference (`users: 1`) BEFORE publishing so a concurrent `useRevision` / `close`
+			// cannot free the segment before this caller finishes using it.
+			const slot: SegSlot = { seg, epoch, users: 1, dropped: false };
+			const currentKeys = new Set(this.revState.segments.map((s) => s.key));
+			if (epoch === this.thread.epoch && !this.closed && currentKeys.has(ref.key)) this.segCache.set(ref.key, slot);
+			else slot.dropped = true;
+			held.push(slot);
+			out[idx] = { ref, slot };
+		};
+		try {
+			const workers = Math.min(16, toOpen.length);
+			await Promise.all(
+				Array.from({ length: workers }, async () => {
+					while (!aborted) {
+						const pos = cursor++;
+						if (pos >= toOpen.length) break;
+						await openOne(toOpen[pos]);
+					}
+				}),
+			);
+		} catch (e) {
+			aborted = true;
+			for (const s of held) this.releaseSeg(s);
+			held.length = 0;
+			throw e;
+		}
+		const pairs = out as { ref: SegmentRef; slot: SegSlot }[];
+		const segSlots = pairs.map((o) => o.slot);
+		const index = new LexIndex(
+			W,
+			cfg,
+			pairs.map((o) => ({ ref: o.ref, seg: o.slot.seg })),
+			rev.tomb,
+		);
+		// Acquire the caller's reference (`users: 1`) BEFORE publishing to `this.lex`.
+		const lexSlot: LexSlot = { rev: rev.rev, gen: rev.gen, index, segs: segSlots, epoch, users: 1, dropped: false };
+		if (epoch === this.thread.epoch && !this.closed && this.revState === rev) {
+			this.dropLex();
+			this.lex = lexSlot;
+		} else {
+			lexSlot.dropped = true;
+		}
+		return lexSlot;
 	}
 
 	/** Searches for the nearest neighbours of `vector` (any norm; it is normalized). */
@@ -1465,15 +1467,19 @@ export class ThreadIndex {
 		};
 	}
 
-	private async getDelta(ref: DeltaRef, trace: BlobTrace, rev: RevState = this.revState): Promise<Uint8Array> {
+	private async getDelta(ref: DeltaRef, trace: BlobTrace, rev: RevState = this.revState, forceCache = false): Promise<Uint8Array> {
 		const hit = this.deltaCache.get(ref.key);
 		if (hit) return hit;
 		const p = this.store.get(ref.key, undefined, { trace }).then((b) => {
 			if (!b) throw new ThreadError(`missing delta segment ${ref.key}`, 404);
 			return b;
 		});
-		const total = rev.deltas.reduce((a, d) => a + d.bytes, 0);
-		if (total <= this.deltaBudget) {
+		// Only cache deltas referenced by the active revision (or an incoming revision being pre-warmed by useRevision)
+		// within that revision's budget, so a pinned query on a superseded revision never pollutes the live cache.
+		const target = forceCache ? rev : this.revState;
+		const listed = forceCache || (rev === this.revState && target.deltas.some((d) => d.key === ref.key));
+		const total = target.deltas.reduce((a, d) => a + d.bytes, 0);
+		if (listed && total <= this.deltaBudget) {
 			this.deltaCache.set(ref.key, p);
 			p.catch(() => this.deltaCache.get(ref.key) === p && this.deltaCache.delete(ref.key));
 		}
