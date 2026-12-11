@@ -40,12 +40,17 @@ response's `stats.params` shows the values used and where each came from (`query
    then read only the scan prefix of each probed slab: a `Range: bytes=0-(scanLen-1)` match against the Cache API
    copy (it answers 206 from a cached full object). On a cache miss the Worker GETs the whole object from R2,
    caches it in the background, and keeps the rerank records of that slab's local winners in memory. Each prefix
-   is scanned for the top `T = max(k, rerank)`: format 3 with `thread.scan_pq(prefix, table, q, T)`, where
-   `table = PqTable.from_codebook(q, codebook)` is built once per query (192 x 256 dot products) and freed when
-   the query ends; format 2 with `thread.scan`. Reads are issued as a sliding window of 12 in flight per query
-   (`QUERY_INFLIGHT`). Cache API reads are not held to the Workers limit of 6 open connections (measured in
-   `data/bench-latency.txt`); R2 reads are retried once if the runtime cancels them for the connection limit.
-   With an attribute filter (`filter=` JSON, [filtering.md](filtering.md)) the scan tests each candidate's attrs
+   is scanned for the top `T = max(k, rerank)` with a running global `min_score` floor (`TopK::with_floor`, kept one
+   ULP below the `T`-th distinct candidate score across completed slabs so later slabs reject dominated entries before
+   touching the heap): format 3 with `thread.scan_pq(prefix, table, q, T, minScore)`, where
+   `table = PqTable.from_codebook(q, codebook)` is built once per query (192 x 256 SIMD128 dot products) and freed when
+   the query ends; format 2 with `thread.scan` using a quantized `i16` query (`PreparedQueryI4`, `i32x4_dot_i16x8` on
+   wasm32 SIMD128); deltas with `thread.scan_delta` (`PreparedQueryI8`). Reads are issued as a sliding window of 12 in
+   flight per query (`QUERY_INFLIGHT`). Cache API reads are not held to the Workers limit of 6 open connections
+   (measured in `data/bench-latency.txt`); R2 reads are retried once if the runtime cancels them for the connection
+   limit. Tombstone sets are kept as sorted `Uint32Array` slices (`buildTombState` materializes `maxRev` lazily only
+   after 256 point lookups, avoiding open-time allocation). With an attribute filter (`filter=` JSON,
+   [filtering.md](filtering.md)) the scan tests each candidate's attrs
    word (in the entry table, inside the prefix) before it can enter the heap, and once the first `nprobe` slabs
    are scanned the query keeps scanning cells in routing order, in batches, until `T` candidates match or
    `maxNprobe` (default 4 x nprobe) cells were scanned.

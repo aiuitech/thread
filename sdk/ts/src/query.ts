@@ -18,7 +18,7 @@ import type { ColdRouting, ColdStat } from "./cold.js";
 import { PackedBlobStore } from "./pack.js";
 import { WarmPrefixStore } from "./warm.js";
 import { CachedBlobStore } from "./store.js";
-import { concatBytes, deltaEntry, keys, NO_TOMBSTONES, parseDeltaHeader, tombForDelta, parseHits, parseSlabHeader, slabCentroid, slabEntry, slabRevOf, tombFor, ThreadError, type DeltaRef, type Manifest, type SegmentRef, type SlabRow, type TombState, type IndexFiles, type RoutingElem } from "./wire.js";
+import { deltaEntry, keys, NO_TOMBSTONES, parseDeltaHeader, tombForDelta, parseHits, parseSlabHeader, slabCentroid, SLAB_ENTRY_BYTES, slabRevOf, tombFor, ThreadError, type DeltaRef, type Manifest, type SegmentRef, type SlabRow, type TombState, type IndexFiles, type RoutingElem } from "./wire.js";
 
 export interface QueryOptions {
 	/** Results to return (default 10). */
@@ -327,7 +327,22 @@ export function safeFree(o: { free(): void }): void {
 	}
 }
 
+const f32Buf = new ArrayBuffer(4);
+const f32View = new Float32Array(f32Buf);
+const u32View = new Uint32Array(f32Buf);
+/** Greatest f32 strictly less than `x` (1 ULP down) so `s > floor` keeps ties `s == x` for deterministic id tie-breaking. */
+function nextDownF32(x: number): number {
+	if (!Number.isFinite(x)) return -Infinity;
+	f32View[0] = x;
+	const bits = u32View[0];
+	if (bits === 0 || bits === 0x80000000) u32View[0] = 0x80000001;
+	else if (bits < 0x80000000) u32View[0] = bits - 1;
+	else u32View[0] = bits + 1;
+	return f32View[0];
+}
+
 interface Cand {
+	id: number;
 	cell: number;
 	idx: number;
 	score: number;
@@ -445,9 +460,22 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 	const tRoute = nowMs();
 	const trRoute = snapTrace(trace);
 
-	const packed: Uint8Array[] = [];
 	/** Best scan-tier copy per id (the rule thread.merge applies), remembering where it lives. */
 	const cand = new Map<number, Cand>();
+	/** Running global floor (1 ULP below the T-th best distinct score seen so far): skips hopeless candidates in later slabs. */
+	let globalFloor = -Infinity;
+	let candUpdatesSinceFloor = 0;
+	const updateGlobalFloor = () => {
+		if (cand.size < T) return;
+		const scores = new Float32Array(cand.size);
+		let idx = 0;
+		for (const c of cand.values()) scores[idx++] = c.score;
+		scores.sort();
+		const kth = scores[scores.length - T];
+		const floor = nextDownF32(kth);
+		if (floor > globalFloor) globalFloor = floor;
+		candUpdatesSinceFloor = 0;
+	};
 	/** Rerank records of local winners from slabs that were read whole: `${cell}:${idx}`. */
 	const local = new Map<string, Uint8Array>();
 	const slabInfo = new Map<number, SlabInfo>();
@@ -577,33 +605,46 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 			// scanStats receives [entries scanned, tombstoned skipped, filtered out, pushed into the heap].
 			const tombs = tomb ? tombFor(tomb, slabRev) : NO_TOMBSTONES;
 			const scanStats = new Uint32Array(4);
+			const floor = globalFloor;
 			let hits: Uint8Array;
 			if (hdr.version === 3) {
 				if (!table) throw new ThreadError(`slab ${cell} is v3 but ${gen} has no PQ codebook`);
-				hits = kern.time("scan", () => w.scan_pq(prefix, table, q, T, tombs, filterWords, scanStats));
-			} else hits = kern.time("scan", () => w.scan(prefix, q, T, tombs, filterWords, scanStats));
+				hits = kern.time("scan", () => w.scan_pq(prefix, table, q, T, tombs, filterWords, scanStats, floor));
+			} else hits = kern.time("scan", () => w.scan(prefix, q, T, tombs, filterWords, scanStats, floor));
 			tombDropped += scanStats[1];
 			filterDropped += scanStats[2];
 			pushed += scanStats[3];
 			versions.add(hdr.version);
 			scanned += hdr.count;
-			packed.push(hits);
 			const rerankable = doRerank && hdr.version >= 2;
 			if (rerankable) {
 				if (hdr.recLen !== 4 + dim) throw new ThreadError(`slab ${cell}: rerank record length ${hdr.recLen} != ${4 + dim}`);
 				slabInfo.set(cell, { centroid: slabCentroid(prefix, hdr), rerankOff: hdr.rerankOff, recLen: hdr.recLen, payloadOff: hdr.payloadOff, key });
 			}
-			for (const h of parseHits(hits)) {
-				const prev = cand.get(h.id);
-				if (prev && h.score <= prev.score) continue;
-				const e = slabEntry(prefix, hdr, h.idx);
-				const payload = full && o.returnPayload ? full.slice(hdr.payloadOff + e.payloadOff, hdr.payloadOff + e.payloadOff + e.payloadLen) : null;
-				cand.set(h.id, { cell, idx: h.idx, score: h.score, attrs: e.attrs, payloadOff: e.payloadOff, payloadLen: e.payloadLen, payload });
+			const hdv = new DataView(hits.buffer, hits.byteOffset, hits.byteLength);
+			const nHits = hits.byteLength >= 4 ? hdv.getUint32(0, true) : 0;
+			const pdv = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+			for (let hi = 0; hi < nHits; hi++) {
+				const ho = 4 + hi * 12;
+				const id = hdv.getUint32(ho, true);
+				const score = hdv.getFloat32(ho + 4, true);
+				const idx = hdv.getUint32(ho + 8, true);
+				const prev = cand.get(id);
+				if (prev && score <= prev.score) continue;
+				const eo = hdr.entriesOff + idx * SLAB_ENTRY_BYTES;
+				if (idx >= hdr.count || prefix.byteLength < eo + SLAB_ENTRY_BYTES) throw new ThreadError(`slab entry ${idx} out of range`);
+				const payloadOff = pdv.getUint32(eo + 4, true);
+				const payloadLen = pdv.getUint32(eo + 8, true);
+				const attrs = pdv.getUint32(eo + 12, true);
+				const payload = full && o.returnPayload ? full.slice(hdr.payloadOff + payloadOff, hdr.payloadOff + payloadOff + payloadLen) : null;
+				cand.set(id, { id, cell, idx, score, attrs, payloadOff, payloadLen, payload });
+				candUpdatesSinceFloor++;
 				if (rerankable && full) {
-					const off = hdr.rerankOff + h.idx * hdr.recLen;
-					local.set(`${cell}:${h.idx}`, full.slice(off, off + hdr.recLen));
+					const off = hdr.rerankOff + idx * hdr.recLen;
+					local.set(`${cell}:${idx}`, full.slice(off, off + hdr.recLen));
 				}
 			}
+			if (cand.size >= T && (globalFloor === -Infinity || candUpdatesSinceFloor >= Math.max(8, T >> 2))) updateGlobalFloor();
 			if (!rerankable) return;
 			slabsDone++;
 			// Speculate once only a few slabs of the last batch are left: an unfiltered query has one batch; a filtered
@@ -654,28 +695,29 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 		}),
 	);
 
-	let merged: ReturnType<typeof parseHits>;
+	let merged: Cand[];
 	let slabResults: { id: number; score: number }[];
 	let rerankSlabs = 0;
 	let tPhase1: number;
 	let trPhase1: BlobTrace;
 	try {
 		await Promise.all([slabPhase, deltaPhase]);
-		const all = concatBytes(packed);
-		packed.length = 0;
-		merged = kern.time("merge", () => (all.byteLength === 0 ? [] : parseHits(w.merge(all, T))));
+		merged = kern.time("merge", () => {
+			if (cand.size === 0) return [];
+			const arr = [...cand.values()];
+			arr.sort((a, b) => b.score - a.score || a.id - b.id);
+			return arr.length > T ? arr.slice(0, T) : arr;
+		});
 		tPhase1 = nowMs();
 		trPhase1 = snapTrace(trace);
 
 		// Phase 2: re-score the global top-T with the int8 tier, one multi-range read per slab with winners.
 		if (doRerank && (versions.has(2) || versions.has(3))) {
 			const byCell = new Map<number, { id: number; idx: number }[]>();
-			for (const h of merged) {
-				const c = cand.get(h.id);
-				if (!c) throw new ThreadError(`merge returned unknown id ${h.id}`);
+			for (const c of merged) {
 				let list = byCell.get(c.cell);
 				if (!list) byCell.set(c.cell, (list = []));
-				list.push({ id: h.id, idx: c.idx });
+				list.push({ id: c.id, idx: c.idx });
 			}
 			rerankSlabs = byCell.size;
 			const rescored: { id: number; score: number }[] = [];

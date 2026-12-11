@@ -4,7 +4,7 @@
 
 use crate::error::{rd_f32, FormatError};
 use crate::filter::AttrFilter;
-use crate::math::{dot, dot_f32_i4, dot_f32_i8};
+use crate::math::{dot, dot_f32_i8, PreparedQueryI4, PreparedQueryI8};
 use crate::pq::{adc, QueryTable};
 use crate::quant::score_sq8;
 use crate::slab::{rerank_record_len, SlabView};
@@ -73,8 +73,9 @@ pub fn scan_slab(slab: &SlabView<'_>, q: &[f32], topk: &mut TopK, skip: Option<&
     if slab.is_v2() {
         let nb = slab.dim / 2;
         let codes = slab.codes4_section();
+        let pq4 = PreparedQueryI4::new(q);
         for i in 0..slab.count {
-            let s = qc + slab.scale4(i) * dot_f32_i4(q, &codes[i * nb..(i + 1) * nb]);
+            let s = qc + slab.scale4(i) * pq4.dot_i4(&codes[i * nb..(i + 1) * nb]);
             offer(topk, skip, filter, &mut st, slab.id(i), || slab.attrs(i), s, i as u32);
         }
     } else {
@@ -128,12 +129,13 @@ pub fn scan_delta(delta: &crate::delta::DeltaView<'_>, q: &[f32], qc: &[f32], to
         return Err(FormatError::Inconsistent("query dim != delta dim"));
     }
     let mut st = ScanStats { scanned: delta.count, ..ScanStats::default() };
+    let pq8 = PreparedQueryI8::new(q);
     for i in 0..delta.count {
         let cell = delta.cell(i) as usize;
         let Some(&qcc) = qc.get(cell) else {
             return Err(FormatError::Inconsistent("delta entry cell >= qc length"));
         };
-        let s = score_sq8(q, delta.code8(i), delta.scale8(i), qcc);
+        let s = qcc + delta.scale8(i) * pq8.dot_i8(delta.code8(i));
         offer(topk, skip, filter, &mut st, delta.id(i), || delta.attrs(i), s, i as u32);
     }
     Ok(st)

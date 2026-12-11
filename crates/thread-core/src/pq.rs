@@ -255,6 +255,29 @@ impl QueryTable {
             let ct = &cb.ct[j * sub * PQ_KS..(j + 1) * sub * PQ_KS];
             for (d, &qd) in qs.iter().enumerate() {
                 let row: &[f32; PQ_KS] = ct[d * PQ_KS..(d + 1) * PQ_KS].try_into().unwrap();
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    use core::arch::wasm32::*;
+                    let qv = f32x4_splat(qd);
+                    let pt = t.as_mut_ptr();
+                    let pr = row.as_ptr();
+                    let mut c = 0usize;
+                    while c < PQ_KS {
+                        unsafe {
+                            let t0 = v128_load(pt.add(c) as *const v128);
+                            let t1 = v128_load(pt.add(c + 4) as *const v128);
+                            let t2 = v128_load(pt.add(c + 8) as *const v128);
+                            let t3 = v128_load(pt.add(c + 12) as *const v128);
+                            v128_store(pt.add(c) as *mut v128, f32x4_add(t0, f32x4_mul(qv, v128_load(pr.add(c) as *const v128))));
+                            v128_store(pt.add(c + 4) as *mut v128, f32x4_add(t1, f32x4_mul(qv, v128_load(pr.add(c + 4) as *const v128))));
+                            v128_store(pt.add(c + 8) as *mut v128, f32x4_add(t2, f32x4_mul(qv, v128_load(pr.add(c + 8) as *const v128))));
+                            v128_store(pt.add(c + 12) as *mut v128, f32x4_add(t3, f32x4_mul(qv, v128_load(pr.add(c + 12) as *const v128))));
+                        }
+                        c += 16;
+                    }
+                    continue;
+                }
+                #[allow(unreachable_code)]
                 for c in 0..PQ_KS {
                     t[c] += qd * row[c];
                 }

@@ -610,15 +610,49 @@ export const hidesDense = (s: { scope?: TombScope }): boolean => s.scope !== "le
 /** Whether a set applies to the lexical side (segments: postings, docs, keys). */
 export const hidesLexical = (s: { scope?: TombScope }): boolean => s.scope !== "dense";
 
+/** Sorted binary search in a `Uint32Array`. */
+function hasSortedU32(arr: Uint32Array, id: number): boolean {
+	let lo = 0;
+	let hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		const v = arr[mid];
+		if (v === id) return true;
+		if (v < id) lo = mid + 1;
+		else hi = mid;
+	}
+	return false;
+}
+
 export function buildTombState(sets: TombSet[]): TombState {
-	const maxRev = new Map<number, number>();
 	let total = 0;
+	const lexSets: TombSet[] = [];
 	for (const s of sets) {
 		total += s.ids.length;
-		if (!hidesLexical(s)) continue;
-		for (const id of s.ids) if ((maxRev.get(id) ?? -1) < s.rev) maxRev.set(id, s.rev);
+		if (hidesLexical(s) && s.ids.length > 0) lexSets.push(s);
 	}
-	return { sets, total, maxRev, unions: new Map(), deltaUnions: new Map(), segmentUnions: new Map() };
+	let cachedMaxRev: Map<number, number> | null = null;
+	const buildMaxRev = (): Map<number, number> => {
+		if (!cachedMaxRev) {
+			cachedMaxRev = new Map<number, number>();
+			for (const s of lexSets) for (const id of s.ids) if ((cachedMaxRev.get(id) ?? -1) < s.rev) cachedMaxRev.set(id, s.rev);
+		}
+		return cachedMaxRev;
+	};
+	const state: TombState & { _lexSets?: TombSet[]; _hidesChecks?: number; _hasMaxRev?: () => boolean } = {
+		sets,
+		total,
+		get maxRev() {
+			return buildMaxRev();
+		},
+		unions: new Map(),
+		deltaUnions: new Map(),
+		segmentUnions: new Map(),
+		_lexSets: lexSets,
+		_hidesChecks: 0,
+		_hasMaxRev: () => cachedMaxRev !== null,
+	};
+	return state;
 }
 
 /**
@@ -661,6 +695,19 @@ export function tombForSegment(t: TombState, addedRev: number): Uint8Array {
 /** Whether `id` is hidden in a lexical segment added at `addedRev` (a set of the lexical view with rev > addedRev holds it). */
 export function tombHides(t: TombState | null, id: number, addedRev: number): boolean {
 	if (!t) return false;
+	const ext = t as TombState & { _lexSets?: TombSet[]; _hidesChecks?: number; _hasMaxRev?: () => boolean };
+	if (ext._lexSets && !ext._hasMaxRev?.()) {
+		if (ext._lexSets.length === 0) return false;
+		// For a handful of lookups (`docs`, `resolveKeys`), binary-search the sorted sets directly (O(1) open).
+		// Switch to the O(1) map automatically if a caller checks many ids (e.g. a large `listKeys`).
+		if ((ext._hidesChecks = (ext._hidesChecks ?? 0) + 1) <= 256) {
+			for (let i = 0; i < ext._lexSets.length; i++) {
+				const s = ext._lexSets[i];
+				if (s.rev > addedRev && hasSortedU32(s.ids, id)) return true;
+			}
+			return false;
+		}
+	}
 	const r = t.maxRev.get(id);
 	return r !== undefined && r > addedRev;
 }

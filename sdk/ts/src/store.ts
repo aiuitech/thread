@@ -696,6 +696,8 @@ export class CachedBlobStore implements BlobStore {
 	private idleWaiters: (() => void)[] = [];
 	/** Cache API: keys this instance stored or saw hit (residency is otherwise unknown without a lookup). */
 	private readonly known = new Set<string>();
+	/** Cache API: keys known not to have a whole-object cache entry (so block misses skip the serial matchWhole check). */
+	private readonly wholeMissed = new Set<string>();
 
 	constructor(
 		public readonly inner: BlobStore,
@@ -740,6 +742,12 @@ export class CachedBlobStore implements BlobStore {
 		if (!this.cacheApi) return;
 		if (this.known.size >= 65536) this.known.clear();
 		this.known.add(key);
+		this.wholeMissed.delete(key);
+	}
+
+	private noteWholeMissed(key: string): void {
+		if (this.wholeMissed.size >= 65536) this.wholeMissed.clear();
+		this.wholeMissed.add(key);
 	}
 
 	/** Stores a full immutable object in the cache; the returned promise is also handed to `waitUntil`. */
@@ -1046,20 +1054,24 @@ export class CachedBlobStore implements BlobStore {
 		});
 		const got = new Map<number, Uint8Array[]>();
 		const missed: number[] = [];
+		let anyBlockHit = false;
 		await Promise.all(
 			[...pieces].map(async ([i, ps]) => {
 				const parts = await this.lookBlock(key, i, size, ps, trace);
-				if (parts) got.set(i, parts);
-				else missed.push(i);
+				if (parts) {
+					anyBlockHit = true;
+					got.set(i, parts);
+				} else missed.push(i);
 			}),
 		);
-		if (missed.length && !wholeTried) {
+		if (anyBlockHit) this.noteWholeMissed(key);
+		if (missed.length && !wholeTried && !this.wholeMissed.has(key)) {
 			const want = missed.flatMap((i) => pieces.get(i)!);
 			const parts = await this.matchWhole(key, mergeRanges(want), trace);
 			if (parts) {
 				for (const i of missed) got.set(i, sliceRanges(parts, pieces.get(i)!, key).map((b) => copyOut(b)));
 				missed.length = 0;
-			}
+			} else this.noteWholeMissed(key);
 		}
 		let absent = false;
 		await Promise.all(
@@ -1209,6 +1221,7 @@ export class CachedBlobStore implements BlobStore {
 		return async (key) => {
 			await inner.delete!(key);
 			this.known.delete(key);
+			this.wholeMissed.delete(key);
 			this.blobCache?.delete?.(this.scope + key);
 			if (this.cacheApi?.delete) await this.cacheApi.delete(this.request(key)).catch(() => false);
 		};

@@ -822,6 +822,16 @@ impl SegmentReader {
         Ok(ranges_value(plan.ranges()))
     }
 
+    /// Only the `terms` directory (for lazy opens that defer `docs` and `keys` until needed).
+    pub fn plan_terms_directory(&mut self) -> Result<JsValue, JsValue> {
+        if !self.seg()?.has_lex() {
+            return Ok(ranges_value(&[]));
+        }
+        let mut plan = self.with_terms(|t| Ok(t.plan_directory()))?;
+        plan.coalesce(thread_core::lex::PLAN_GAP);
+        Ok(ranges_value(plan.ranges()))
+    }
+
     /// The segment's counts for the corpus-wide statistics: `[numDocs, totalLen]` (needs the
     /// terms header).
     pub fn stats(&mut self) -> Result<Vec<f64>, JsValue> {
@@ -924,6 +934,34 @@ impl SegmentReader {
         };
         if !self.seg()?.has_lex() || terms.is_empty() {
             return Ok(pack_hits(&TopK::new(0).into_sorted()));
+        }
+        // If the postings header is not held yet (lazy open), combine it with every needed posting
+        // list into one MissingRanges plan so scoring takes a single round trip instead of two.
+        let post_sec = self.section(container::SEC_POSTINGS)?;
+        let head_range = Range::new(
+            post_sec.offset,
+            thread_core::lex::POSTINGS_HEADER_LEN.min(post_sec.len),
+        );
+        if !self.source.holds(head_range) {
+            let mut plan = Plan::new();
+            plan.push(head_range);
+            for t in &terms {
+                if t.info.df > 0 && t.weight != 0.0 {
+                    let r = t.info.postings;
+                    if r.offset >= thread_core::lex::POSTINGS_HEADER_LEN
+                        && r.offset
+                            .checked_add(r.len)
+                            .is_some_and(|e| e <= post_sec.len)
+                    {
+                        plan.push(Range::new(post_sec.offset + r.offset, r.len));
+                    }
+                }
+            }
+            plan.coalesce(thread_core::lex::PLAN_GAP);
+            let missing = self.source.missing(plan.ranges());
+            if !missing.is_empty() {
+                return Err(self.fail(SourceError::Missing(missing)));
+            }
         }
         let hits = self.with_postings(|p| {
             p.search_in(&terms, &scoring, k as usize, skip.as_ref(), allow.as_ref())

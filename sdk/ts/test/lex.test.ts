@@ -429,4 +429,122 @@ describe("LexSegment paging", () => {
 		seg.free();
 		expect(() => new ThreadError("x")).not.toThrow();
 	});
+
+	it("lazy open defers docs/keys until needed and coalesces postings header into search", async () => {
+		const store = new MemoryBlobStore();
+		const job = new w.SegmentJob("{}", 1.2, 0.75, "exact", 4, true, true, 4, false, 0);
+		for (let i = 0; i < 600; i++) job.add(i * 2, `doc ${i} alpha${i % 30} beta${i % 15}`, `meta ${i}`);
+		const bytes = job.finish();
+		await store.put("seg-lazy", bytes);
+		const io = { rounds: 0, ranges: 0, bytes: 0 };
+		const seg = await LexSegment.open(w, store, { seq: 1, key: "seg-lazy", addedRev: 1, count: 600, bytes: bytes.byteLength, lex: true, docs: true, text: true }, thread.epoch, io, undefined, { fillBytes: 0, lazy: true });
+		expect(seg.info?.numDocs).toBe(600);
+		expect(io.rounds).toBeLessThanOrEqual(2);
+		const q = { rounds: 0, ranges: 0, bytes: 0 };
+		const infos = await seg.run(() => seg.reader.lookup(["alpha5", "beta3"]), q);
+		const hits = await seg.run(() => seg.reader.search(infos, Float64Array.from([infos[0], infos[3]]), Float32Array.from([1, 1]), 600, seg.info!.totalLen, 1.2, 0.75, 5, new Uint8Array(0), new Uint8Array(0)), q);
+		expect(new DataView(hits.buffer, hits.byteOffset).getUint32(0, true)).toBe(5);
+		// Postings header rides with posting lists: lookup + search take at most 2 rounds total.
+		expect(q.rounds).toBeLessThanOrEqual(2);
+		const d = { rounds: 0, ranges: 0, bytes: 0 };
+		await seg.ensureDocs(d);
+		const got = (await seg.run(() => seg.reader.docs_get(Uint32Array.of(0, 10), true), d)) as ({ id: number; meta: string; text: string } | null)[];
+		expect(got[0]?.meta).toBe("meta 0");
+		expect(got[1]?.meta).toBe("meta 5");
+		seg.free();
+	});
+
+	it("hybrid search overlaps embed with lexical and prefetches docs accurately", async () => {
+		const b = await buildGen("ov", 2, { n: 20, dim: 8 });
+		const index = await thread.open({ store: b.store, cache: false, refreshInterval: 0 });
+		await index.configureLexical({ text: true });
+		const r = rng(11);
+		const vecs = unitRows(12, b.dim, r);
+		const texts = Array.from({ length: 12 }, (_, i) => `item${i} shared ${i < 6 ? "alpha" : "beta"}`);
+		await index.upsert({
+			ids: Array.from({ length: 12 }, (_, i) => 100 + i),
+			vectors: Array.from({ length: 12 }, (_, i) => vecs.subarray(i * b.dim, (i + 1) * b.dim)),
+			texts,
+			metas: texts.map((_, i) => `m-${i}`),
+		});
+		// Open a handle with a slow embedder that records whether lexical ran before embed finished.
+		let lexicalSawReadBeforeEmbedDone = false;
+		let embedResolved = false;
+		const spyingStore = Object.assign(Object.create(b.store), {
+			get: async (key: string, range?: { offset: number; length: number }, opts?: unknown) => {
+				if (key.includes("/seg/") && !embedResolved) lexicalSawReadBeforeEmbedDone = true;
+				return b.store.get(key, range, opts as never);
+			},
+			getRanges: async (key: string, ranges: { offset: number; length: number }[], opts?: unknown) => {
+				if (key.includes("/seg/") && !embedResolved) lexicalSawReadBeforeEmbedDone = true;
+				return b.store.getRanges(key, ranges, opts as never);
+			},
+		});
+		// Configure a custom embedding model on the manifest to exercise `willEmbed`.
+		const mKey = keys.manifest("ov", index.rev);
+		const rawM = JSON.parse(new TextDecoder().decode((await b.store.get(mKey))!)) as Record<string, unknown>;
+		rawM.embedding = { provider: "custom", model: "test-8d", dim: b.dim };
+		await b.store.put(mKey, JSON.stringify(rawM));
+		const cur = JSON.parse(new TextDecoder().decode((await b.store.get(keys.current()))!)) as Record<string, unknown>;
+		cur.manifest = rawM;
+		await b.store.put(keys.current(), JSON.stringify(cur));
+
+		const qVec = vecs.subarray(0, b.dim);
+		const slowIx = await thread.open({
+			store: spyingStore,
+			cache: false,
+			refreshInterval: 0,
+			embed: async () => {
+				await new Promise((res) => setTimeout(res, 25));
+				embedResolved = true;
+				return [qVec];
+			},
+		});
+		const overlapped = await slowIx.search({ text: "alpha item0", topK: 5, docs: "text" });
+		const direct = await index.search({ text: "alpha item0", vector: qVec, topK: 5, docs: "text" });
+		expect(lexicalSawReadBeforeEmbedDone).toBe(true);
+		expect(overlapped.hits).toEqual(direct.hits);
+		slowIx.close();
+		index.close();
+	});
+
+	it("segHint avoids reading docs from unrelated newer segments on multi-segment keyword search", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "sh", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		await ix.upsert({ ids: [1, 2], texts: ["uniquealpha term", "other"], metas: ["m1", "m2"] });
+		await ix.upsert({ ids: [3, 4], texts: ["unrelated beta", "unrelated gamma"], metas: ["m3", "m4"] });
+		await ix.upsert({ ids: [5, 6], texts: ["unrelated delta", "unrelated epsilon"], metas: ["m5", "m6"] });
+		const refs = ix.segments;
+		const cfg = ix.lexConfig!;
+		const tomb = ix.revision.tomb;
+		ix.close();
+
+		const { LexIndex, segHintOf } = await import("../src/lex.js");
+		const segReads = new Map<string, number>();
+		const spy = Object.assign(Object.create(store), {
+			get: async (key: string, range?: { offset: number; length: number }, opts?: unknown) => {
+				if (key.includes("/seg/")) segReads.set(key, (segReads.get(key) ?? 0) + 1);
+				return store.get(key, range, opts as never);
+			},
+			getRanges: async (key: string, ranges: { offset: number; length: number }[], opts?: unknown) => {
+				if (key.includes("/seg/")) segReads.set(key, (segReads.get(key) ?? 0) + 1);
+				return store.getRanges(key, ranges, opts as never);
+			},
+		});
+		const openIo = { rounds: 0, ranges: 0, bytes: 0 };
+		const segs = await Promise.all(refs.map(async (ref) => ({ ref, seg: await LexSegment.open(w, spy, ref, thread.epoch, openIo, undefined, { lazy: true, fillBytes: 0 }) })));
+		const lex = new LexIndex(w, cfg, segs, tomb);
+		const res = await lex.search("uniquealpha", 5);
+		expect(res.hits.map((h) => h.id)).toEqual([1]);
+		const beforeDocs2 = segReads.get("idx/sh/seg/2.thread") ?? 0;
+		const beforeDocs3 = segReads.get("idx/sh/seg/3.thread") ?? 0;
+		const got = await lex.docs([1], { text: true, segHint: segHintOf(res) });
+		expect(got.docs.get(1)).toEqual({ id: 1, meta: "m1", attrs: 0, text: "uniquealpha term" });
+		// Unrelated newer segments must not be touched during hinted docs resolution.
+		expect(segReads.get("idx/sh/seg/2.thread") ?? 0).toBe(beforeDocs2);
+		expect(segReads.get("idx/sh/seg/3.thread") ?? 0).toBe(beforeDocs3);
+		lex.free();
+		for (const s of segs) s.seg.free();
+	});
 });

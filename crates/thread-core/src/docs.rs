@@ -381,9 +381,30 @@ impl<S: ByteSource> Docs<S> {
         Ok(r)
     }
 
-    /// Parses the entry at `pos` (advancing it); `None` on corrupt bytes.
-    fn parse_entry(&self, buf: &[u8], pos: &mut usize) -> Option<DocEntry> {
-        let id = u32::try_from(varint::read(buf, pos)).ok()?;
+    /// Advances `pos` past one entry whose `id` was already read, without allocating `meta`.
+    #[inline]
+    fn skip_entry_rest(&self, buf: &[u8], pos: &mut usize) -> Option<()> {
+        if self.with_attrs {
+            varint::read(buf, pos);
+        }
+        let ml = varint::read(buf, pos) as usize;
+        let next = pos.checked_add(ml)?;
+        if next > buf.len() {
+            return None;
+        }
+        *pos = next;
+        let tl = varint::read(buf, pos);
+        if tl > 0 {
+            let to = varint::read(buf, pos);
+            if to.checked_add(tl)? > self.text_bytes.len {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Parses the remainder of an entry whose `id` was already read.
+    fn parse_entry_rest(&self, id: u32, buf: &[u8], pos: &mut usize) -> Option<DocEntry> {
         let attrs = if self.with_attrs {
             u32::try_from(varint::read(buf, pos)).ok()?
         } else {
@@ -410,14 +431,27 @@ impl<S: ByteSource> Docs<S> {
         })
     }
 
+    /// Parses the entry at `pos` (advancing it); `None` on corrupt bytes.
+    fn parse_entry(&self, buf: &[u8], pos: &mut usize) -> Option<DocEntry> {
+        let id = u32::try_from(varint::read(buf, pos)).ok()?;
+        self.parse_entry_rest(id, buf, pos)
+    }
+
     fn find_in_bucket(&self, buf: &[u8], id: u32) -> Result<Option<DocEntry>, SourceError> {
         let corrupt = || SourceError::OutOfBounds(self.source.to_absolute(self.bucket_bytes));
         let mut pos = 0usize;
         while pos < buf.len() {
-            let e = self.parse_entry(buf, &mut pos).ok_or_else(corrupt)?;
-            match e.id.cmp(&id) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => return Ok(Some(e)),
+            let eid = u32::try_from(varint::read(buf, &mut pos)).map_err(|_| corrupt())?;
+            match eid.cmp(&id) {
+                std::cmp::Ordering::Less => {
+                    self.skip_entry_rest(buf, &mut pos).ok_or_else(corrupt)?;
+                }
+                std::cmp::Ordering::Equal => {
+                    let e = self
+                        .parse_entry_rest(eid, buf, &mut pos)
+                        .ok_or_else(corrupt)?;
+                    return Ok(Some(e));
+                }
                 std::cmp::Ordering::Greater => return Ok(None),
             }
         }

@@ -1095,7 +1095,7 @@ pub fn filter_matches(filter: &[u32], attrs: &[u32]) -> Result<Vec<u8>, JsValue>
 /// when reached), `stats[3]` = entries pushed into the top-k heap (when the
 /// array has a fourth slot). Pass `new Uint32Array(0)` to ignore them.
 #[wasm_bindgen]
-pub fn scan(slab_scan_bytes: &[u8], q: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32]) -> Result<Vec<u8>, JsValue> {
+pub fn scan(slab_scan_bytes: &[u8], q: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32], min_score: Option<f32>) -> Result<Vec<u8>, JsValue> {
     let view = SlabView::parse(slab_scan_bytes).map_err(js_err)?;
     if view.is_v3() {
         return Err(js_err("v3 (PQ) slab: scan it with scan_pq(prefix, PqTable, q, k, tombstones, stats), not scan"));
@@ -1105,7 +1105,7 @@ pub fn scan(slab_scan_bytes: &[u8], q: &[f32], k: u32, tombstones: &[u8], filter
     }
     let t = tombstones_arg(tombstones)?;
     let f = filter_arg(filter)?;
-    let mut top = TopK::new(k as usize);
+    let mut top = TopK::with_floor(k as usize, min_score.unwrap_or(f32::NEG_INFINITY));
     write_stats(stats, scan_slab(&view, q, &mut top, t.as_ref(), f.as_ref()));
     Ok(pack_hits(&top.into_sorted()))
 }
@@ -1353,11 +1353,11 @@ impl PqTable {
 /// entries are skipped before top-k insertion; `stats` receives
 /// `[scanned, skipped, filtered, pushed]`.
 #[wasm_bindgen]
-pub fn scan_pq(slab_scan_bytes: &[u8], table: &PqTable, q: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32]) -> Result<Vec<u8>, JsValue> {
+pub fn scan_pq(slab_scan_bytes: &[u8], table: &PqTable, q: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32], min_score: Option<f32>) -> Result<Vec<u8>, JsValue> {
     let view = SlabView::parse(slab_scan_bytes).map_err(js_err)?;
     let t = tombstones_arg(tombstones)?;
     let f = filter_arg(filter)?;
-    let mut top = TopK::new(k as usize);
+    let mut top = TopK::with_floor(k as usize, min_score.unwrap_or(f32::NEG_INFINITY));
     write_stats(stats, scan_slab_pq(&view, &table.t, q, &mut top, t.as_ref(), f.as_ref()).map_err(js_err)?);
     Ok(pack_hits(&top.into_sorted()))
 }
@@ -1511,11 +1511,11 @@ pub fn delta_info(delta_bytes: &[u8]) -> Result<Vec<u32>, JsValue> {
 /// `a`, the union of the sets with rev > `a`); `stats` receives
 /// `[scanned, skipped, filtered, pushed]`.
 #[wasm_bindgen]
-pub fn scan_delta(delta_bytes: &[u8], q: &[f32], qc: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32]) -> Result<Vec<u8>, JsValue> {
+pub fn scan_delta(delta_bytes: &[u8], q: &[f32], qc: &[f32], k: u32, tombstones: &[u8], filter: &[u32], stats: &mut [u32], min_score: Option<f32>) -> Result<Vec<u8>, JsValue> {
     let v = DeltaView::parse(delta_bytes).map_err(js_err)?;
     let t = tombstones_arg(tombstones)?;
     let f = filter_arg(filter)?;
-    let mut top = TopK::new(k as usize);
+    let mut top = TopK::with_floor(k as usize, min_score.unwrap_or(f32::NEG_INFINITY));
     write_stats(stats, scan_delta_core(&v, q, qc, &mut top, t.as_ref(), f.as_ref()).map_err(js_err)?);
     Ok(pack_hits(&top.into_sorted()))
 }
@@ -1852,13 +1852,13 @@ mod tests {
             assert_eq!((info[1], info[4], info[8]), (cnt, 3, if cnt > 0 { pq_m } else { 0 }));
             let prefix = &slab[..info[5] as usize];
             let mut st = [9u32; 2];
-            let hits = unpack_hits(&scan_pq(prefix, &table, &q, 5, &[], &[], &mut st).unwrap());
+            let hits = unpack_hits(&scan_pq(prefix, &table, &q, 5, &[], &[], &mut st, None).unwrap());
             assert_eq!(hits.len(), (cnt as usize).min(5));
             assert_eq!(st, [cnt, 0]);
             // a tombstoned best hit does not take a slot: the next live entries fill the top 5
             if let Some(best) = hits.first() {
                 let tomb = tombstones_merge(&[], &[best.id]).unwrap();
-                let live = unpack_hits(&scan_pq(prefix, &table, &q, 5, &tomb, &[], &mut st).unwrap());
+                let live = unpack_hits(&scan_pq(prefix, &table, &q, 5, &tomb, &[], &mut st, None).unwrap());
                 assert_eq!(live.len(), (cnt as usize - 1).min(5));
                 assert_eq!(&live[..hits.len() - 1], &hits[1..]);
                 assert_eq!(st[1], 1);
@@ -1993,24 +1993,24 @@ mod tests {
         let q = xs[(base + 40) * dim..(base + 41) * dim].to_vec();
         let qc = searcher.cell_dots(&q).unwrap();
         assert_eq!(searcher.route_from_dots(&qc, 3).unwrap(), searcher.route_flat(&q, 3).unwrap());
-        let hits = unpack_hits(&scan_delta(&delta, &q, &qc, 5, &[], &[], &mut []).unwrap());
+        let hits = unpack_hits(&scan_delta(&delta, &q, &qc, 5, &[], &[], &mut [], None).unwrap());
         assert_eq!((hits[0].id, hits[0].idx), (base as u32 + 40, 40));
         assert!((hits[0].score - 1.0).abs() < 5e-3);
         // a tombstone removes it
         let tomb = tombstones_merge(&[], &[base as u32 + 40, 3]).unwrap();
         let tomb = tombstones_merge(&tomb, &[3, 1]).unwrap();
         assert_eq!(tomb.len(), 12);
-        let kept = unpack_hits(&filter_hits(&scan_delta(&delta, &q, &qc, 5, &[], &[], &mut []).unwrap(), &tomb).unwrap());
+        let kept = unpack_hits(&filter_hits(&scan_delta(&delta, &q, &qc, 5, &[], &[], &mut [], None).unwrap(), &tomb).unwrap());
         assert_eq!(kept.len(), 4);
         assert!(kept.iter().all(|h| h.id != base as u32 + 40));
         // in the scan it does not take a slot: k = 1 returns the second-best entry, k = 5 still 5 hits
         let mut st = [0u32; 2];
-        let one = unpack_hits(&scan_delta(&delta, &q, &qc, 1, &tomb, &[], &mut st).unwrap());
+        let one = unpack_hits(&scan_delta(&delta, &q, &qc, 1, &tomb, &[], &mut st, None).unwrap());
         assert_eq!((one, st), (vec![hits[1]], [60, 1]));
-        let five = unpack_hits(&scan_delta(&delta, &q, &qc, 5, &tomb, &[], &mut st).unwrap());
+        let five = unpack_hits(&scan_delta(&delta, &q, &qc, 5, &tomb, &[], &mut st, None).unwrap());
         assert_eq!((five.len(), &five[..4]), (5, &hits[1..]));
         // merge is unchanged
-        let packed = scan_delta(&delta, &q, &qc, 5, &[], &[], &mut []).unwrap();
+        let packed = scan_delta(&delta, &q, &qc, 5, &[], &[], &mut [], None).unwrap();
         assert_eq!(unpack_hits(&merge(&[packed.clone(), packed].concat(), 3)), hits[..3].to_vec());
 
         // compaction of every cell, formats 3 and 2

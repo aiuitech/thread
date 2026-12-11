@@ -220,5 +220,22 @@ is g1 with flat routing. g2's spread reflects Worker-side improvements made whil
 
 SDK: `thread-sdk` returns identical top-10 to the Worker (300/300 via the R2 binding, 50/50 via the S3-compatible store against R2's S3 endpoint); cold S3-store query 457 ms with 15 signed origin reads, warm 93 ms.
 
+## Hybrid & lexical search on Cloudflare Workers + R2 vs Cloudflare AI Search
+
+Interleaved head-to-head measured from Cloudflare Workers (BOS edge, real R2 bucket + Workers Cache API + Workers AI `@cf/qwen/qwen3-embedding-0.6b`, 1024 dims, `topK = 10`, `docs: "text"`, medians of 3–5 runs). Reference: Cloudflare AI Search on a ~3.6k-doc / 4.4k-vector corpus with the same embedding model (`rewrite_query: false`, `reranking: false`): server p50 **783 ms** keyword, **712 ms** vector, **569–932 ms** hybrid (BOS/YUL range).
+
+| workload (real R2, BOS edge) | thread (4k docs, 1 seg) | thread (16k docs, 8 x 6 MB segs) | Cloudflare AI Search (~3.6k docs) |
+|---|---:|---:|---:|
+| cold cache + cold open + keyword | 274 ms | 378 ms | 783 ms |
+| cold cache + cold open + hybrid (pre-embedded) | 358 ms | 693 ms | — |
+| cold cache + cold open + hybrid (with live Workers AI embed) | 636 ms | 834 ms | 569–932 ms |
+| warm cache + open per request + keyword | 59 ms (18 ms search) | 61 ms (21 ms search) | 783 ms |
+| warm cache + open per request + hybrid (pre-embedded) | 69 ms (18 ms search) | 57 ms (16 ms search) | — |
+| warm cache + open per request + hybrid (with live embed) | 173 ms | 219–381 ms | 569–932 ms |
+| warm isolate + vector (pre-embedded) | 7 ms | 8 ms | 712 ms |
+| warm isolate + new-query keyword | 15–53 ms | 18–59 ms | 783 ms |
+| warm isolate + new-query hybrid (pre-embedded) | 11 ms | 53–61 ms | — |
+| warm isolate + new-query hybrid (with live embed) | 232 ms | 201 ms | 569–932 ms |
+
 Sources: `data/bench-*.txt`, `data/diagnosis-g1.md`, `data/quant-experiment.md`,
 `sdk/ts/VERIFICATION.md`.

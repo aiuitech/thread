@@ -158,17 +158,17 @@ the Cache API, or one request per range on a miss):
 
 | round | reads | kept |
 |---|---|---|
-| open | container header + table + `meta` (the first 1 KB) | per isolate |
-| headers | `terms` (96 B), `postings` (16 B), `docs` (64 B) headers | per isolate |
-| directories | terms directory (~22 B per bucket) + docs directory (16 B per bucket) | per isolate |
+| open (lazy) | initial 64 KiB prefix (256 KiB whole read for small segments): container header + table + `meta` + `terms` header + `terms` directory | per isolate |
 | lookup | one bucket per distinct query term (~3-5 KB each at 256 terms per bucket) | transient |
-| search | one posting list per query term that exists | transient |
-| docs | one bucket per hit id (coalesced), then one text range per text shown | transient |
-| keys | one bucket per key looked up (coalesced); a listing one contiguous range | transient |
+| search | `postings` header (16 B, bundled on first search) + one posting list per query term that exists | transient |
+| docs (on demand) | `docs` header + directory + initial 128 KiB of buckets in one read, then one text range per text shown | header/dir per isolate; buckets/texts transient |
+| keys (on demand) | `keys` header + directory, then one bucket per key looked up (coalesced); a listing one contiguous range | header/dir per isolate; buckets transient |
 
-So a warm isolate answers a text query in **two rounds per segment**, all segments concurrently, resolves docs
-in one or two more, and a `get(key)` in two (keys bucket, docs bucket). Transient bytes are evicted from the wasm reader once they exceed a budget (8 MB by default);
-the resident parts are a few KB per segment (20k documents: 2.5 KB terms directory + 2.5 KB docs directory).
+So a cold isolate opens segments lazily in **one round**, answers a text query in **two rounds per segment** (all
+segments concurrently), resolves `docs` in **one to two rounds** (targeting only the segment that produced each live
+lexical hit via `segHint` rather than scanning every newer segment), and answers `get(key)` in two rounds. Transient
+bytes are evicted from the wasm reader once they exceed a budget (8 MB by default); the resident parts are a few KB per
+segment (20k documents: 2.5 KB terms directory + 2.5 KB docs directory).
 
 ### Block cache
 
@@ -215,18 +215,21 @@ or a `miss`, a fill is also a `read`, its whole block is in `bytes`, and `io.fil
 
 `search` is planned and fused in the core (`fusion.rs`); the SDKs only fetch the lists in between.
 `plan_search` resolves the request against `lex.defaults` (request value, else manifest value, else `rrfK` 60,
-`recallK` max(topK, 50), weights 1 / 1, `topK` 10), picks the mode and the depth of each list. The dense query
-and the lexical query then run concurrently at that depth, and `fuse_search` fuses the two id lists with
-Reciprocal Rank Fusion (`score = Σ weight / (rrfK + rank)`, float64, ties by id), or cuts the one list to
-`topK`; the top k is resolved through `docs` when asked. Each hit reports its rank and score in
-each list it appeared in. With an attribute filter the lexical list is taken deeper, each candidate's word is
-resolved through `docs` and non-matching candidates are dropped before fusion ([filtering.md](filtering.md#text-queries-post-filtering-through-the-docs-store)).
+`recallK` max(topK, 50), weights 1 / 1, `topK` 10), picks the mode and the depth of each list. When the query text
+needs embedding, `embed()` and the lexical search start concurrently; once the lexical list lands while `embed()` or
+the dense scan is still running and `docs` was requested, the SDK speculatively resolves the top lexical hits' `docs`
+(and loads `docs` directories/buckets) in parallel before `fuse_search` merges the two lists with Reciprocal Rank
+Fusion (`score = Σ weight / (rrfK + rank)`, float64, ties by id). After fusion only any remaining dense-only hits need
+to be fetched from `docs`. Each hit reports its rank and score in each list it appeared in. With an attribute filter
+the lexical list is taken deeper, each candidate's word is resolved through `docs` and non-matching candidates are
+dropped before fusion ([filtering.md](filtering.md#text-queries-post-filtering-through-the-docs-store)).
 
 Tombstones use the dense index's rule for deltas: a segment added at manifest rev `a` is filtered by the union of
 the tombstone sets with `rev > a` (`tombForSegment`), inside the scan before top-k insertion. Replace semantics
 come for free: an upsert of an existing id writes the new copy in a new segment and tombstones the id at that rev,
-which hides the older copies (in older segments and in the dense slabs/deltas) but not the new one. Docs resolve
-newest segment first, skipping hidden copies.
+which hides the older copies (in older segments and in the dense slabs/deltas) but not the new one. `docs()` and
+`resolveKeys()` query candidate segments concurrently and assemble newest-first; for lexical hits, `segHint` routes
+each id directly to the live segment that scored it (with a fallback to newer segments if absent).
 
 ## Updates and compaction
 

@@ -229,6 +229,7 @@ pub struct Scoring {
 }
 
 /// `k1 * ((1 - b) + b * len / avg_len)` in float64.
+#[cfg(test)]
 #[inline(always)]
 fn length_norm(s: &Scoring, len: u32) -> f64 {
     s.k1 * ((1.0 - s.b) + s.b * len as f64 / s.avg_len)
@@ -959,7 +960,7 @@ impl<S: ByteSource> Postings<S> {
             acc.coalesce(PLAN_GAP);
             return Err(SourceError::Missing(acc.into_ranges()));
         }
-        let mut cursors: Vec<(Cursor<'_>, f32, f32)> = live
+        let mut cursors: Vec<(Cursor<'_>, f32, f32, f32)> = live
             .iter()
             .zip(&bufs)
             .map(|(t, b)| {
@@ -967,14 +968,43 @@ impl<S: ByteSource> Postings<S> {
                     self.cursor(b.as_ref().expect("read"), t.info.df),
                     t.idf,
                     t.weight,
+                    t.weight * t.idf, // exact mathematical upper bound since tf/(norm+tf) <= 1
                 )
             })
             .collect();
         let mut top = TopK::new(k);
+        let k1_one_minus_b = scoring.k1 * (1.0 - scoring.b);
+        let k1_b_over_avg = if scoring.avg_len > 0.0 {
+            scoring.k1 * scoring.b / scoring.avg_len
+        } else {
+            0.0
+        };
+        if cursors.len() == 1 {
+            let (ref mut c, idf, w, ub) = cursors[0];
+            while c.doc != u32::MAX {
+                let d = c.doc;
+                let tf = c.tf;
+                let len = c.len;
+                c.advance();
+                if ub <= top.threshold() {
+                    break;
+                }
+                let norm = k1_one_minus_b + (len as f64) * k1_b_over_avg;
+                let score = w * contribution(idf, tf, norm);
+                if score > 0.0
+                    && score > top.threshold()
+                    && !skip.is_some_and(|t| t.contains(d))
+                    && allow.is_none_or(|a| a.contains(d))
+                {
+                    top.push(d, score, 0);
+                }
+            }
+            return Ok(top.into_sorted());
+        }
         loop {
             let mut d = u32::MAX;
             let mut len = 0u32;
-            for (c, _, _) in &cursors {
+            for (c, _, _, _) in &cursors {
                 if c.doc < d {
                     d = c.doc;
                     len = c.len;
@@ -983,16 +1013,32 @@ impl<S: ByteSource> Postings<S> {
             if d == u32::MAX {
                 break;
             }
-            let norm = length_norm(scoring, len);
+            let thresh = top.threshold();
+            // Sum exact upper bounds of matching terms before doing any floating-point division.
+            let mut max_possible = 0f32;
+            for (c, _, _, ub) in &cursors {
+                if c.doc == d {
+                    max_possible += *ub;
+                }
+            }
+            if max_possible <= thresh {
+                for (c, _, _, _) in cursors.iter_mut() {
+                    if c.doc == d {
+                        c.advance();
+                    }
+                }
+                continue;
+            }
+            let norm = k1_one_minus_b + (len as f64) * k1_b_over_avg;
             let mut score = 0f32;
-            for (c, idf, w) in cursors.iter_mut() {
+            for (c, idf, w, _) in cursors.iter_mut() {
                 if c.doc == d {
                     score += *w * contribution(*idf, c.tf, norm);
                     c.advance();
                 }
             }
             if score > 0.0
-                && score > top.threshold()
+                && score > thresh
                 && !skip.is_some_and(|t| t.contains(d))
                 && allow.is_none_or(|a| a.contains(d))
             {

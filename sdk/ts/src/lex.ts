@@ -34,6 +34,14 @@ export function isMissingRanges(e: unknown): e is MissingRangesError {
 
 /** Segments up to this size are cached whole on a miss (`LexSegmentOptions.fillBytes`). */
 export const LEX_FILL_BYTES = 2 * 1024 * 1024;
+/** Small segments up to this size are fetched whole on open (one read covers open, lookup, score, docs and keys). */
+const WHOLE_SEG_BYTES = 256 * 1024;
+/** Initial open prefetch size: covers container header, section table, `meta`, `terms` header and `terms` directory in one read. */
+const OPEN_PREFETCH_BYTES = 64 * 1024;
+/** Direct-range open prefetch when `fillBytes` is 0 (tests / raw range stores). */
+const OPEN_PREFETCH_SMALL = 32 * 1024;
+/** `docs` sections up to this size are fetched whole when lazily opened (header, directory, buckets and texts in one read). */
+const WHOLE_DOCS_BYTES = 128 * 1024;
 
 /** Ranges closer than this are fetched as one (the core's `PLAN_GAP`). */
 export const PLAN_GAP = 4096;
@@ -89,6 +97,37 @@ export interface LexSegmentOptions {
 	 * (default `LEX_FILL_BYTES`, 2 MiB).
 	 */
 	fillBytes?: number;
+	/**
+	 * Defer loading `postings` header and `docs` / `keys` headers & directories until those sections are actually read
+	 * (default false for direct `LexSegment.open` callers; true for `ThreadIndex` searches).
+	 */
+	lazy?: boolean;
+}
+
+interface SegMeta {
+	lex?: {
+		num_docs?: number;
+		total_len?: number;
+		terms?: number;
+		num_postings?: number;
+		k1?: number;
+		b?: number;
+		lengths?: "exact" | "byte";
+		bucket_terms?: number;
+		terms_nbytes?: number;
+		postings_nbytes?: number;
+	};
+	docs?: {
+		n?: number;
+		text?: boolean;
+		bucket_docs?: number;
+		nbytes?: number;
+	};
+	keys?: {
+		n?: number;
+		bucket_keys?: number;
+		nbytes?: number;
+	};
 }
 
 /**
@@ -111,6 +150,14 @@ export class LexSegment {
 	private transientBytes = 0;
 	private resident: Range[] = [];
 	private opened = false;
+	private sections = new Map<string, Range>();
+	private meta: SegMeta | null = null;
+	private docsReady = false;
+	private keysReady = false;
+	private docsLoading: Promise<void> | null = null;
+	private keysLoading: Promise<void> | null = null;
+	/** Temporary whole-object buffer returned by a `fill` miss during open (avoids re-reading sections already in memory). */
+	private fillBuf: Uint8Array | null = null;
 
 	constructor(
 		readonly w: typeof W,
@@ -126,7 +173,7 @@ export class LexSegment {
 		this.fillBytes = opts.fillBytes ?? LEX_FILL_BYTES;
 	}
 
-	/** Opens the segment: container table + meta, section headers, directories (three fetches cold, once). */
+	/** Opens the segment: container table + meta, and the resident headers & directories (1 round lazy, <= 2 eager). */
 	static async open(w: typeof W, store: BlobStore, ref: SegmentRef, epoch: number, io: LexIo, trace?: BlobTrace, opts: LexSegmentOptions = {}): Promise<LexSegment> {
 		let size = ref.bytes;
 		if (!size) {
@@ -136,15 +183,67 @@ export class LexSegment {
 		}
 		const seg = new LexSegment(w, store, ref, epoch, size, opts);
 		try {
-			await seg.fetch(seg.reader.plan_open() as Range[], io, trace, true);
-			const o = (await seg.run(() => seg.reader.open(), io, trace, true)) as { hasLex: boolean; hasDocs: boolean; hasKeys: boolean; tokenizer: Record<string, unknown> | null };
+			const prefetch = seg.fillBytes > 0 && size <= Math.min(WHOLE_SEG_BYTES, seg.fillBytes) ? size : Math.min(size, seg.fillBytes > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
+			await seg.fetch([{ offset: 0, len: prefetch }], io, trace, true);
+			const o = (await seg.run(() => seg.reader.open(), io, trace, true)) as {
+				hasLex: boolean;
+				hasDocs: boolean;
+				hasKeys: boolean;
+				tokenizer: Record<string, unknown> | null;
+				meta?: SegMeta;
+				sections?: { name: string; offset: number; len: number }[];
+			};
 			seg.hasLex = o.hasLex;
 			seg.hasDocs = o.hasDocs;
 			seg.hasKeys = o.hasKeys;
 			seg.tokenizer = o.tokenizer ? JSON.stringify(o.tokenizer) : null;
-			await seg.fetch(seg.reader.plan_headers() as Range[], io, trace, true);
-			seg.info = (await seg.run(() => seg.reader.info(), io, trace, true)) as LexSegmentInfo;
-			await seg.fetch((await seg.run(() => seg.reader.plan_directories(), io, trace, true)) as Range[], io, trace, true);
+			seg.meta = o.meta ?? null;
+			if (o.sections) for (const s of o.sections) seg.sections.set(s.name, { offset: s.offset, len: s.len });
+
+			if (opts.lazy) {
+				// Lazy open: build `info` from `meta` (already fetched in round 1) and ensure only `terms` header +
+				// directory (which almost always sit inside the initial 64 KiB prefetch -> 0 extra round trips).
+				// `postings` header rides in `search()`; `docs` and `keys` open on demand.
+				if (seg.hasLex) {
+					const tSec = seg.sections.get("terms");
+					if (tSec) await seg.fetch([{ offset: tSec.offset, len: Math.min(96, tSec.len) }], io, trace, true);
+					const tDirs = (await seg.run(() => seg.reader.plan_terms_directory(), io, trace, true)) as Range[];
+					if (tDirs.length) await seg.fetch(tDirs, io, trace, true);
+				}
+				const ml = seg.meta?.lex;
+				const md = seg.meta?.docs;
+				const mk = seg.meta?.keys;
+				seg.info = {
+					numDocs: ml?.num_docs ?? 0,
+					totalLen: ml?.total_len ?? 0,
+					numTerms: ml?.terms ?? 0,
+					numPostings: ml?.num_postings ?? 0,
+					k1: ml?.k1 ?? 1.2,
+					b: ml?.b ?? 0.75,
+					lengths: ml?.lengths ?? null,
+					bucketTerms: ml?.bucket_terms ?? 256,
+					termsDirectoryBytes: 0,
+					termsBytes: ml?.terms_nbytes ?? 0,
+					postingsBytes: ml?.postings_nbytes ?? 0,
+					docs: md ? { n: md.n ?? 0, hasText: Boolean(md.text), bucketDocs: md.bucket_docs ?? 128, directoryBytes: 0, textBytes: 0, nbytes: md.nbytes ?? 0 } : null,
+					keys: mk ? { n: mk.n ?? 0, bucketKeys: mk.bucket_keys ?? 128, directoryBytes: 0, nbytes: mk.nbytes ?? 0 } : null,
+				};
+				seg.docsReady = !seg.hasDocs || prefetch >= size;
+				seg.keysReady = !seg.hasKeys || prefetch >= size;
+			} else {
+				// Eager open: combine section headers with exact `docs` directory (known from `meta.docs`) and
+				// any remaining `terms` directory into one round when possible.
+				const extra = (seg.reader.plan_headers() as Range[]).slice();
+				const dRange = seg.docsHeaderDirRange(false);
+				if (dRange) extra.push(dRange);
+				await seg.fetch(extra, io, trace, true);
+				seg.info = (await seg.run(() => seg.reader.info(), io, trace, true)) as LexSegmentInfo;
+				await seg.fetch((await seg.run(() => seg.reader.plan_directories(), io, trace, true)) as Range[], io, trace, true);
+				seg.docsReady = true;
+				seg.keysReady = true;
+			}
+			// Release temporary whole-object fill buffer for large segments; keep only when whole segment is already in wasm.
+			seg.fillBuf = null;
 			seg.opened = true;
 			return seg;
 		} catch (e) {
@@ -153,15 +252,100 @@ export class LexSegment {
 		}
 	}
 
+	/** Exact byte range of `docs` header + directory from `meta.docs` (or the whole `docs` section when small). */
+	private docsHeaderDirRange(allowWhole: boolean): Range | null {
+		const sec = this.sections.get("docs");
+		if (!sec || !sec.len) return null;
+		if (allowWhole && this.fillBytes > 0 && sec.len <= WHOLE_DOCS_BYTES) return { offset: sec.offset, len: sec.len };
+		const md = this.meta?.docs;
+		if (md && typeof md.n === "number" && typeof md.bucket_docs === "number" && md.bucket_docs > 0) {
+			const buckets = Math.ceil(md.n / md.bucket_docs);
+			return { offset: sec.offset, len: Math.min(sec.len, 64 + 16 * buckets) };
+		}
+		return { offset: sec.offset, len: Math.min(sec.len, 64) };
+	}
+
+	/** Lazily fetches `docs` header + directory (+ initial buckets when `fillBytes > 0`) in one read (no-op once loaded). */
+	async ensureDocs(io: LexIo, trace?: BlobTrace): Promise<void> {
+		if (this.docsReady || !this.hasDocs) return;
+		if (this.docsLoading) return this.docsLoading;
+		const p = (async () => {
+			const sec = this.sections.get("docs");
+			const r = this.docsHeaderDirRange(true);
+			if (sec && r) {
+				// Prefetch up to WHOLE_DOCS_BYTES (128 KiB) starting at `docs` offset so header, directory and
+				// initial buckets arrive in one round trip; bytes past header+dir are tracked as transient.
+				const prefetchLen = this.fillBytes > 0 ? Math.min(sec.len, Math.max(r.len, WHOLE_DOCS_BYTES)) : r.len;
+				if (prefetchLen > r.len) {
+					await this.fetch([{ offset: r.offset, len: prefetchLen }], io, trace, true, r.offset + r.len);
+				} else {
+					await this.fetch([r], io, trace, true);
+				}
+			}
+			this.docsReady = true;
+		})();
+		this.docsLoading = p;
+		try {
+			await p;
+		} finally {
+			if (this.docsLoading === p) this.docsLoading = null;
+		}
+	}
+
+	/** Lazily fetches `keys` header + directory (no-op once loaded). */
+	async ensureKeys(io: LexIo, trace?: BlobTrace): Promise<void> {
+		if (this.keysReady || !this.hasKeys) return;
+		if (this.keysLoading) return this.keysLoading;
+		const p = (async () => {
+			const sec = this.sections.get("keys");
+			if (sec && sec.len) {
+				const prefetch = Math.min(sec.len, this.fillBytes > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
+				await this.fetch([{ offset: sec.offset, len: prefetch }], io, trace, true);
+			}
+			this.keysReady = true;
+		})();
+		this.keysLoading = p;
+		try {
+			await p;
+		} finally {
+			if (this.keysLoading === p) this.keysLoading = null;
+		}
+	}
+
 	get stats(): { numDocs: number; totalLen: number } {
 		return { numDocs: this.info?.numDocs ?? 0, totalLen: this.info?.totalLen ?? 0 };
 	}
 
-	/** Fetches `ranges` (coalesced) and feeds them; `resident` ranges are never evicted. */
-	private async fetch(ranges: Range[], io: LexIo, trace: BlobTrace | undefined, resident: boolean): Promise<void> {
+	/** Fetches `ranges` (coalesced) and feeds them; `resident` ranges (up to optional `residentEnd`) are never evicted. */
+	private async fetch(ranges: Range[], io: LexIo, trace: BlobTrace | undefined, resident: boolean, residentEnd?: number): Promise<void> {
 		const wanted = coalesce(ranges).filter((r) => r.offset < this.size).map((r) => ({ offset: r.offset, len: Math.min(r.len, this.size - r.offset) }));
 		const missing = this.reader.missing(new Float64Array(wanted.flatMap((r) => [r.offset, r.len]))) as Range[];
 		if (missing.length === 0) return;
+		const track = (m: Range) => {
+			if (!resident) {
+				this.transient.push(m);
+				this.transientBytes += m.len;
+			} else if (residentEnd !== undefined && m.offset + m.len > residentEnd) {
+				const resLen = Math.max(0, residentEnd - m.offset);
+				if (resLen > 0) this.resident.push({ offset: m.offset, len: resLen });
+				const tOff = m.offset + resLen;
+				const tLen = m.len - resLen;
+				if (tLen > 0) {
+					this.transient.push({ offset: tOff, len: tLen });
+					this.transientBytes += tLen;
+				}
+			} else {
+				this.resident.push(m);
+			}
+		};
+		// Serve directly from a whole-object fill buffer captured earlier in this open without re-reading the store.
+		if (this.fillBuf) {
+			for (const m of missing) {
+				this.reader.feed(m.offset, this.fillBuf.subarray(m.offset, m.offset + m.len));
+				track(m);
+			}
+			return;
+		}
 		const blobRanges: BlobRange[] = missing.map((r) => ({ offset: r.offset, length: r.len }));
 		// A small segment is cached whole on its first miss; a larger one is read by range with its size, so a cache
 		// with blocks serves it from them (a block miss reads and caches that block only, never the whole segment).
@@ -177,14 +361,15 @@ export class LexSegment {
 				}),
 			);
 		}
+		// If a `fill` read returned a view into the entire segment object during open, keep it until open completes
+		// so subsequent open steps avoid extra round trips.
+		if (!this.opened && opts.fill && parts.length === 1 && parts[0].byteOffset === 0 && parts[0].buffer.byteLength === this.size && this.size > parts[0].byteLength) {
+			this.fillBuf = new Uint8Array(parts[0].buffer);
+		}
 		for (let i = 0; i < missing.length; i++) {
 			this.reader.feed(missing[i].offset, parts[i]);
 			io.bytes += parts[i].byteLength;
-			if (resident) this.resident.push(missing[i]);
-			else {
-				this.transient.push(missing[i]);
-				this.transientBytes += missing[i].len;
-			}
+			track(missing[i]);
 		}
 		io.ranges += missing.length;
 		io.rounds += 1;
@@ -229,6 +414,10 @@ export class LexSegment {
 		}
 	}
 }
+
+const SEG_HINTS = new WeakMap<LexSearchResult, Map<number, number>>();
+/** Internal segment hints for lexical hits (used by `ThreadIndex.search` to skip older segments during `docs`). */
+export const segHintOf = (res: LexSearchResult | undefined): Map<number, number> | undefined => (res ? SEG_HINTS.get(res) : undefined);
 
 /** One result of a lexical search. */
 export interface LexHit {
@@ -485,61 +674,117 @@ export class LexIndex {
 			}),
 		);
 		spans.push(phaseSpan("score", tS - tt0, phaseStat(nowMs() - tS, trace, trS)));
-		const all: LexHit[] = [];
-		for (const p of packed) if (p) for (const h of parseHits(p)) all.push({ id: h.id, score: h.score });
-		// Ids are unique across live segments (older copies of a replaced id are tombstoned); keep the best anyway.
-		const best = new Map<number, number>();
-		for (const h of all) if ((best.get(h.id) ?? -Infinity) < h.score) best.set(h.id, h.score);
-		const hits = [...best].map(([id, score]) => ({ id, score })).sort((a, b) => b.score - a.score || a.id - b.id).slice(0, k);
-		return { hits, tokens, found, stats: { segments: lexSegs.length, numDocs, totalLen, df: dfRecord, io, ms: Date.now() - t0, trace: traced(hits, found) } };
+		const best = new Map<number, { score: number; segIdx: number }>();
+		for (let i = 0; i < packed.length; i++) {
+			const p = packed[i];
+			if (!p) continue;
+			const segIdx = this.segments.indexOf(lexSegs[i]);
+			for (const h of parseHits(p)) {
+				const prev = best.get(h.id);
+				if (!prev || h.score > prev.score || (h.score === prev.score && segIdx > prev.segIdx)) best.set(h.id, { score: h.score, segIdx });
+			}
+		}
+		const sorted = [...best].sort((a, b) => b[1].score - a[1].score || a[0] - b[0]).slice(0, k);
+		const hits = sorted.map(([id, v]) => ({ id, score: v.score }));
+		const segHint = new Map<number, number>();
+		for (const [id, v] of sorted) if (v.segIdx >= 0 && this.segments[v.segIdx].seg.hasDocs) segHint.set(id, v.segIdx);
+		const res: LexSearchResult = { hits, tokens, found, stats: { segments: lexSegs.length, numDocs, totalLen, df: dfRecord, io, ms: Date.now() - t0, trace: traced(hits, found) } };
+		if (segHint.size) SEG_HINTS.set(res, segHint);
+		return res;
 	}
 
 	/**
 	 * Resolves ids through the `docs` sections, newest segment first (the live copy of a replaced id is the newest
-	 * one not hidden by a later tombstone set). Ids with no live entry are absent from the result.
+	 * one not hidden by a later tombstone set). Runs candidate segments concurrently while preserving newest-wins
+	 * semantics. Ids with no live entry are absent from the result.
 	 */
-	async docs(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	async docs(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<number, DocRecord>();
-		let pending = [...new Set(ids)];
-		for (let i = this.segments.length - 1; i >= 0 && pending.length; i--) {
-			const { ref, seg } = this.segments[i];
-			if (!seg.hasDocs) continue;
-			const want = pending.filter((id) => !tombHides(this.tomb, id, ref.addedRev));
-			if (!want.length) continue;
-			const got = (await seg.run(() => seg.reader.docs_get(Uint32Array.from(want), opts.text ?? false), io, opts.trace)) as ({ id: number; meta: string; text: string | null; attrs: number } | null)[];
-			const resolved = new Set<number>();
-			got.forEach((g, j) => {
-				if (!g) return;
-				resolved.add(want[j]);
-				out.set(want[j], { id: want[j], meta: g.meta, attrs: g.attrs, ...(g.text !== null && opts.text ? { text: g.text } : {}) });
-			});
-			pending = pending.filter((id) => !resolved.has(id));
+		const unique = [...new Set(ids)];
+		if (!unique.length) return { docs: out, io };
+		const hint = opts.segHint;
+		const withText = opts.text ?? false;
+		const querySeg = async (i: number, want: number[]) => {
+			const { seg } = this.segments[i];
+			await seg.ensureDocs(io, opts.trace);
+			const got = (await seg.run(() => seg.reader.docs_get(Uint32Array.from(want), withText), io, opts.trace)) as ({ id: number; meta: string; text: string | null; attrs: number } | null)[];
+			return { want, got };
+		};
+		const mergeResults = (results: ({ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[] } | null)[]) => {
+			// Assemble newest segment first so the newest live copy always wins.
+			for (let i = results.length - 1; i >= 0; i--) {
+				const r = results[i];
+				if (!r) continue;
+				for (let j = 0; j < r.got.length; j++) {
+					const g = r.got[j];
+					const id = r.want[j];
+					if (!g || out.has(id)) continue;
+					out.set(id, { id, meta: g.meta, attrs: g.attrs, ...(g.text !== null && withText ? { text: g.text } : {}) });
+				}
+			}
+		};
+		// Query candidate segments concurrently. When a lexical segHint identifies the live segment holding an id
+		// (with `hasDocs`), query that segment directly so multi-segment indexes avoid reading `docs` from every
+		// newer segment that does not hold the id. Fall back to newer live segments if a hinted id is missing.
+		const results = await Promise.all(
+			this.segments.map(({ ref, seg }, i) => {
+				if (!seg.hasDocs) return null;
+				const want = unique.filter((id) => {
+					const hinted = hint?.get(id);
+					if (hinted !== undefined) return i === hinted;
+					return !tombHides(this.tomb, id, ref.addedRev);
+				});
+				return want.length ? querySeg(i, want) : null;
+			}),
+		);
+		mergeResults(results);
+		if (hint?.size) {
+			const missed = unique.filter((id) => !out.has(id) && hint.has(id));
+			if (missed.length) {
+				const fallback = await Promise.all(
+					this.segments.map(({ ref, seg }, i) => {
+						if (!seg.hasDocs) return null;
+						const want = missed.filter((id) => i > hint.get(id)! && !tombHides(this.tomb, id, ref.addedRev));
+						return want.length ? querySeg(i, want) : null;
+					}),
+				);
+				mergeResults(fallback);
+			}
 		}
 		return { docs: out, io };
 	}
 
 	/**
 	 * Resolves string keys to ids through the `keys` sections, newest segment first (a key's live entry is the
-	 * newest one whose id a later tombstone set does not hide). Keys with no live entry are absent.
+	 * newest one whose id a later tombstone set does not hide). Runs candidate segments concurrently.
 	 */
 	async resolveKeys(keys: readonly string[], opts: { trace?: BlobTrace } = {}): Promise<{ ids: Map<string, number>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<string, number>();
-		let pending = [...new Set(keys)];
-		for (let i = this.segments.length - 1; i >= 0 && pending.length; i--) {
-			const { ref, seg } = this.segments[i];
-			if (!seg.hasKeys) continue;
-			const got = (await seg.run(() => seg.reader.keys_get(pending), io, opts.trace)) as Float64Array;
-			const resolved = new Set<string>();
-			pending.forEach((key, j) => {
-				const id = got[j];
-				if (id < 0) return;
+		const unique = [...new Set(keys)];
+		if (!unique.length) return { ids: out, io };
+		const results = await Promise.all(
+			this.segments.map(async ({ ref, seg }) => {
+				if (!seg.hasKeys) return null;
+				await seg.ensureKeys(io, opts.trace);
+				const got = (await seg.run(() => seg.reader.keys_get(unique), io, opts.trace)) as Float64Array;
+				return { ref, got };
+			}),
+		);
+		const decided = new Set<string>();
+		for (let i = results.length - 1; i >= 0; i--) {
+			const r = results[i];
+			if (!r) continue;
+			for (let j = 0; j < unique.length; j++) {
+				const key = unique[j];
+				if (decided.has(key)) continue;
+				const id = r.got[j];
+				if (id < 0) continue;
 				// The newest copy decides: a hidden one means the key was deleted (or its id replaced under another key).
-				resolved.add(key);
-				if (!tombHides(this.tomb, id, ref.addedRev)) out.set(key, id);
-			});
-			pending = pending.filter((k) => !resolved.has(k));
+				decided.add(key);
+				if (!tombHides(this.tomb, id, r.ref.addedRev)) out.set(key, id);
+			}
 		}
 		return { ids: out, io };
 	}
@@ -555,7 +800,12 @@ export class LexIndex {
 		const after = opts.after;
 		const segs = this.segments.filter((s) => s.seg.hasKeys);
 		if (!limit || !segs.length) return { entries: [], more: false, io };
-		const pages = await Promise.all(segs.map(({ seg }) => seg.run(() => seg.reader.keys_list(prefix, after, limit), io, opts.trace) as Promise<{ entries: [string, number][]; more: boolean }>));
+		const pages = await Promise.all(
+			segs.map(async ({ seg }) => {
+				await seg.ensureKeys(io, opts.trace);
+				return seg.run(() => seg.reader.keys_list(prefix, after, limit), io, opts.trace) as Promise<{ entries: [string, number][]; more: boolean }>;
+			}),
+		);
 		// Newest segment first: the first copy of a key decides whether it is live. A segment page that stops early
 		// bounds what is known: keys past its last entry may have a newer copy there, so the merged page stops at the
 		// smallest such cursor and the caller continues from it.

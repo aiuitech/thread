@@ -208,4 +208,25 @@ describe("tombstones", () => {
 		expect(ids(tombForDelta(t, 5))).toEqual([]);
 		expect(tombFor(t, 4)).toBe(tombFor(t, 4)); // cached
 	});
+
+	it("tombHides matches maxRev before and after the 256-lookup switchover", async () => {
+		const { tombHides } = await import("../src/wire.js");
+		const s1 = Uint32Array.from({ length: 500 }, (_, i) => i * 2);
+		const s2 = Uint32Array.from({ length: 500 }, (_, i) => i * 2 + 1);
+		const t = buildTombState([
+			{ rev: 2, ids: s1 },
+			{ rev: 5, ids: s2, scope: "lexical" },
+			{ rev: 9, ids: Uint32Array.of(0, 10, 20), scope: "dense" },
+		]);
+		// Exercise > 300 checks so tombHides crosses from binary search to lazy maxRev map.
+		for (let i = 0; i < 400; i++) {
+			const id = i;
+			const expectHiddenRev1 = id % 2 === 0 ? true : id < 1000;
+			const expectHiddenRev3 = id % 2 === 1 && id < 1000;
+			expect(tombHides(t, id, 1)).toBe(expectHiddenRev1);
+			expect(tombHides(t, id, 3)).toBe(expectHiddenRev3);
+			// Dense-only tombstone at rev 9 must not hide lexical segments at rev 6.
+			expect(tombHides(t, id, 6)).toBe(false);
+		}
+	});
 });

@@ -40,28 +40,34 @@ impl Ord for MinHit {
 
 pub struct TopK {
     k: usize,
+    floor: f32,
     heap: BinaryHeap<MinHit>,
 }
 
 impl TopK {
     pub fn new(k: usize) -> Self {
-        TopK { k, heap: BinaryHeap::with_capacity(k + 1) }
+        Self::with_floor(k, f32::NEG_INFINITY)
     }
 
-    /// Lowest score currently retained, or -inf while the heap is not full.
+    /// Bounded top-k that ignores any candidate with `score <= floor`.
+    pub fn with_floor(k: usize, floor: f32) -> Self {
+        TopK { k, floor, heap: BinaryHeap::with_capacity(k + 1) }
+    }
+
+    /// Lowest score currently retained (or `floor` while the heap is not full).
     /// Candidates must beat this to enter.
     #[inline]
     pub fn threshold(&self) -> f32 {
         if self.heap.len() < self.k {
-            f32::NEG_INFINITY
+            self.floor
         } else {
-            self.heap.peek().map(|h| h.0.score).unwrap_or(f32::NEG_INFINITY)
+            self.heap.peek().map(|h| h.0.score).unwrap_or(self.floor).max(self.floor)
         }
     }
 
     #[inline]
     pub fn push(&mut self, id: u32, score: f32, idx: u32) {
-        if self.k == 0 {
+        if self.k == 0 || score <= self.floor {
             return;
         }
         if self.heap.len() < self.k {
@@ -187,5 +193,22 @@ mod tests {
         assert_eq!(back.len(), 3);
         assert_eq!(back[2], hits[0]);
         assert_eq!(&back[..2], &hits[..]);
+    }
+
+    #[test]
+    fn with_floor_prunes_below_or_equal_to_floor() {
+        let mut t = TopK::with_floor(3, 0.5);
+        assert_eq!(t.threshold(), 0.5);
+        t.push(1, 0.4, 0);
+        t.push(2, 0.5, 1); // equal to floor is rejected
+        t.push(3, 0.6, 2);
+        t.push(4, 0.9, 3);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.threshold(), 0.5); // not yet full, threshold stays at floor
+        t.push(5, 0.7, 4);
+        assert_eq!(t.threshold(), 0.6); // full, threshold rises above floor
+        t.push(6, 0.55, 5);
+        let ids: Vec<u32> = t.into_sorted().iter().map(|h| h.id).collect();
+        assert_eq!(ids, vec![4, 5, 3]);
     }
 }

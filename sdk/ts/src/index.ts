@@ -26,7 +26,7 @@ import { normalizeRows, resolveEmbedder, splitRows, type EmbedKind, type EmbedOp
 import { compileFilter, packAttrs, unpackAttrs, validateSchema, type AttrFieldSpec, type AttrFilterExpr, type AttrSchema, type AttrValues } from "./attrs.js";
 import { chooseRouting, groupedTableOf, hasDense, keys, manifestFiles, parseManifest, resolveLexConfig, slabRevOf, ThreadError, type DeltaRef, type LexConfig, type Manifest, type QueryDefaults, type ResolvedLexConfig, type RoutingOption, type SegmentRef } from "./wire.js";
 import { asF32, baseKeysOf, getRequired, loadRevState, resolveTarget, snapshotKeys, type RevTimeline } from "./revision.js";
-import { LexIndex, LexSegment, MAX_LIST_KEYS, type DocRecord, type KeyPage, type LexIo, type LexSearchOptions, type LexSearchResult, type ListKeysOptions } from "./lex.js";
+import { LexIndex, LexSegment, MAX_LIST_KEYS, segHintOf, type DocRecord, type KeyPage, type LexIo, type LexSearchOptions, type LexSearchResult, type ListKeysOptions } from "./lex.js";
 import { ColdRouting } from "./cold.js";
 import { isPackHeader, PackedBlobStore, PrefetchStore } from "./pack.js";
 import { fetchWarmPack, revisionSlabKeys, seedWarmPack, WarmPrefixStore, type PrefixSeed, type WarmPackStats } from "./warm.js";
@@ -769,13 +769,11 @@ export class ThreadIndex {
 		const hasText = typeof req.text === "string" && req.text.trim().length > 0;
 		this.maybeRefresh();
 		// The query text is embedded for the dense list when the index can (and no vector was given).
-		let vector = req.vector;
-		if (hasText && vector === undefined && req.embed !== false && this.hasDense && (req.embed || this.canEmbed)) {
-			const tE = nowMs();
-			vector = (await this.embed([req.text!], "query"))[0];
-			spans.push({ name: "embed", start: roundMs(tE - tt0), ms: roundMs(nowMs() - tE) });
-		}
-		const hasVector = vector !== undefined;
+		// Run the embedding call concurrently with the lexical search so the network round trip to the
+		// embedding model overlaps segment opening, term lookup and BM25 scoring.
+		const willEmbed = hasText && req.vector === undefined && req.embed !== false && this.hasDense && (req.embed || this.canEmbed);
+		if (willEmbed && !this.canEmbed) await this.embed([req.text!], "query");
+		const hasVector = req.vector !== undefined || willEmbed;
 		// Mode, list depth, RRF constant and weights are resolved by the core against `manifest.lex.defaults`.
 		const lexCfg = this.revState.manifest.lex;
 		// A text the index embedded is a dense query; it is also a BM25 query when the generation has a lexical index.
@@ -801,19 +799,54 @@ export class ThreadIndex {
 		let lexical: LexSearchResult | undefined;
 		let fused: W.SearchHits;
 		let tFuse = 0;
+		let denseDone = false;
+		const specDocs: {
+			p: Promise<{ docs: Map<number, DocRecord>; io: LexIo } | null> | null;
+			warm: Promise<LexIo | null> | null;
+			start: number | null;
+			end: number | null;
+		} = { p: null, warm: null, start: null, end: null };
+		const docsTrace = newTrace();
+		if (req.docs && willEmbed && !lexText && this.lexConfig != null) {
+			// Vector-only text search with `docs`: open lexical segments and prefetch `docs` headers/directories/buckets
+			// during the embedding RPC (no contention with dense slab reads), so post-dense resolution only fetches hit texts.
+			specDocs.start = nowMs();
+			specDocs.warm = (async () => {
+				try {
+					const lex = await this.lexIndex();
+					const warmIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+					await Promise.all(lex.segments.map(({ seg }) => (seg.hasDocs ? seg.ensureDocs(warmIo, docsTrace) : null)));
+					return warmIo;
+				} catch {
+					return null;
+				} finally {
+					specDocs.end = nowMs();
+				}
+			})();
+		}
 		try {
 			[dense, lexical] = await Promise.all([
 				hasVector
 					? (async () => {
-							const t = Date.now();
-							const s0 = nowMs() - tt0;
-							const q = await this.queryInner(vector!, { ...req.dense, topK: depth, ...(filter ? { filter } : {}) });
-							const allowed = req.ids ? new Set(req.ids) : null;
-							const r = allowed ? { ...q, hits: q.hits.filter((h) => allowed.has(h.id)) } : q;
-							tDense = Date.now() - t;
-							const e = r.stats.trace;
-							spans.push({ name: "dense", start: roundMs(s0), ms: e.ms, io: e.io, children: shiftSpans(e.spans, s0) });
-							return r;
+							try {
+								let vector = req.vector;
+								if (willEmbed) {
+									const tE = nowMs();
+									vector = (await this.embed([req.text!], "query"))[0];
+									spans.push({ name: "embed", start: roundMs(tE - tt0), ms: roundMs(nowMs() - tE) });
+								}
+								const t = Date.now();
+								const s0 = nowMs() - tt0;
+								const q = await this.queryInner(vector!, { ...req.dense, topK: depth, ...(filter ? { filter } : {}) });
+								const allowed = req.ids ? new Set(req.ids) : null;
+								const r = allowed ? { ...q, hits: q.hits.filter((h) => allowed.has(h.id)) } : q;
+								tDense = Date.now() - t;
+								const e = r.stats.trace;
+								spans.push({ name: "dense", start: roundMs(s0), ms: e.ms, io: e.io, children: shiftSpans(e.spans, s0) });
+								return r;
+							} finally {
+								denseDone = true;
+							}
 						})()
 					: Promise.resolve(undefined),
 				lexText
@@ -824,6 +857,17 @@ export class ThreadIndex {
 							tLex = Date.now() - t;
 							const e = r.stats.trace;
 							spans.push({ name: "lexical", start: roundMs(s0), ms: e.ms, io: e.io, children: shiftSpans(e.spans, s0) });
+							if (req.docs && hasVector && !denseDone && r.hits.length) {
+								// Overlap docs directory/bucket loading and highest-probability lexical hits with in-flight embed/dense.
+								const prefetchK = Math.max(1, Math.min(topK, Math.ceil(topK / 2)));
+								const prefetchIds = r.hits.slice(0, prefetchK).map((h) => h.id);
+								specDocs.start = nowMs();
+								specDocs.p = this.docsInner(prefetchIds, { text: req.docs === "text", trace: docsTrace, segHint: segHintOf(r) })
+									.catch(() => null)
+									.finally(() => {
+										specDocs.end = nowMs();
+									});
+							}
 							return r;
 						})()
 					: Promise.resolve(undefined),
@@ -853,15 +897,33 @@ export class ThreadIndex {
 		if (req.docs && hits.length) {
 			const t = Date.now();
 			const s0 = nowMs();
-			const docsTrace = newTrace();
-			const r = await this.docsInner(
-				hits.map((h) => h.id),
-				{ text: req.docs === "text", trace: docsTrace },
-			);
-			docsIo = r.io;
-			for (const h of hits) h.doc = r.docs.get(h.id) ?? null;
+			const segHint = segHintOf(lexical);
+			const warmIo = specDocs.warm ? await specDocs.warm : null;
+			const spec = specDocs.p ? await specDocs.p : null;
+			const docsMap = spec ? new Map(spec.docs) : new Map<number, DocRecord>();
+			const io: LexIo = {
+				rounds: (warmIo?.rounds ?? 0) + (spec?.io.rounds ?? 0),
+				ranges: (warmIo?.ranges ?? 0) + (spec?.io.ranges ?? 0),
+				bytes: (warmIo?.bytes ?? 0) + (spec?.io.bytes ?? 0),
+			};
+			const missing = hits.filter((h) => !docsMap.has(h.id)).map((h) => h.id);
+			let restMs = 0;
+			if (missing.length) {
+				const r0 = nowMs();
+				const rest = await this.docsInner(missing, { text: req.docs === "text", trace: docsTrace, segHint });
+				restMs = nowMs() - r0;
+				for (const [id, d] of rest.docs) docsMap.set(id, d);
+				io.rounds += rest.io.rounds;
+				io.ranges += rest.io.ranges;
+				io.bytes += rest.io.bytes;
+			}
+			docsIo = io;
+			for (const h of hits) h.doc = docsMap.get(h.id) ?? null;
 			tDocs = Date.now() - t;
-			spans.push({ name: "docs", start: roundMs(s0 - tt0), ms: roundMs(nowMs() - s0), io: ioOf(docsTrace) });
+			const specMs = specDocs.start !== null && specDocs.end !== null ? Math.max(0, specDocs.end - specDocs.start) : 0;
+			const startAt = specDocs.start ?? s0;
+			const totalDocsMs = specDocs.start !== null ? specMs + restMs : nowMs() - s0;
+			spans.push({ name: "docs", start: roundMs(startAt - tt0), ms: roundMs(totalDocsMs), io: ioOf(docsTrace) });
 		}
 		spans.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
 		const trace = envelope({
@@ -915,7 +977,7 @@ export class ThreadIndex {
 		return this.docsInner(ids, opts);
 	}
 
-	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
 		if (!this.lexConfig) return { docs: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
 		return this.thread.withRecovery("docs", async () => (await this.lexIndex()).docs(ids, opts));
@@ -1016,7 +1078,7 @@ export class ThreadIndex {
 			state.segments.map(async (ref) => {
 				const cached = this.segCache.get(ref.key);
 				if (cached && cached.epoch === epoch) return { ref, seg: cached.seg };
-				const seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes });
+				const seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true });
 				if (epoch === this.thread.epoch && !this.closed) this.segCache.set(ref.key, { seg, epoch });
 				return { ref, seg };
 			}),
@@ -1156,7 +1218,7 @@ export class ThreadIndex {
 					if (cached && cached.epoch === epoch) return { ref, seg: cached.seg };
 					let loading = this.segLoading.get(ref.key);
 					if (!loading) {
-						loading = LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes }).then((seg) => {
+						loading = LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true }).then((seg) => {
 							if (epoch === this.thread.epoch && !this.closed) this.segCache.set(ref.key, { seg, epoch });
 							return seg;
 						});
