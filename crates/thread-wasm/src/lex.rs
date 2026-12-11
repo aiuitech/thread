@@ -658,21 +658,29 @@ impl SegmentReader {
     }
 
     /// Opens the container and reads `meta`. Returns `{hasLex, hasDocs, hasKeys, tokenizer:
-    /// json|null, meta: json, sections: [{name, offset, len}]}`.
+    /// json|null, meta: json, headerBytes: number, sections: [{name, offset, len}]}`.
     pub fn open(&mut self) -> Result<JsValue, JsValue> {
         let seg = match Segment::open(&self.source) {
             Ok(s) => s,
             Err(e) => return Err(self.fail_index(e)),
         };
+        let table_end = container::HEADER_LEN
+            + (seg.container().sections().len() as u64) * container::ENTRY_LEN;
+        let meta_end = seg
+            .section(container::SEC_META)
+            .map(|r| r.end())
+            .unwrap_or(0);
+        let header_bytes = table_end.max(meta_end);
         let mut s = format!(
-            r#"{{"hasLex":{},"hasDocs":{},"hasKeys":{},"tokenizer":{},"meta":{},"sections":["#,
+            r#"{{"hasLex":{},"hasDocs":{},"hasKeys":{},"tokenizer":{},"meta":{},"headerBytes":{},"sections":["#,
             seg.has_lex(),
             seg.has_docs(),
             seg.has_keys(),
             seg.tokenizer()
                 .map(|c| c.to_json())
                 .unwrap_or_else(|| "null".into()),
-            seg.meta()
+            seg.meta(),
+            header_bytes
         );
         for (i, (name, r)) in seg.container().sections().iter().enumerate() {
             if i > 0 {
@@ -820,6 +828,45 @@ impl SegmentReader {
         }
         plan.coalesce(thread_core::lex::PLAN_GAP);
         Ok(ranges_value(plan.ranges()))
+    }
+
+    /// Lexical section header fields only (for lazy opens without touching `docs`/`keys` headers).
+    /// Reads counts directly from the `terms` header so it never depends on optional `meta.lex`.
+    pub fn lex_info(&mut self) -> Result<JsValue, JsValue> {
+        if !self.seg()?.has_lex() {
+            return Ok(json_parse(
+                r#"{"numDocs":0,"totalLen":0,"numTerms":0,"numPostings":0,"k1":0,"b":0,"lengths":null,"bucketTerms":0,"termsDirectoryBytes":0,"termsBytes":0,"postingsBytes":0,"termsDirRanges":[]}"#,
+            ));
+        }
+        let postings_len = self.section(container::SEC_POSTINGS)?.len;
+        let json = self.with_terms(|t| {
+            let mut plan = t.plan_directory();
+            plan.coalesce(thread_core::lex::PLAN_GAP);
+            let mut dirs = String::from("[");
+            for (i, r) in plan.ranges().iter().enumerate() {
+                if i > 0 {
+                    dirs.push(',');
+                }
+                dirs.push_str(&format!(r#"{{"offset":{},"len":{}}}"#, r.offset, r.len));
+            }
+            dirs.push(']');
+            Ok(format!(
+                r#"{{"numDocs":{},"totalLen":{},"numTerms":{},"numPostings":{},"k1":{},"b":{},"lengths":{},"bucketTerms":{},"termsDirectoryBytes":{},"termsBytes":{},"postingsBytes":{},"termsDirRanges":{}}}"#,
+                t.num_docs(),
+                t.total_len(),
+                t.len(),
+                t.num_postings(),
+                t.k1(),
+                t.b(),
+                json_str(t.lengths().name()),
+                t.bucket_terms(),
+                t.directory_nbytes(),
+                t.nbytes(),
+                postings_len,
+                dirs
+            ))
+        })?;
+        Ok(json_parse(&json))
     }
 
     /// Only the `terms` directory (for lazy opens that defer `docs` and `keys` until needed).

@@ -190,60 +190,55 @@ mod simd {
             + (i32x4_extract_lane::<1>(v) + i32x4_extract_lane::<3>(v))
     }
 
-    /// Integer SIMD dot of deinterleaved `q_ev`/`q_od` (`i16`, length `nb`) against packed signed 4-bit nibbles `code4`.
-    /// Each `i32x4_dot_i16x8` does 8 multiplies + 4 adds in one instruction (pmaddwd on x86) with no shuffles or float casts.
-    pub fn dot_i16_i4_simd(q_ev: &[i16], q_od: &[i16], code4: &[u8]) -> i32 {
+    /// Integer SIMD dot of deinterleaved `q_ev`/`q_od` (`i16`, `|q| <= 16384`, length `nb`) against packed signed
+    /// 4-bit nibbles `code4`. Flushes every 1024 bytes (2048 dims) into `f32` so `i32` lanes never overflow at any
+    /// dimension (each chunk adds at most `256 * 2 * 16384 * 7 = 58.7M` per lane, well below `i32::MAX`).
+    pub(super) fn dot_i16_i4_simd(q_ev: &[i16], q_od: &[i16], code4: &[u8]) -> f32 {
         let nb = code4.len();
-        debug_assert_eq!(q_ev.len(), nb);
-        debug_assert_eq!(q_od.len(), nb);
-        let blocks = nb / 16;
+        assert_eq!(q_ev.len(), nb);
+        assert_eq!(q_od.len(), nb);
         let (pe, po, pc) = (q_ev.as_ptr(), q_od.as_ptr(), code4.as_ptr());
-        let (mut a0, mut a1, mut a2, mut a3) = (i32x4_splat(0), i32x4_splat(0), i32x4_splat(0), i32x4_splat(0));
-        for i in 0..blocks {
-            let o = i * 16;
-            // SAFETY: o + 16 <= nb for all three slices; v128_load is unaligned.
-            unsafe {
-                let v = v128_load(pc.add(o) as *const v128);
-                let ev = i8x16_shr(i8x16_shl(v, 4), 4);
-                let od = i8x16_shr(v, 4);
-                a0 = i32x4_add(a0, i32x4_dot_i16x8(i16x8_extend_low_i8x16(ev), v128_load(pe.add(o) as *const v128)));
-                a1 = i32x4_add(a1, i32x4_dot_i16x8(i16x8_extend_high_i8x16(ev), v128_load(pe.add(o + 8) as *const v128)));
-                a2 = i32x4_add(a2, i32x4_dot_i16x8(i16x8_extend_low_i8x16(od), v128_load(po.add(o) as *const v128)));
-                a3 = i32x4_add(a3, i32x4_dot_i16x8(i16x8_extend_high_i8x16(od), v128_load(po.add(o + 8) as *const v128)));
-            }
-        }
-        let mut s = hsum_i32(i32x4_add(i32x4_add(a0, a1), i32x4_add(a2, a3)));
-        for i in blocks * 16..nb {
-            s += (q_ev[i] as i32) * (super::nib_lo(code4[i]) as i32) + (q_od[i] as i32) * (super::nib_hi(code4[i]) as i32);
-        }
-        s
-    }
-
-    /// Integer SIMD dot of `q_i16` (`|q_i16| <= 8192`) against int8 `code`. Flushes every 256 dims to f32 so i32 never overflows.
-    pub fn dot_i16_i8_simd(q_i16: &[i16], code: &[i8]) -> f32 {
-        let n = q_i16.len();
-        debug_assert_eq!(code.len(), n);
-        let (pq, pc) = (q_i16.as_ptr(), code.as_ptr());
         let mut total = 0.0f32;
         let mut i = 0usize;
-        while i + 16 <= n {
-            let chunk_end = (i + 256).min(n & !15);
-            let (mut a0, mut a1) = (i32x4_splat(0), i32x4_splat(0));
+        let vec_end = nb & !15;
+        while i < vec_end {
+            let chunk_end = (i + 1024).min(vec_end);
+            let (mut a0, mut a1, mut a2, mut a3) =
+                (i32x4_splat(0), i32x4_splat(0), i32x4_splat(0), i32x4_splat(0));
             while i < chunk_end {
+                // SAFETY: i + 16 <= nb for all three slices; v128_load is unaligned.
                 unsafe {
                     let v = v128_load(pc.add(i) as *const v128);
-                    a0 = i32x4_add(a0, i32x4_dot_i16x8(i16x8_extend_low_i8x16(v), v128_load(pq.add(i) as *const v128)));
-                    a1 = i32x4_add(a1, i32x4_dot_i16x8(i16x8_extend_high_i8x16(v), v128_load(pq.add(i + 8) as *const v128)));
+                    let ev = i8x16_shr(i8x16_shl(v, 4), 4);
+                    let od = i8x16_shr(v, 4);
+                    a0 = i32x4_add(
+                        a0,
+                        i32x4_dot_i16x8(i16x8_extend_low_i8x16(ev), v128_load(pe.add(i) as *const v128)),
+                    );
+                    a1 = i32x4_add(
+                        a1,
+                        i32x4_dot_i16x8(i16x8_extend_high_i8x16(ev), v128_load(pe.add(i + 8) as *const v128)),
+                    );
+                    a2 = i32x4_add(
+                        a2,
+                        i32x4_dot_i16x8(i16x8_extend_low_i8x16(od), v128_load(po.add(i) as *const v128)),
+                    );
+                    a3 = i32x4_add(
+                        a3,
+                        i32x4_dot_i16x8(i16x8_extend_high_i8x16(od), v128_load(po.add(i + 8) as *const v128)),
+                    );
                 }
                 i += 16;
             }
-            total += hsum_i32(i32x4_add(a0, a1)) as f32;
+            total += hsum_i32(i32x4_add(i32x4_add(a0, a1), i32x4_add(a2, a3))) as f32;
         }
-        while i < n {
-            total += (q_i16[i] as f32) * (code[i] as f32);
+        let mut tail = 0i64;
+        while i < nb {
+            tail += (q_ev[i] as i64) * (super::nib_lo(code4[i]) as i64)
+                + (q_od[i] as i64) * (super::nib_hi(code4[i]) as i64);
             i += 1;
         }
-        total
+        total + (tail as f32)
     }
 
     pub fn dot_f32_i8_simd(q: &[f32], code: &[i8]) -> f32 {
@@ -305,7 +300,7 @@ mod simd {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub use simd::{dot_f32_i4_simd, dot_f32_i8_simd, dot_i16_i4_simd, dot_i16_i8_simd, dot_simd};
+pub use simd::{dot_f32_i4_simd, dot_f32_i8_simd, dot_simd};
 
 /// Query quantized once to `i16` and deinterleaved into even/odd dims for fast SQ4 slab scanning.
 pub struct PreparedQueryI4 {
@@ -322,7 +317,11 @@ impl PreparedQueryI4 {
             max_abs = max_abs.max(v.abs());
         }
         if max_abs == 0.0 || !max_abs.is_finite() {
-            return PreparedQueryI4 { q_ev: vec![0; nb], q_od: vec![0; nb], inv_scale: 0.0 };
+            return PreparedQueryI4 {
+                q_ev: vec![0; nb],
+                q_od: vec![0; nb],
+                inv_scale: 0.0,
+            };
         }
         let scale = 16384.0 / max_abs;
         let mut q_ev = Vec::with_capacity(nb);
@@ -331,62 +330,28 @@ impl PreparedQueryI4 {
             q_ev.push((q[2 * i] * scale).round_ties_even().clamp(-16384.0, 16384.0) as i16);
             q_od.push((q[2 * i + 1] * scale).round_ties_even().clamp(-16384.0, 16384.0) as i16);
         }
-        PreparedQueryI4 { q_ev, q_od, inv_scale: max_abs / 16384.0 }
+        PreparedQueryI4 {
+            q_ev,
+            q_od,
+            inv_scale: max_abs / 16384.0,
+        }
     }
 
     #[inline]
     pub fn dot_i4(&self, code4: &[u8]) -> f32 {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            return (dot_i16_i4_simd(&self.q_ev, &self.q_od, code4) as f32) * self.inv_scale;
+            return simd::dot_i16_i4_simd(&self.q_ev, &self.q_od, code4) * self.inv_scale;
         }
         #[allow(unreachable_code)]
         {
             let nb = code4.len();
-            let mut s = 0i32;
-            for i in 0..nb {
-                s += (self.q_ev[i] as i32) * (nib_lo(code4[i]) as i32)
-                    + (self.q_od[i] as i32) * (nib_hi(code4[i]) as i32);
-            }
-            (s as f32) * self.inv_scale
-        }
-    }
-}
-
-/// Query quantized once to `i16` (`|q_i16| <= 8192`) for fast SQ8 delta/v1 scanning.
-pub struct PreparedQueryI8 {
-    q_i16: Vec<i16>,
-    inv_scale: f32,
-}
-
-impl PreparedQueryI8 {
-    pub fn new(q: &[f32]) -> Self {
-        let mut max_abs = 0.0f32;
-        for &v in q {
-            max_abs = max_abs.max(v.abs());
-        }
-        if max_abs == 0.0 || !max_abs.is_finite() {
-            return PreparedQueryI8 { q_i16: vec![0; q.len()], inv_scale: 0.0 };
-        }
-        let scale = 8192.0 / max_abs;
-        let q_i16 = q
-            .iter()
-            .map(|&v| (v * scale).round_ties_even().clamp(-8192.0, 8192.0) as i16)
-            .collect();
-        PreparedQueryI8 { q_i16, inv_scale: max_abs / 8192.0 }
-    }
-
-    #[inline]
-    pub fn dot_i8(&self, code: &[i8]) -> f32 {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            return dot_i16_i8_simd(&self.q_i16, code) * self.inv_scale;
-        }
-        #[allow(unreachable_code)]
-        {
+            assert_eq!(self.q_ev.len(), nb);
+            assert_eq!(self.q_od.len(), nb);
             let mut s = 0i64;
-            for (&qi, &ci) in self.q_i16.iter().zip(code) {
-                s += (qi as i64) * (ci as i64);
+            for i in 0..nb {
+                s += (self.q_ev[i] as i64) * (nib_lo(code4[i]) as i64)
+                    + (self.q_od[i] as i64) * (nib_hi(code4[i]) as i64);
             }
             (s as f32) * self.inv_scale
         }
@@ -580,7 +545,7 @@ mod tests {
 
     #[test]
     fn prepared_query_i4_matches_f32_dot() {
-        for dim in [16usize, 32, 384, 1024, 1536] {
+        for dim in [16usize, 32, 384, 1024, 1536, 32768] {
             let mut q = vec![0.0f32; dim];
             for (i, x) in q.iter_mut().enumerate() {
                 *x = (((i * 37 + 11) % 200) as f32 - 100.0) / 100.0;
@@ -596,39 +561,23 @@ mod tests {
             let prep = PreparedQueryI4::new(&q);
             let approx = prep.dot_i4(&code4);
             assert!(
-                (exact - approx).abs() < 1e-2,
-                "dim={dim} exact={exact} approx={approx}"
-            );
-        }
-        let zero = PreparedQueryI4::new(&vec![0.0f32; 32]);
-        assert_eq!(zero.dot_i4(&vec![0x77u8; 16]), 0.0);
-    }
-
-    #[test]
-    fn prepared_query_i8_matches_f32_dot_across_large_dims() {
-        for dim in [16usize, 256, 512, 1024, 1536] {
-            let mut q = vec![0.0f32; dim];
-            for (i, x) in q.iter_mut().enumerate() {
-                *x = (((i * 41 + 7) % 200) as f32 - 100.0) / 100.0;
-            }
-            normalize(&mut q);
-            let code: Vec<i8> = (0..dim).map(|i| (((i * 19 + 1) % 255) as i32 - 127) as i8).collect();
-            let exact = dot_f32_i8(&q, &code);
-            let prep = PreparedQueryI8::new(&q);
-            let approx = prep.dot_i8(&code);
-            assert!(
                 (exact - approx).abs() < 2e-2,
                 "dim={dim} exact={exact} approx={approx}"
             );
         }
-        // Extreme values across >256 dims must not overflow i32 accumulators.
-        let q = vec![1.0f32; 1024];
-        let code = vec![127i8; 1024];
-        let prep = PreparedQueryI8::new(&q);
-        let approx = prep.dot_i8(&code);
-        assert!((approx - 1024.0 * 127.0).abs() < 1.0, "got {approx}");
-        let zero = PreparedQueryI8::new(&vec![0.0f32; 32]);
-        assert_eq!(zero.dot_i8(&vec![127i8; 32]), 0.0);
+        // Extreme all-positive 32768-dim unit vector must not overflow integer accumulators.
+        let dim = 32_768usize;
+        let v = 1.0f32 / (dim as f32).sqrt();
+        let q = vec![v; dim];
+        let code4 = vec![0x77u8; dim / 2]; // every nibble = +7
+        let exact = dot_f32_i4(&q, &code4);
+        let approx = PreparedQueryI4::new(&q).dot_i4(&code4);
+        assert!(
+            (exact - approx).abs() < 1e-4 * exact.abs().max(1.0),
+            "dim={dim} exact={exact} approx={approx}"
+        );
+        let zero = PreparedQueryI4::new(&vec![0.0f32; 32]);
+        assert_eq!(zero.dot_i4(&vec![0x77u8; 16]), 0.0);
     }
 }
 

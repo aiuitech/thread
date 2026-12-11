@@ -547,4 +547,116 @@ describe("LexSegment paging", () => {
 		lex.free();
 		for (const s of segs) s.seg.free();
 	});
+
+	it("pins hybrid search to one revision across concurrent writes and compaction during embed", async () => {
+		const b = await buildGen("pin", 2, { n: 20, dim: 8 });
+		const ix = await thread.open({ store: b.store, cache: false, refreshInterval: 0 });
+		await ix.configureLexical({ text: true });
+		const r = rng(19);
+		const vecs = unitRows(4, b.dim, r);
+		await ix.upsert({ ids: [1], vectors: [vecs.subarray(0, b.dim)], texts: ["alpha one"], metas: ["m1"] });
+		await ix.upsert({ ids: [2], vectors: [vecs.subarray(b.dim, 2 * b.dim)], texts: ["beta two"], metas: ["m2"] });
+		await ix.upsert({ ids: [7], vectors: [vecs.subarray(2 * b.dim, 3 * b.dim)], texts: ["alpha seven"], metas: ["m7"] });
+		// Add custom embedding config to the head manifest.
+		const mKey = keys.manifest("pin", ix.rev);
+		const rawM = JSON.parse(new TextDecoder().decode((await b.store.get(mKey))!)) as Record<string, unknown>;
+		rawM.embedding = { provider: "custom", model: "test-8d", dim: b.dim };
+		await b.store.put(mKey, JSON.stringify(rawM));
+		const cur = JSON.parse(new TextDecoder().decode((await b.store.get(keys.current()))!)) as Record<string, unknown>;
+		cur.manifest = rawM;
+		await b.store.put(keys.current(), JSON.stringify(cur));
+
+		let resumeEmbed!: () => void;
+		let embedStarted!: () => void;
+		const embedGate = new Promise<void>((res) => (resumeEmbed = res));
+		const embedRunning = new Promise<void>((res) => (embedStarted = res));
+		const handle = await thread.open({
+			store: b.store,
+			cache: false,
+			refreshInterval: 0,
+			embed: async () => {
+				embedStarted();
+				await embedGate;
+				return [vecs.subarray(0, b.dim)];
+			},
+		});
+		const searchP = handle.search({ text: "alpha", topK: 5, docs: "text" });
+		await embedRunning;
+		// Mutate the same handle mid-embed: delete 1 & 7, insert 8, compact 3 segments into 1.
+		await handle.delete([1, 7]);
+		await handle.upsert({ ids: [8], vectors: [vecs.subarray(0, b.dim)], texts: ["alpha eight"], metas: ["m8"] });
+		await handle.compactSegments();
+		resumeEmbed();
+		const res = await searchP;
+		// Result must come purely from the pre-mutation snapshot: never include id 8, and both 1 & 7 resolve docs.
+		expect(res.hits.some((h) => h.id === 8)).toBe(false);
+		for (const h of res.hits) if (h.id === 1 || h.id === 7) expect(h.doc?.text).toContain("alpha");
+		handle.close();
+		ix.close();
+	});
+
+	it("small segment respects transientBudget: 0 and ignores zero-padded range views", async () => {
+		const store = new MemoryBlobStore();
+		const job = new w.SegmentJob("{}", 1.2, 0.75, "exact", 16, true, true, 16, false, 0);
+		for (let i = 0; i < 400; i++) job.add(i, `document ${i} term${i} common`, `meta ${i}`);
+		const bytes = job.finish();
+		expect(bytes.byteLength).toBeLessThan(256 * 1024);
+		await store.put("seg-small", bytes);
+		const io = { rounds: 0, ranges: 0, bytes: 0 };
+		const seg = await LexSegment.open(w, store, { seq: 1, key: "seg-small", addedRev: 1, count: 400, bytes: bytes.byteLength, lex: true, docs: true, text: true }, thread.epoch, io, undefined, { lazy: true, transientBudget: 0 });
+		// Only container header + meta + terms header + terms directory remain held after trim.
+		expect(seg.heldBytes()).toBeLessThan(bytes.byteLength / 2);
+		seg.free();
+
+		// A store returning a requested range as a view into a segment-sized zero-padded buffer must not corrupt open/search.
+		const paddedStore = Object.assign(Object.create(store), {
+			get: async (key: string, range?: { offset: number; length: number }) => {
+				const full = (await store.get(key))!;
+				if (!range) return full;
+				const backing = new Uint8Array(full.byteLength);
+				backing.set(full.subarray(range.offset, range.offset + range.length), range.offset);
+				return backing.subarray(range.offset, range.offset + range.length);
+			},
+			getRanges: undefined,
+		});
+		const io2 = { rounds: 0, ranges: 0, bytes: 0 };
+		const seg2 = await LexSegment.open(w, paddedStore, { seq: 1, key: "seg-small", addedRev: 1, count: 400, bytes: bytes.byteLength, lex: true, docs: true, text: true }, thread.epoch, io2, undefined, { lazy: true });
+		const q = { rounds: 0, ranges: 0, bytes: 0 };
+		const infos = await seg2.run(() => seg2.reader.lookup(["term399"]), q);
+		expect(infos[0]).toBe(1);
+		seg2.free();
+	});
+
+	it("newest-first docs and resolveKeys succeed even when an unreadable older segment fails", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "nf", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		await ix.upsert({ keys: ["old"], texts: ["old text"], metas: ["m-old"] });
+		await ix.upsert({ keys: ["new"], texts: ["new text"], metas: ["m-new"], replace: false });
+		const oldSegKey = ix.segments[0].key;
+		// Warm segment opens, then make subsequent reads of only the older segment fail.
+		await ix.search({ text: "new", topK: 5 });
+		const origGet = store.get.bind(store);
+		const origGetRanges = store.getRanges.bind(store);
+		let failOld = true;
+		store.get = async (key, range, opts) => {
+			if (failOld && key === oldSegKey) throw new Error("old segment unavailable");
+			return origGet(key, range, opts);
+		};
+		store.getRanges = async (key, ranges, opts) => {
+			if (failOld && key === oldSegKey) throw new Error("old segment unavailable");
+			return origGetRanges(key, ranges, opts);
+		};
+		// Force re-fetch of docs/keys by opening a fresh handle where seg1 is readable and seg0 fails on docs/keys.
+		failOld = false;
+		const reader = await thread.open({ store, cache: false, refreshInterval: 0, lexTransientBytes: 0 });
+		await reader.search({ text: "new", topK: 5 });
+		failOld = true;
+		const gotKey = await reader.get(["new"], { text: true });
+		expect(gotKey.records.get("new")?.text).toBe("new text");
+		const gotDoc = await reader.docs([gotKey.records.get("new")!.id], { text: true });
+		expect(gotDoc.docs.get(gotKey.records.get("new")!.id)?.text).toBe("new text");
+		reader.close();
+		ix.close();
+	});
 });

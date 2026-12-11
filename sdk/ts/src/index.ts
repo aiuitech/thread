@@ -358,6 +358,23 @@ interface BaseSlot extends Base {
 	dropped: boolean;
 }
 
+interface SegSlot {
+	seg: LexSegment;
+	epoch: number;
+	users: number;
+	dropped: boolean;
+}
+
+interface LexSlot {
+	rev: number;
+	gen: string;
+	index: LexIndex;
+	segs: SegSlot[];
+	epoch: number;
+	users: number;
+	dropped: boolean;
+}
+
 /** An opened index: one (gen, rev) snapshot plus the generation's routing table in wasm memory. */
 export class ThreadIndex {
 	readonly store: BlobStore;
@@ -382,11 +399,11 @@ export class ThreadIndex {
 	private readonly deltaCache = new Map<string, Promise<Uint8Array>>();
 	private readonly deltaBudget: number;
 	private readonly unsubscribe: () => void;
-	/** Lexical segment readers by key (wasm objects of `epoch`), shared across revisions. */
-	private segCache = new Map<string, { seg: LexSegment; epoch: number }>();
-	private segLoading = new Map<string, Promise<LexSegment>>();
-	private lex: { rev: number; gen: string; index: LexIndex; epoch: number } | null = null;
-	private lexLoading: Promise<LexIndex> | null = null;
+	/** Lexical segment readers by key (wasm objects of `epoch`), shared across revisions with refcount protection. */
+	private segCache = new Map<string, SegSlot>();
+	private segLoading = new Map<string, Promise<SegSlot>>();
+	private lex: LexSlot | null = null;
+	private lexLoading: { rev: RevState; p: Promise<LexSlot> } | null = null;
 	/**
 	 * The warm-pack prefix layer in front of the store (`OpenOptions.warmPack` without an in-process cache that holds
 	 * the prefixes itself), else null.
@@ -421,8 +438,10 @@ export class ThreadIndex {
 			if (this.cold) this.cold.dropped = true;
 			this.cold = null;
 			this.coldPromise = null;
+			for (const v of this.segCache.values()) v.dropped = true;
 			this.segCache.clear();
 			this.segLoading.clear();
+			if (this.lex) this.lex.dropped = true;
 			this.lex = null;
 			this.lexLoading = null;
 		});
@@ -684,12 +703,9 @@ export class ThreadIndex {
 		for (const [k, v] of this.segCache) {
 			if (segs.has(k)) continue;
 			this.segCache.delete(k);
-			if (v.epoch === this.thread.epoch) v.seg.free();
+			this.dropSeg(v);
 		}
-		if (this.lex) {
-			if (this.lex.epoch === this.thread.epoch) this.lex.index.free();
-			this.lex = null;
-		}
+		this.dropLex();
 		this.lexLoading = null;
 		if (this.base && this.base.key !== next.baseKey) this.dropBase();
 		if (this.cold && this.cold.key !== coldKeyOf(next)) this.dropCold();
@@ -768,21 +784,25 @@ export class ThreadIndex {
 		const spans: TraceSpan[] = [];
 		const hasText = typeof req.text === "string" && req.text.trim().length > 0;
 		this.maybeRefresh();
+		// Pin one revision snapshot across embedding, dense scoring, lexical scoring, segment hints and docs reads
+		// so a concurrent write, compaction or refresh cannot mix hits or invalidate segment indices mid-search.
+		const rev = this.revState;
+		const revHasDense = hasDense(rev.manifest);
 		// The query text is embedded for the dense list when the index can (and no vector was given).
 		// Run the embedding call concurrently with the lexical search so the network round trip to the
 		// embedding model overlaps segment opening, term lookup and BM25 scoring.
-		const willEmbed = hasText && req.vector === undefined && req.embed !== false && this.hasDense && (req.embed || this.canEmbed);
+		const willEmbed = hasText && req.vector === undefined && req.embed !== false && revHasDense && (req.embed || this.canEmbed);
 		if (willEmbed && !this.canEmbed) await this.embed([req.text!], "query");
 		const hasVector = req.vector !== undefined || willEmbed;
 		// Mode, list depth, RRF constant and weights are resolved by the core against `manifest.lex.defaults`.
-		const lexCfg = this.revState.manifest.lex;
+		const lexCfg = rev.manifest.lex;
 		// A text the index embedded is a dense query; it is also a BM25 query when the generation has a lexical index.
 		const lexText = hasText && (lexCfg != null || !hasVector);
 		if (lexText && !lexCfg) throw new ThreadError("this generation has no lexical index (index.configureLexical first)", 400);
 		const md = lexCfg?.defaults;
 		let plan: W.SearchPlan;
 		try {
-			plan = W.plan_search(req.topK, lexText, hasVector, lexCfg != null, this.hasDense, req.rrfK, req.recallK, req.weights?.dense, req.weights?.lexical, md?.rrfK, md?.recallK, md?.weights?.dense, md?.weights?.lexical);
+			plan = W.plan_search(req.topK, lexText, hasVector, lexCfg != null, revHasDense, req.rrfK, req.recallK, req.weights?.dense, req.weights?.lexical, md?.rrfK, md?.recallK, md?.weights?.dense, md?.weights?.lexical);
 		} catch (e) {
 			if (e instanceof RangeError) throw new ThreadError(e.message, 400);
 			throw e;
@@ -792,7 +812,7 @@ export class ThreadIndex {
 		const depth = plan.depth;
 		const params = { topK, recallK: depth, rrfK: plan.rrf_k, weights: { dense: plan.dense_weight, lexical: plan.lexical_weight } };
 		// The filter is compiled once and applied to both lists.
-		const filter = req.filter ? this.compileFilter(req.filter) : undefined;
+		const filter = req.filter ? compileFilter(rev.manifest.attrs ? validateSchema(rev.manifest.attrs) : null, req.filter) : undefined;
 		let tDense = 0;
 		let tLex = 0;
 		let dense: QueryResult | undefined;
@@ -807,16 +827,17 @@ export class ThreadIndex {
 			end: number | null;
 		} = { p: null, warm: null, start: null, end: null };
 		const docsTrace = newTrace();
-		if (req.docs && willEmbed && !lexText && this.lexConfig != null) {
+		if (req.docs && willEmbed && !lexText && lexCfg != null) {
 			// Vector-only text search with `docs`: open lexical segments and prefetch `docs` headers/directories/buckets
 			// during the embedding RPC (no contention with dense slab reads), so post-dense resolution only fetches hit texts.
 			specDocs.start = nowMs();
 			specDocs.warm = (async () => {
 				try {
-					const lex = await this.lexIndex();
-					const warmIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
-					await Promise.all(lex.segments.map(({ seg }) => (seg.hasDocs ? seg.ensureDocs(warmIo, docsTrace) : null)));
-					return warmIo;
+					return await this.withLex(rev, async (lex) => {
+						const warmIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+						await Promise.all(lex.segments.map(({ seg }) => (seg.hasDocs ? seg.ensureDocs(warmIo, docsTrace) : null)));
+						return warmIo;
+					});
 				} catch {
 					return null;
 				} finally {
@@ -837,7 +858,7 @@ export class ThreadIndex {
 								}
 								const t = Date.now();
 								const s0 = nowMs() - tt0;
-								const q = await this.queryInner(vector!, { ...req.dense, topK: depth, ...(filter ? { filter } : {}) });
+								const q = await this.queryInner(vector!, { ...req.dense, topK: depth, ...(filter ? { filter } : {}) }, rev);
 								const allowed = req.ids ? new Set(req.ids) : null;
 								const r = allowed ? { ...q, hits: q.hits.filter((h) => allowed.has(h.id)) } : q;
 								tDense = Date.now() - t;
@@ -853,7 +874,7 @@ export class ThreadIndex {
 					? (async () => {
 							const t = Date.now();
 							const s0 = nowMs() - tt0;
-							const r = await this.lexicalInner(req.text!, depth, { ...(filter ? { filter } : {}), ...(req.ids ? { ids: req.ids } : {}) });
+							const r = await this.lexicalInner(req.text!, depth, { ...(filter ? { filter } : {}), ...(req.ids ? { ids: req.ids } : {}) }, rev);
 							tLex = Date.now() - t;
 							const e = r.stats.trace;
 							spans.push({ name: "lexical", start: roundMs(s0), ms: e.ms, io: e.io, children: shiftSpans(e.spans, s0) });
@@ -862,7 +883,7 @@ export class ThreadIndex {
 								const prefetchK = Math.max(1, Math.min(topK, Math.ceil(topK / 2)));
 								const prefetchIds = r.hits.slice(0, prefetchK).map((h) => h.id);
 								specDocs.start = nowMs();
-								specDocs.p = this.docsInner(prefetchIds, { text: req.docs === "text", trace: docsTrace, segHint: segHintOf(r) })
+								specDocs.p = this.docsInner(prefetchIds, { text: req.docs === "text", trace: docsTrace, segHint: segHintOf(r) }, rev)
 									.catch(() => null)
 									.finally(() => {
 										specDocs.end = nowMs();
@@ -910,7 +931,7 @@ export class ThreadIndex {
 			let restMs = 0;
 			if (missing.length) {
 				const r0 = nowMs();
-				const rest = await this.docsInner(missing, { text: req.docs === "text", trace: docsTrace, segHint });
+				const rest = await this.docsInner(missing, { text: req.docs === "text", trace: docsTrace, segHint }, rev);
 				restMs = nowMs() - r0;
 				for (const [id, d] of rest.docs) docsMap.set(id, d);
 				io.rounds += rest.io.rounds;
@@ -930,7 +951,7 @@ export class ThreadIndex {
 			op: "search",
 			t0: tt0,
 			at: t0,
-			attrs: { mode, gen: this.revState.gen, rev: this.revState.rev, topK, recallK: depth, rrfK: params.rrfK, filtered: filter !== undefined, docs: req.docs ? String(req.docs) : "none" },
+			attrs: { mode, gen: rev.gen, rev: rev.rev, topK, recallK: depth, rrfK: params.rrfK, filtered: filter !== undefined, docs: req.docs ? String(req.docs) : "none" },
 			counters: {
 				hits: hits.length,
 				...prefixCounters("dense", dense?.stats.trace.counters),
@@ -954,22 +975,23 @@ export class ThreadIndex {
 
 	/** BM25 top `k` for `text` over the revision's lexical segments (see `LexIndex.search`); `opts.filter` takes compiled words. */
 	async lexicalSearch(text: string, k: number, opts: LexSearchOptions = {}): Promise<LexSearchResult> {
-		const r = await this.lexicalInner(text, k, opts);
-		r.stats.trace.attrs.gen = this.revState.gen;
-		r.stats.trace.attrs.rev = this.revState.rev;
+		const rev = this.revState;
+		const r = await this.lexicalInner(text, k, opts, rev);
+		r.stats.trace.attrs.gen = rev.gen;
+		r.stats.trace.attrs.rev = rev.rev;
 		emitTrace(this.opts, r.stats.trace);
 		return r;
 	}
 
 	/** `lexicalSearch` without handing the envelope to the sink (a search's lexical list). */
-	private async lexicalInner(text: string, k: number, opts: LexSearchOptions = {}): Promise<LexSearchResult> {
+	private async lexicalInner(text: string, k: number, opts: LexSearchOptions = {}, rev: RevState = this.revState): Promise<LexSearchResult> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
-		return this.thread.withRecovery("lexicalSearch", async () => (await this.lexIndex()).search(text, k, opts));
+		return this.thread.withRecovery("lexicalSearch", () => this.withLex(rev, (lex) => lex.search(text, k, opts)));
 	}
 
 	/** The query's tokens under the index's tokenizer. */
 	async tokenize(text: string): Promise<string[]> {
-		return (await this.lexIndex()).tokenize(text);
+		return this.withLex(this.revState, async (lex) => lex.tokenize(text));
 	}
 
 	/** Resolves ids through the `docs` store (newest live copy of each id); ids without an entry are absent. */
@@ -977,10 +999,10 @@ export class ThreadIndex {
 		return this.docsInner(ids, opts);
 	}
 
-	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}, rev: RevState = this.revState): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
-		if (!this.lexConfig) return { docs: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
-		return this.thread.withRecovery("docs", async () => (await this.lexIndex()).docs(ids, opts));
+		if (!resolveLexConfig(rev.manifest)) return { docs: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
+		return this.thread.withRecovery("docs", () => this.withLex(rev, (lex) => lex.docs(ids, opts)));
 	}
 
 	// ---- keys ----
@@ -991,8 +1013,9 @@ export class ThreadIndex {
 	 */
 	async resolveKeys(keys: readonly string[]): Promise<{ ids: Map<string, number>; io: LexIo }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
-		if (!this.lexConfig) return { ids: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
-		return this.thread.withRecovery("resolveKeys", async () => (await this.lexIndex()).resolveKeys(keys));
+		const rev = this.revState;
+		if (!resolveLexConfig(rev.manifest)) return { ids: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
+		return this.thread.withRecovery("resolveKeys", () => this.withLex(rev, (lex) => lex.resolveKeys(keys)));
 	}
 
 	/**
@@ -1001,56 +1024,59 @@ export class ThreadIndex {
 	 */
 	async get(keys: readonly string[], opts: { text?: boolean } = {}): Promise<{ records: Map<string, KeyRecord>; io: LexIo; trace: TraceEnvelope }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
+		const rev = this.revState;
 		const t0 = nowMs();
 		const at = Date.now();
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const records = new Map<string, KeyRecord>();
 		const spans: TraceSpan[] = [];
 		const finish = () => {
-			const trace = envelope({ op: "get", t0, at, attrs: { gen: this.revState.gen, rev: this.revState.rev }, spans, counters: { keys: keys.length, found: records.size, rounds: io.rounds, ranges: io.ranges } });
+			const trace = envelope({ op: "get", t0, at, attrs: { gen: rev.gen, rev: rev.rev }, spans, counters: { keys: keys.length, found: records.size, rounds: io.rounds, ranges: io.ranges } });
 			emitTrace(this.opts, trace);
 			return { records, io, trace };
 		};
-		if (!this.lexConfig) return finish();
-		return this.thread.withRecovery("get", async () => {
-			spans.length = 0;
-			const lex = await this.lexIndex();
-			const add = (x: LexIo) => {
-				io.rounds += x.rounds;
-				io.ranges += x.ranges;
-				io.bytes += x.bytes;
-			};
-			const tK = nowMs();
-			const kt = newTrace();
-			const r = await lex.resolveKeys(keys, { trace: kt });
-			spans.push({ name: "keys", start: roundMs(tK - t0), ms: roundMs(nowMs() - tK), io: ioOf(kt) });
-			add(r.io);
-			if (!r.ids.size) return finish();
-			const tD = nowMs();
-			const dt = newTrace();
-			const d = await lex.docs([...r.ids.values()], { ...opts, trace: dt });
-			spans.push({ name: "docs", start: roundMs(tD - t0), ms: roundMs(nowMs() - tD), io: ioOf(dt) });
-			add(d.io);
-			for (const [key, id] of r.ids) {
-				const doc = d.docs.get(id);
-				records.set(key, doc ? { ...doc, key } : { key, id, meta: "", attrs: 0 });
-			}
-			return finish();
-		});
+		if (!resolveLexConfig(rev.manifest)) return finish();
+		return this.thread.withRecovery("get", () =>
+			this.withLex(rev, async (lex) => {
+				spans.length = 0;
+				const add = (x: LexIo) => {
+					io.rounds += x.rounds;
+					io.ranges += x.ranges;
+					io.bytes += x.bytes;
+				};
+				const tK = nowMs();
+				const kt = newTrace();
+				const r = await lex.resolveKeys(keys, { trace: kt });
+				spans.push({ name: "keys", start: roundMs(tK - t0), ms: roundMs(nowMs() - tK), io: ioOf(kt) });
+				add(r.io);
+				if (!r.ids.size) return finish();
+				const tD = nowMs();
+				const dt = newTrace();
+				const d = await lex.docs([...r.ids.values()], { ...opts, trace: dt });
+				spans.push({ name: "docs", start: roundMs(tD - t0), ms: roundMs(nowMs() - tD), io: ioOf(dt) });
+				add(d.io);
+				for (const [key, id] of r.ids) {
+					const doc = d.docs.get(id);
+					records.set(key, doc ? { ...doc, key } : { key, id, meta: "", attrs: 0 });
+				}
+				return finish();
+			}),
+		);
 	}
 
 	/** Lists keys with a prefix in key order, paged: continue with `after: page.next` while `page.more`. */
 	async listKeys(opts: ListKeysOptions = {}): Promise<KeyPage & { io: LexIo; trace: TraceEnvelope }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
+		const rev = this.revState;
 		const t0 = nowMs();
 		const at = Date.now();
 		const kt = newTrace();
-		const page: KeyPage & { io: LexIo } = !this.lexConfig ? { entries: [], more: false, io: { rounds: 0, ranges: 0, bytes: 0 } } : await this.thread.withRecovery("listKeys", async () => (await this.lexIndex()).listKeys({ ...opts, trace: kt }));
+		const page: KeyPage & { io: LexIo } = !resolveLexConfig(rev.manifest) ? { entries: [], more: false, io: { rounds: 0, ranges: 0, bytes: 0 } } : await this.thread.withRecovery("listKeys", () => this.withLex(rev, (lex) => lex.listKeys({ ...opts, trace: kt })));
 		const trace = envelope({
 			op: "listKeys",
 			t0,
 			at,
-			attrs: { gen: this.revState.gen, rev: this.revState.rev, limit: opts.limit ?? 100 },
+			attrs: { gen: rev.gen, rev: rev.rev, limit: opts.limit ?? 100 },
 			spans: [{ name: "keys", start: 0, ms: roundMs(nowMs() - t0), io: ioOf(kt) }],
 			counters: { entries: page.entries.length, more: page.more ? 1 : 0, rounds: page.io.rounds, ranges: page.io.ranges },
 		});
@@ -1065,25 +1091,12 @@ export class ThreadIndex {
 		return r;
 	}
 
-	/** A lexical index over another revision's segments (the head a writer reads), sharing the segment cache. */
-	private async lexIndexFor(manifest: Manifest): Promise<LexIndex> {
+	/** Runs `fn` against another revision's lexical index (the head a writer reads), sharing the segment cache. */
+	private async withLexFor<T>(manifest: Manifest, fn: (lex: LexIndex) => Promise<T>): Promise<T> {
 		const rev = this.revState;
-		if (manifest.gen === rev.gen && (manifest.rev ?? 0) === rev.rev) return this.lexIndex();
-		const cfg = resolveLexConfig(manifest);
-		if (!cfg) throw new ThreadError("this generation has no lexical index (index.configureLexical first)", 400);
+		if (manifest.gen === rev.gen && (manifest.rev ?? 0) === rev.rev) return this.withLex(rev, fn);
 		const state = await loadRevState(this.store, manifest.gen, manifest.rev ?? 0, undefined, manifest);
-		const epoch = this.thread.epoch;
-		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
-		const segs = await Promise.all(
-			state.segments.map(async (ref) => {
-				const cached = this.segCache.get(ref.key);
-				if (cached && cached.epoch === epoch) return { ref, seg: cached.seg };
-				const seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true });
-				if (epoch === this.thread.epoch && !this.closed) this.segCache.set(ref.key, { seg, epoch });
-				return { ref, seg };
-			}),
-		);
-		return new LexIndex(W, cfg, segs, state.tomb);
+		return this.withLex(state, fn);
 	}
 
 	/**
@@ -1202,41 +1215,120 @@ export class ThreadIndex {
 		return dropGeneration(this.store, opts);
 	}
 
-	/** The lexical index of the current revision (segments opened on first use and cached by key). */
-	private lexIndex(): Promise<LexIndex> {
-		const rev = this.revState;
-		const cfg = this.lexConfig;
+	private releaseSeg(slot: SegSlot): void {
+		slot.users--;
+		if (slot.dropped && slot.users === 0 && slot.epoch === this.thread.epoch) slot.seg.free();
+	}
+
+	private dropSeg(slot: SegSlot): void {
+		if (slot.dropped) return;
+		slot.dropped = true;
+		if (slot.users === 0 && slot.epoch === this.thread.epoch) slot.seg.free();
+	}
+
+	private releaseLex(slot: LexSlot): void {
+		slot.users--;
+		if (slot.dropped && slot.users === 0 && slot.epoch === this.thread.epoch) slot.index.free();
+		for (const s of slot.segs) this.releaseSeg(s);
+	}
+
+	private dropLex(): void {
+		const cur = this.lex;
+		this.lex = null;
+		if (!cur || cur.dropped) return;
+		cur.dropped = true;
+		if (cur.users === 0 && cur.epoch === this.thread.epoch) cur.index.free();
+	}
+
+	private async withLex<T>(rev: RevState, fn: (lex: LexIndex) => Promise<T>): Promise<T> {
+		const slot = await this.acquireLex(rev);
+		try {
+			return await fn(slot.index);
+		} finally {
+			this.releaseLex(slot);
+		}
+	}
+
+	/** Acquires a refcounted `LexSlot` for `rev` (segments opened on first use and cached by key). */
+	private acquireLex(rev: RevState = this.revState): Promise<LexSlot> {
+		const cfg = resolveLexConfig(rev.manifest);
 		if (!cfg) throw new ThreadError("this generation has no lexical index (index.configureLexical first)", 400);
-		if (this.lex && this.lex.rev === rev.rev && this.lex.gen === rev.gen && this.lex.epoch === this.thread.epoch) return Promise.resolve(this.lex.index);
-		if (this.lexLoading) return this.lexLoading;
+		const borrow = (slot: LexSlot): LexSlot => {
+			slot.users++;
+			for (const s of slot.segs) s.users++;
+			return slot;
+		};
+		if (this.lex && !this.lex.dropped && this.lex.rev === rev.rev && this.lex.gen === rev.gen && this.lex.epoch === this.thread.epoch) {
+			return Promise.resolve(borrow(this.lex));
+		}
+		if (this.lexLoading && this.lexLoading.rev === rev) return this.lexLoading.p.then(borrow);
 		const epoch = this.thread.epoch;
 		const p = (async () => {
 			const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
-			const segs = await Promise.all(
-				rev.segments.map(async (ref) => {
-					const cached = this.segCache.get(ref.key);
-					if (cached && cached.epoch === epoch) return { ref, seg: cached.seg };
-					let loading = this.segLoading.get(ref.key);
-					if (!loading) {
-						loading = LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true }).then((seg) => {
-							if (epoch === this.thread.epoch && !this.closed) this.segCache.set(ref.key, { seg, epoch });
-							return seg;
-						});
-						this.segLoading.set(ref.key, loading);
-						loading.finally(() => this.segLoading.get(ref.key) === loading && this.segLoading.delete(ref.key)).catch(() => {});
-					}
-					return { ref, seg: await loading };
-				}),
+			const held: SegSlot[] = [];
+			let pairs: { ref: SegmentRef; slot: SegSlot }[];
+			try {
+				pairs = await Promise.all(
+					rev.segments.map(async (ref) => {
+						const cached = this.segCache.get(ref.key);
+						if (cached && cached.epoch === epoch && !cached.dropped) {
+							cached.users++;
+							held.push(cached);
+							return { ref, slot: cached };
+						}
+						let loading = this.segLoading.get(ref.key);
+						if (!loading) {
+							loading = LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true }).then((seg) => {
+								const slot: SegSlot = { seg, epoch, users: 0, dropped: false };
+								const currentKeys = new Set(this.revState.segments.map((s) => s.key));
+								if (epoch === this.thread.epoch && !this.closed && currentKeys.has(ref.key)) this.segCache.set(ref.key, slot);
+								else slot.dropped = true;
+								return slot;
+							});
+							this.segLoading.set(ref.key, loading);
+							loading.finally(() => this.segLoading.get(ref.key) === loading && this.segLoading.delete(ref.key)).catch(() => {});
+						}
+						const slot = await loading;
+						slot.users++;
+						held.push(slot);
+						return { ref, slot };
+					}),
+				);
+			} catch (e) {
+				for (const s of held) this.releaseSeg(s);
+				throw e;
+			}
+			const segSlots = pairs.map((o) => o.slot);
+			const index = new LexIndex(
+				W,
+				cfg,
+				pairs.map((o) => ({ ref: o.ref, seg: o.slot.seg })),
+				rev.tomb,
 			);
-			const index = new LexIndex(W, cfg, segs, rev.tomb);
-			if (epoch === this.thread.epoch && !this.closed && this.revState === rev) this.lex = { rev: rev.rev, gen: rev.gen, index, epoch };
-			return index;
+			const lexSlot: LexSlot = { rev: rev.rev, gen: rev.gen, index, segs: segSlots, epoch, users: 0, dropped: false };
+			if (epoch === this.thread.epoch && !this.closed && this.revState === rev) {
+				this.dropLex();
+				this.lex = lexSlot;
+			} else {
+				lexSlot.dropped = true;
+			}
+			return lexSlot;
 		})();
-		this.lexLoading = p;
-		p.finally(() => {
-			if (this.lexLoading === p) this.lexLoading = null;
-		}).catch(() => {});
-		return p;
+		// Release the build-time segment holds after all synchronous `.then(borrow)` reactions have acquired their own.
+		p.then(
+			(slot) =>
+				queueMicrotask(() => {
+					for (const s of slot.segs) this.releaseSeg(s);
+				}),
+			() => {},
+		);
+		if (this.revState === rev) {
+			this.lexLoading = { rev, p };
+			p.finally(() => {
+				if (this.lexLoading?.p === p) this.lexLoading = null;
+			}).catch(() => {});
+		}
+		return p.then(borrow);
 	}
 
 	/** Searches for the nearest neighbours of `vector` (any norm; it is normalized). */
@@ -1247,16 +1339,17 @@ export class ThreadIndex {
 	}
 
 	/** `query` without handing the envelope to the sink (a search's dense list). */
-	private async queryInner(vector: Float32Array | number[], opts: QueryOptions = {}): Promise<QueryResult> {
+	private async queryInner(vector: Float32Array | number[], opts: QueryOptions = {}, pinnedRev?: RevState): Promise<QueryResult> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
-		if (!this.hasDense) throw new ThreadError("this generation has no dense index (lexical only): use search({text})", 400);
+		const target = pinnedRev ?? this.revState;
+		if (!hasDense(target.manifest)) throw new ThreadError("this generation has no dense index (lexical only): use search({text})", 400);
 		const q = vector instanceof Float32Array ? vector : Float32Array.from(vector);
-		this.maybeRefresh();
+		if (!pinnedRev) this.maybeRefresh();
 		return this.thread.withRecovery("query", async (attempt) => {
+			const rev = pinnedRev ?? this.revState;
 			const loaded: { stat?: BaseStat } = {};
-			const base = await this.acquireQueryBase(loaded);
+			const base = await this.acquireQueryBase(loaded, rev);
 			try {
-				const rev = this.revState;
 				const r = await executeQuery(
 					{
 						w: W,
@@ -1266,7 +1359,7 @@ export class ThreadIndex {
 						epoch: () => this.thread.epoch,
 						wasmResets: this.thread.resets,
 						wasmMemBytes: () => this.thread.memoryBytes(),
-						getDelta: (ref, trace) => this.getDelta(ref, trace),
+						getDelta: (ref, trace) => this.getDelta(ref, trace, rev),
 						coldPolicy: this.opts.coldPolicy,
 					},
 					q,
@@ -1341,10 +1434,9 @@ export class ThreadIndex {
 		this.dropBase();
 		this.dropCold();
 		this.deltaCache.clear();
-		for (const v of this.segCache.values()) if (v.epoch === this.thread.epoch) v.seg.free();
+		for (const v of this.segCache.values()) this.dropSeg(v);
 		this.segCache.clear();
-		if (this.lex && this.lex.epoch === this.thread.epoch) this.lex.index.free();
-		this.lex = null;
+		this.dropLex();
 	}
 
 	// ---- internals ----
@@ -1358,18 +1450,18 @@ export class ThreadIndex {
 			gen: this.revState.gen,
 			borrowPq: (key) => (this.base && !this.base.dropped && this.base.key === key && this.base.epoch === this.thread.epoch ? this.base.pq : null),
 			embedder: this.embedder(),
-			resolveKeys: async (manifest, keys) => (await (await this.lexIndexFor(manifest)).resolveKeys(keys)).ids,
-			docAttrs: async (manifest, ids) => (await this.lexIndexFor(manifest)).attrs(ids),
-			listKeys: async (manifest, prefix) => {
-				const lex = await this.lexIndexFor(manifest);
-				const out: string[] = [];
-				for (let after: string | undefined; ; ) {
-					const page = await lex.listKeys({ prefix, after, limit: MAX_LIST_KEYS });
-					for (const e of page.entries) out.push(e.key);
-					if (!page.more) return out;
-					after = page.next;
-				}
-			},
+			resolveKeys: async (manifest, keys) => this.withLexFor(manifest, async (lex) => (await lex.resolveKeys(keys)).ids),
+			docAttrs: async (manifest, ids) => this.withLexFor(manifest, (lex) => lex.attrs(ids)),
+			listKeys: async (manifest, prefix) =>
+				this.withLexFor(manifest, async (lex) => {
+					const out: string[] = [];
+					for (let after: string | undefined; ; ) {
+						const page = await lex.listKeys({ prefix, after, limit: MAX_LIST_KEYS });
+						for (const e of page.entries) out.push(e.key);
+						if (!page.more) return out;
+						after = page.next;
+					}
+				}),
 		};
 	}
 
@@ -1438,9 +1530,12 @@ export class ThreadIndex {
 	 * The base a query uses: the full routing table once it is loaded; before that, with cold routing, the cold base
 	 * (and the full table keeps loading in the background).
 	 */
-	private acquireQueryBase(loaded?: { stat?: BaseStat }): Promise<BaseSlot> {
-		if (this.base && this.base.epoch === this.thread.epoch && !this.base.dropped) return this.acquireBase(loaded);
-		const rev = this.revState;
+	private async acquireQueryBase(loaded?: { stat?: BaseStat }, rev: RevState = this.revState): Promise<BaseSlot> {
+		if (this.base && this.base.epoch === this.thread.epoch && !this.base.dropped && this.base.key === rev.baseKey) return this.acquireBase(loaded);
+		if (rev !== this.revState) {
+			const b = await loadBase(this.store, rev, this.thread.epoch, loaded, this.opts.routing);
+			return { ...b, users: 1, dropped: true };
+		}
 		if (!this.coldWanted(rev)) return this.acquireBase(loaded);
 		this.loadFullInBackground();
 		return this.acquireCold(loaded);

@@ -45,7 +45,7 @@ response's `stats.params` shows the values used and where each came from (`query
    touching the heap): format 3 with `thread.scan_pq(prefix, table, q, T, minScore)`, where
    `table = PqTable.from_codebook(q, codebook)` is built once per query (192 x 256 SIMD128 dot products) and freed when
    the query ends; format 2 with `thread.scan` using a quantized `i16` query (`PreparedQueryI4`, `i32x4_dot_i16x8` on
-   wasm32 SIMD128); deltas with `thread.scan_delta` (`PreparedQueryI8`). Reads are issued as a sliding window of 12 in
+   wasm32 SIMD128); deltas with `thread.scan_delta` (`dot_f32_i8`, matching slab rerank scores). Reads are issued as a sliding window of 12 in
    flight per query (`QUERY_INFLIGHT`). Cache API reads are not held to the Workers limit of 6 open connections
    (measured in `data/bench-latency.txt`); R2 reads are retried once if the runtime cancels them for the connection
    limit. Tombstone sets are kept as sorted `Uint32Array` slices (`buildTombState` materializes `maxRev` lazily only

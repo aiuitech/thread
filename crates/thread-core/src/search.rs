@@ -4,7 +4,7 @@
 
 use crate::error::{rd_f32, FormatError};
 use crate::filter::AttrFilter;
-use crate::math::{dot, dot_f32_i8, PreparedQueryI4, PreparedQueryI8};
+use crate::math::{dot, dot_f32_i8, PreparedQueryI4};
 use crate::pq::{adc, QueryTable};
 use crate::quant::score_sq8;
 use crate::slab::{rerank_record_len, SlabView};
@@ -129,13 +129,12 @@ pub fn scan_delta(delta: &crate::delta::DeltaView<'_>, q: &[f32], qc: &[f32], to
         return Err(FormatError::Inconsistent("query dim != delta dim"));
     }
     let mut st = ScanStats { scanned: delta.count, ..ScanStats::default() };
-    let pq8 = PreparedQueryI8::new(q);
     for i in 0..delta.count {
         let cell = delta.cell(i) as usize;
         let Some(&qcc) = qc.get(cell) else {
             return Err(FormatError::Inconsistent("delta entry cell >= qc length"));
         };
-        let s = qcc + delta.scale8(i) * pq8.dot_i8(delta.code8(i));
+        let s = qcc + delta.scale8(i) * dot_f32_i8(q, delta.code8(i));
         offer(topk, skip, filter, &mut st, delta.id(i), || delta.attrs(i), s, i as u32);
     }
     Ok(st)
@@ -863,5 +862,24 @@ mod tests {
         let sub = rerank_records(&q, &c, &all[3 * rl..6 * rl], 3).unwrap();
         assert_eq!(&sub[..], &got[3..6]);
         assert!(rerank_records(&q, &c, &all[..rl * 2 - 1], 2).is_err());
+    }
+
+    #[test]
+    fn scan_delta_matches_rerank_on_small_components() {
+        use crate::delta::{DeltaEncoder, DeltaView};
+        let dim = 2;
+        let means = vec![0.0f32; dim];
+        let mut enc = DeltaEncoder::new(dim, 1, means.clone(), 1).unwrap();
+        enc.add(&[0.0, -1.0], 1, 0, &[]);
+        enc.add(&[0.0, 1.0], 2, 0, &[]);
+        let bytes = enc.finish();
+        let dv = DeltaView::parse(&bytes).unwrap();
+        let q = [1.0f32, 0.00005];
+        let mut top = TopK::new(2);
+        scan_delta(&dv, &q, &[0.0], &mut top, None, None).unwrap();
+        let hits = top.into_sorted();
+        assert_eq!(hits[0].id, 2);
+        assert_eq!(hits[1].id, 1);
+        assert!(hits[0].score > hits[1].score);
     }
 }

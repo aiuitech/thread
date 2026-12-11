@@ -401,4 +401,22 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		const f = await w.s.get(KEY, rs[1], { fill: true });
 		expect(f!.buffer.byteLength).toBe(sz);
 	});
+
+	it("retries whole-object cache entry before returning null if another store cached it after an earlier miss", async () => {
+		const size = 2 * B;
+		const inner = new CountingStore();
+		const obj = bytes(size, 7);
+		await inner.put(KEY, obj);
+		const cache = new FakeCache();
+		const pendingA: Promise<unknown>[] = [];
+		const a = new CachedBlobStore(inner, cache, { origin: "https://t.cache", waitUntil: (p) => pendingA.push(p), blockBytes: B });
+		// Store A reads block 0 (records wholeMissed for KEY).
+		expect(await a.get(KEY, { offset: 0, length: 10 }, { size })).toEqual(obj.slice(0, 10));
+		await Promise.all(pendingA);
+		// Store B caches the whole object into the same cache, then the origin object is deleted.
+		cache.objects.set(`https://t.cache/${KEY}`, obj);
+		await inner.delete(KEY);
+		// Store A reads block 1: fillBlock returns null from origin, so A retries matchWhole and recovers the cached bytes.
+		expect(await a.get(KEY, { offset: B + 5, length: 16 }, { size })).toEqual(obj.slice(B + 5, B + 21));
+	});
 });
