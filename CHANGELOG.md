@@ -4,6 +4,14 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## 0.2.11 (2026-12-11)
+
+- **Search performance across Wasm and R2** (Rust core, wasm, TypeScript SDK).
+  - Hybrid `search()` starts `embed()` concurrently with lexical segment opening and BM25 scoring, and speculatively resolves top lexical hit `docs` while `embed()` / dense scanning are still in flight, pinned to one revision snapshot.
+  - `LexSegment.open({ lazy: true })` opens segments in one round (container header, section table, `meta`, `terms` header and `terms` directory, reading lexical counts directly from the `terms` header), bundles the `postings` header into `search()`, and defers `docs` and `keys` until needed (prefetching initial `docs` buckets in one read).
+  - `LexIndex.docs()` and `resolveKeys()` query candidate segments concurrently with newest-first early exit and direct `segHint` targeting for live lexical hits; `CachedBlobStore.readBlocks()` caches whole-object misses to avoid repeated serial Cache API lookups on block misses.
+  - Dense scans pass a running cross-slab `TopK::with_floor` minimum score floor, `buildTombState()` defers `maxRev` map allocation behind sorted binary search, and SQ4 / PQ table / BM25 inner loops use wasm32 SIMD128 (`PreparedQueryI4`, `QueryTable::new`) and precomputed length-norm constants with exact upper-bound pruning.
+
 ## 0.2.10 (2026-11-18)
 
 No change to the code, the format or the SDKs' behaviour.
