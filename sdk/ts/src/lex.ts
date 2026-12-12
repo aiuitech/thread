@@ -316,8 +316,8 @@ export class LexSegment {
 	}
 
 	/** Lazily fetches `docs` header + directory (+ initial buckets when `fillBytes > 0`) in one read (no-op once loaded). */
-	async ensureDocs(io: LexIo, trace?: BlobTrace): Promise<void> {
-		if (this.docsReady || !this.hasDocs) return;
+	async ensureDocs(io: LexIo, trace?: BlobTrace, signal?: { aborted: boolean }): Promise<void> {
+		if (this.docsReady || !this.hasDocs || signal?.aborted) return;
 		const sec = this.sections.get("docs");
 		const r = this.docsHeaderDirRange(false);
 		if (sec && r) {
@@ -326,30 +326,32 @@ export class LexSegment {
 			// Pending reads stay scoped to the calling request so an abandoned speculative read cannot hang later callers.
 			const prefetchLen = this.fillBytes > 0 && this.transientBudget > 0 ? Math.min(sec.len, Math.max(r.len, WHOLE_DOCS_BYTES)) : r.len;
 			if (prefetchLen > r.len) {
-				await this.fetch([{ offset: r.offset, len: prefetchLen }], io, trace, true, r.offset + r.len);
+				await this.fetch([{ offset: r.offset, len: prefetchLen }], io, trace, true, r.offset + r.len, signal);
 			} else {
-				await this.fetch([r], io, trace, true);
+				await this.fetch([r], io, trace, true, undefined, signal);
 			}
-			if (this.info && !this.info.docs) {
-				this.info.docs = (await this.run(() => this.reader.docs_info(), io, trace, true)) as LexSegmentInfo["docs"];
+			if (signal?.aborted) return;
+			if (this.info) {
+				this.info.docs = (await this.run(() => this.reader.docs_info(), io, trace, true, false, signal)) as LexSegmentInfo["docs"];
 			}
 		}
-		this.docsReady = true;
+		if (!signal?.aborted) this.docsReady = true;
 	}
 
 	/** Lazily fetches `keys` header + directory (no-op once loaded). */
-	async ensureKeys(io: LexIo, trace?: BlobTrace): Promise<void> {
-		if (this.keysReady || !this.hasKeys) return;
+	async ensureKeys(io: LexIo, trace?: BlobTrace, signal?: { aborted: boolean }): Promise<void> {
+		if (this.keysReady || !this.hasKeys || signal?.aborted) return;
 		const sec = this.sections.get("keys");
 		if (sec && sec.len) {
 			const prefetch = Math.min(sec.len, this.fillBytes > 0 && this.transientBudget > 0 ? OPEN_PREFETCH_BYTES : OPEN_PREFETCH_SMALL);
 			const resEnd = sec.offset + Math.min(sec.len, 64);
-			await this.fetch([{ offset: sec.offset, len: prefetch }], io, trace, true, resEnd);
-			if (this.info && !this.info.keys) {
-				this.info.keys = (await this.run(() => this.reader.keys_info(), io, trace, true)) as LexSegmentInfo["keys"];
+			await this.fetch([{ offset: sec.offset, len: prefetch }], io, trace, true, resEnd, signal);
+			if (signal?.aborted) return;
+			if (this.info) {
+				this.info.keys = (await this.run(() => this.reader.keys_info(), io, trace, true, false, signal)) as LexSegmentInfo["keys"];
 			}
 		}
-		this.keysReady = true;
+		if (!signal?.aborted) this.keysReady = true;
 	}
 
 	get stats(): { numDocs: number; totalLen: number } {
@@ -357,7 +359,8 @@ export class LexSegment {
 	}
 
 	/** Fetches `ranges` (coalesced) and feeds them; `resident` ranges (up to optional `residentEnd`) are never evicted. */
-	private async fetch(ranges: Range[], io: LexIo, trace: BlobTrace | undefined, resident: boolean, residentEnd?: number): Promise<void> {
+	private async fetch(ranges: Range[], io: LexIo, trace: BlobTrace | undefined, resident: boolean, residentEnd?: number, signal?: { aborted: boolean }): Promise<void> {
+		if (signal?.aborted) return;
 		const wanted = coalesce(ranges).filter((r) => r.offset < this.size).map((r) => ({ offset: r.offset, len: Math.min(r.len, this.size - r.offset) }));
 		const missing = this.reader.missing(new Float64Array(wanted.flatMap((r) => [r.offset, r.len]))) as Range[];
 		if (missing.length === 0) return;
@@ -393,6 +396,7 @@ export class LexSegment {
 				}),
 			);
 		}
+		if (signal?.aborted) return;
 		for (let i = 0; i < missing.length; i++) {
 			this.reader.feed(missing[i].offset, parts[i]);
 			io.bytes += parts[i].byteLength;
@@ -403,8 +407,9 @@ export class LexSegment {
 	}
 
 	/** Calls `fn` until it stops throwing `MissingRanges`, fetching what it asks for. */
-	async run<T>(fn: () => T, io: LexIo, trace?: BlobTrace, resident = false, skipTrim = false): Promise<T> {
+	async run<T>(fn: () => T, io: LexIo, trace?: BlobTrace, resident = false, skipTrim = false, signal?: { aborted: boolean }): Promise<T> {
 		for (let round = 0; ; round++) {
+			if (signal?.aborted) throw new ThreadError("aborted");
 			try {
 				const v = fn();
 				if (!skipTrim) this.trim();
@@ -412,7 +417,7 @@ export class LexSegment {
 			} catch (e) {
 				if (!isMissingRanges(e)) throw e;
 				if (round >= this.maxRounds) throw new ThreadError(`${this.ref.key}: still missing ${e.ranges.length} range(s) after ${this.maxRounds} rounds`);
-				await this.fetch(e.ranges, io, trace, resident);
+				await this.fetch(e.ranges, io, trace, resident, undefined, signal);
 			}
 		}
 	}
@@ -742,35 +747,47 @@ export class LexIndex {
 		if (!unique.length) return { docs: out, io };
 		const hint = opts.segHint;
 		const withText = opts.text ?? false;
-		const querySeg = async (i: number, want: number[]) => {
+		const querySeg = async (i: number, want: number[], signal: { aborted: boolean }) => {
 			const { seg } = this.segments[i];
-			await seg.ensureDocs(io, opts.trace);
-			const got = (await seg.run(() => seg.reader.docs_get(Uint32Array.from(want), withText), io, opts.trace)) as ({ id: number; meta: string; text: string | null; attrs: number } | null)[];
-			return { want, got };
+			const segIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+			await seg.ensureDocs(segIo, opts.trace, signal);
+			if (signal.aborted) return { want, got: [], segIo };
+			const got = (await seg.run(() => seg.reader.docs_get(Uint32Array.from(want), withText), segIo, opts.trace, false, false, signal)) as ({ id: number; meta: string; text: string | null; attrs: number } | null)[];
+			return { want, got, segIo };
 		};
-		const runPass = async (reqs: { want: number[]; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[] }> }[]) => {
+		const runPass = async (reqs: { want: number[]; signal: { aborted: boolean }; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[]; segIo: LexIo }> }[]) => {
 			if (!reqs.length) return;
 			// All candidate segment reads are already in flight in parallel. Suppress unhandled rejections from older
-			// segments in case newer segments resolve every id (or fail first) and we stop early.
+			// segments in case newer segments resolve every id (or fail first) and we cancel & stop early.
 			for (const req of reqs) req.p.catch(() => {});
-			// Await newest-first so a definitive result or error from a newer segment returns immediately without
-			// waiting for pending or failed reads on older segments.
-			for (let k = reqs.length - 1; k >= 0; k--) {
-				const req = reqs[k];
-				if (!req.want.some((id) => !out.has(id))) continue;
-				const r = await req.p;
-				for (let j = 0; j < r.got.length; j++) {
-					const g = r.got[j];
-					const id = r.want[j];
-					if (!g || out.has(id)) continue;
-					out.set(id, { id, meta: g.meta, attrs: g.attrs, ...(g.text !== null && withText ? { text: g.text } : {}) });
+			try {
+				// Await newest-first so a definitive result or error from a newer segment returns immediately without
+				// waiting for pending or failed reads on older segments.
+				for (let k = reqs.length - 1; k >= 0; k--) {
+					const req = reqs[k];
+					if (!req.want.some((id) => !out.has(id))) {
+						req.signal.aborted = true;
+						continue;
+					}
+					const r = await req.p;
+					io.rounds += r.segIo.rounds;
+					io.ranges += r.segIo.ranges;
+					io.bytes += r.segIo.bytes;
+					for (let j = 0; j < r.got.length; j++) {
+						const g = r.got[j];
+						const id = r.want[j];
+						if (!g || out.has(id)) continue;
+						out.set(id, { id, meta: g.meta, attrs: g.attrs, ...(g.text !== null && withText ? { text: g.text } : {}) });
+					}
 				}
+			} finally {
+				for (const req of reqs) req.signal.aborted = true;
 			}
 		};
 		// Query candidate segments concurrently. When a lexical segHint identifies the live segment holding an id
 		// (with `hasDocs`), query that segment directly so multi-segment indexes avoid reading `docs` from every
 		// newer segment that does not hold the id. Fall back to newer live segments if a hinted id is missing.
-		const primary: { want: number[]; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[] }> }[] = [];
+		const primary: { want: number[]; signal: { aborted: boolean }; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[]; segIo: LexIo }> }[] = [];
 		for (let i = 0; i < this.segments.length; i++) {
 			const { ref, seg } = this.segments[i];
 			if (!seg.hasDocs) continue;
@@ -779,7 +796,10 @@ export class LexIndex {
 				if (hinted !== undefined) return i === hinted;
 				return !tombHides(this.tomb, id, ref.addedRev);
 			});
-			if (want.length) primary.push({ want, p: querySeg(i, want) });
+			if (want.length) {
+				const signal = { aborted: false };
+				primary.push({ want, signal, p: querySeg(i, want, signal) });
+			}
 		}
 		await runPass(primary);
 		if (hint?.size) {
@@ -790,7 +810,10 @@ export class LexIndex {
 					const { ref, seg } = this.segments[i];
 					if (!seg.hasDocs) continue;
 					const want = missed.filter((id) => i > hint.get(id)! && !tombHides(this.tomb, id, ref.addedRev));
-					if (want.length) fallback.push({ want, p: querySeg(i, want) });
+					if (want.length) {
+						const signal = { aborted: false };
+						fallback.push({ want, signal, p: querySeg(i, want, signal) });
+					}
 				}
 				await runPass(fallback);
 			}
@@ -807,34 +830,49 @@ export class LexIndex {
 		const out = new Map<string, number>();
 		const unique = [...new Set(keys)];
 		if (!unique.length) return { ids: out, io };
-		const reqs: { ref: SegmentRef; p: Promise<Float64Array> }[] = [];
+		const reqs: { ref: SegmentRef; signal: { aborted: boolean }; p: Promise<{ got: Float64Array; segIo: LexIo }> }[] = [];
 		for (const { ref, seg } of this.segments) {
 			if (!seg.hasKeys) continue;
+			const signal = { aborted: false };
 			reqs.push({
 				ref,
+				signal,
 				p: (async () => {
-					await seg.ensureKeys(io, opts.trace);
-					return (await seg.run(() => seg.reader.keys_get(unique), io, opts.trace)) as Float64Array;
+					const segIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+					await seg.ensureKeys(segIo, opts.trace, signal);
+					if (signal.aborted) return { got: new Float64Array(0), segIo };
+					const got = (await seg.run(() => seg.reader.keys_get(unique), segIo, opts.trace, false, false, signal)) as Float64Array;
+					return { got, segIo };
 				})(),
 			});
 		}
 		for (const req of reqs) req.p.catch(() => {});
 		const decided = new Set<string>();
-		// Await newest-first while all reads run in parallel: stop as soon as every key is decided, and surface a
-		// newer segment's error immediately without waiting for pending older reads.
-		for (let i = reqs.length - 1; i >= 0; i--) {
-			if (decided.size === unique.length) break;
-			const got = await reqs[i].p;
-			const ref = reqs[i].ref;
-			for (let j = 0; j < unique.length; j++) {
-				const key = unique[j];
-				if (decided.has(key)) continue;
-				const id = got[j];
-				if (id < 0) continue;
-				// The newest copy decides: a hidden one means the key was deleted (or its id replaced under another key).
-				decided.add(key);
-				if (!tombHides(this.tomb, id, ref.addedRev)) out.set(key, id);
+		// Await newest-first while all reads run in parallel: stop as soon as every key is decided, and cancel older
+		// reads so they never feed a closed reader or mutate returned io counters.
+		try {
+			for (let i = reqs.length - 1; i >= 0; i--) {
+				if (decided.size === unique.length) {
+					reqs[i].signal.aborted = true;
+					continue;
+				}
+				const { got, segIo } = await reqs[i].p;
+				io.rounds += segIo.rounds;
+				io.ranges += segIo.ranges;
+				io.bytes += segIo.bytes;
+				const ref = reqs[i].ref;
+				for (let j = 0; j < unique.length; j++) {
+					const key = unique[j];
+					if (decided.has(key)) continue;
+					const id = got[j];
+					if (id < 0) continue;
+					// The newest copy decides: a hidden one means the key was deleted (or its id replaced under another key).
+					decided.add(key);
+					if (!tombHides(this.tomb, id, ref.addedRev)) out.set(key, id);
+				}
 			}
+		} finally {
+			for (const req of reqs) req.signal.aborted = true;
 		}
 		return { ids: out, io };
 	}

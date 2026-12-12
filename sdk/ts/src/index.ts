@@ -402,6 +402,9 @@ export class ThreadIndex {
 	/** Lexical segment readers by key (wasm objects of `epoch`), shared across revisions with refcount protection. */
 	private segCache = new Map<string, SegSlot>();
 	private lex: LexSlot | null = null;
+	/** Handle-wide semaphore bounding concurrent cold segment opens across all callers (with 30 s stale reclamation). */
+	private readonly openHolders = new Set<{ since: number }>();
+	private readonly openWaiters: (() => void)[] = [];
 	/**
 	 * The warm-pack prefix layer in front of the store (`OpenOptions.warmPack` without an in-process cache that holds
 	 * the prefixes itself), else null.
@@ -1244,7 +1247,33 @@ export class ThreadIndex {
 		}
 	}
 
-	/** Acquires a refcounted `LexSlot` for `rev` (segments opened on first use with bounded concurrency and cached by key). */
+	private async takeOpenSlot(): Promise<() => void> {
+		const MAX = 16;
+		const STALE_MS = 30_000;
+		for (;;) {
+			if (this.openHolders.size >= MAX) {
+				const now = Date.now();
+				for (const h of this.openHolders) if (now - h.since > STALE_MS) this.openHolders.delete(h);
+			}
+			if (this.openHolders.size < MAX) {
+				const h = { since: Date.now() };
+				this.openHolders.add(h);
+				return () => {
+					if (this.openHolders.delete(h)) this.openWaiters.shift()?.();
+				};
+			}
+			await new Promise<void>((resolve) => {
+				const t = setTimeout(resolve, STALE_MS);
+				(t as { unref?: () => void }).unref?.();
+				this.openWaiters.push(() => {
+					clearTimeout(t);
+					resolve();
+				});
+			});
+		}
+	}
+
+	/** Acquires a refcounted `LexSlot` for `rev` (segments opened on first use with handle-wide bounded concurrency and cached by key). */
 	private async acquireLex(rev: RevState = this.revState): Promise<LexSlot> {
 		const cfg = resolveLexConfig(rev.manifest);
 		if (!cfg) throw new ThreadError("this generation has no lexical index (index.configureLexical first)", 400);
@@ -1269,13 +1298,28 @@ export class ThreadIndex {
 				toOpen.push(i);
 			}
 		}
-		// Bound concurrent cold segment opens so opening hundreds of segments does not spike Wasm memory before
-		// each segment trims, and keep pending opens request-scoped so an abandoned request cannot hang later callers.
+		// Bound concurrent cold segment opens across ALL callers on this handle so concurrent cold searches cannot
+		// spike Wasm memory above the Worker limit; keep pending opens request-scoped so abandoned requests never hang others.
 		let aborted = false;
 		let cursor = 0;
 		const openOne = async (idx: number) => {
 			const ref = rev.segments[idx];
-			const seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true });
+			const releaseSlot = await this.takeOpenSlot();
+			let seg: LexSegment;
+			try {
+				if (aborted) return;
+				// Re-check `segCache` right before opening: another caller may have cached it while we waited for a slot.
+				const cachedNow = this.segCache.get(ref.key);
+				if (cachedNow && cachedNow.epoch === epoch && !cachedNow.dropped) {
+					cachedNow.users++;
+					held.push(cachedNow);
+					out[idx] = { ref, slot: cachedNow };
+					return;
+				}
+				seg = await LexSegment.open(W, this.store, ref, epoch, io, undefined, { transientBudget: this.opts.lexTransientBytes, lazy: true });
+			} finally {
+				releaseSlot();
+			}
 			if (aborted) {
 				if (epoch === this.thread.epoch) seg.free();
 				return;
@@ -1316,12 +1360,18 @@ export class ThreadIndex {
 		}
 		const pairs = out as { ref: SegmentRef; slot: SegSlot }[];
 		const segSlots = pairs.map((o) => o.slot);
-		const index = new LexIndex(
-			W,
-			cfg,
-			pairs.map((o) => ({ ref: o.ref, seg: o.slot.seg })),
-			rev.tomb,
-		);
+		let index: LexIndex;
+		try {
+			index = new LexIndex(
+				W,
+				cfg,
+				pairs.map((o) => ({ ref: o.ref, seg: o.slot.seg })),
+				rev.tomb,
+			);
+		} catch (e) {
+			for (const s of segSlots) this.releaseSeg(s);
+			throw e;
+		}
 		// Acquire the caller's reference (`users: 1`) BEFORE publishing to `this.lex`.
 		const lexSlot: LexSlot = { rev: rev.rev, gen: rev.gen, index, segs: segSlots, epoch, users: 1, dropped: false };
 		if (epoch === this.thread.epoch && !this.closed && this.revState === rev) {

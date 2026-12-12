@@ -1094,13 +1094,12 @@ export class CachedBlobStore implements BlobStore {
 			}),
 		);
 		if (absent) {
-			// If this call skipped `matchWhole` due to an earlier miss, another store/isolate may have cached the whole
-			// object before the origin object was removed; retry the whole-object cache entry before returning null.
-			if (skippedWhole) {
-				this.wholeMissed.delete(key);
-				const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace);
-				if (parts) return cut(parts, ranges);
-			}
+			// Another store/isolate may have cached the whole object before the origin object was removed (either
+			// before this call skipped `matchWhole`, or between `matchWhole` and `fillBlock`); recheck the whole
+			// cache entry once before reporting the object missing.
+			this.wholeMissed.delete(key);
+			const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace);
+			if (parts) return cut(parts, ranges);
 			return null;
 		}
 		return plan.map((refs, k) => {
