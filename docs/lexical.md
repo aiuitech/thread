@@ -179,7 +179,9 @@ block `i` is bytes `[i * B, min((i + 1) * B, size))` of the segment, cached unde
 (`{origin}{scope}{key}/~block/{B}/{i}`, so indexes under other prefixes never share one). A read looks up each block
 it covers once (its ranges in that block as one range request); a block that misses is read from R2 (that block
 only, never the whole segment), serves the read, and is put in the cache through `waitUntil`. Concurrent readers of
-a block share one R2 read; at most `blockBuffers` blocks (16 MiB worth) are held from their R2 read until their put
+a block share one R2 read. In Workers, pending reads and buffer limits apply to a single query trace. When calling
+the store directly, use a fresh `newTrace()` per request. Without a trace, each `get` or `getRanges` has its own
+pending reads and limits. At most `blockBuffers` blocks (16 MiB worth) are held from their R2 read until their put
 settles, and block reads from R2 in flight are also at most the store's `inflight`. Each range is copied out of its
 block before the block's slot is given back, so the memory a read keeps alive is the bytes it asked for plus at most
 `blockBuffers` blocks in flight (0.2.5 returned views into the blocks: 160 ranges of 16 bytes held 160 MiB, whatever

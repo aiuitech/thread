@@ -84,6 +84,16 @@ describe("miss policies", () => {
 		expect(t.warms).toBe(0);
 	});
 
+	it("range+warm caches a complete range without a second GET", async () => {
+		const { s, inner, cache } = await setup("range+warm");
+		const range = { offset: 0, length: body.length };
+		expect(await s.get("idx/g/slab/00001", range, { size: body.length, fill: true })).toEqual(body);
+		await s.drain();
+		expect(s.warmStats.queued).toBe(0);
+		expect(await cache.get("idx/g/slab/00001")).toEqual(body);
+		expect(inner.reads).toEqual([{ key: "idx/g/slab/00001", range }]);
+	});
+
 	it("range+warm: serves the range now, warms the whole object once in the background", async () => {
 		const { inner, cache, s } = await setup("range+warm");
 		inner.delayMs = 5;

@@ -505,7 +505,9 @@ interface BlobStore {
   passes the object's `size` and is not a `fill` (a lexical segment over 2 MiB) is served from cached aligned blocks
   of `blockBytes` instead (a miss reads and caches that block only; `blockBuffers` bounds the blocks in memory;
   `store.blockStats` counts the fills). `store.drain()` resolves once background warms and block fills are done;
-  `store.warmStats` counts the warms.
+  `store.warmStats` counts the warms. An unreadable, incomplete or malformed Cache API response counts as a
+  miss. A refill overwrites the entry. When the Cache API supports deletion, `store.delete(key)` also removes the
+  whole entry and blocks for the configured block size and scope.
 - `MemoryCache(maxBytes = 256 MB)`: an LRU of whole objects in memory (objects over a quarter of it are not kept).
   A hit is a view into the cached slab, so the query also has that slab's rerank records.
 - `MemoryBlobStore()`: a Map, with etags and conditions (tests, tiny local indexes).
@@ -529,6 +531,9 @@ A cold query is one whose slabs are not cached. What its misses read is the cach
 | `"whole"` (Cache API default) | the whole slab (~1.7 MB on g4), cached | free: the winners' records are in memory | a cache many requests share: the edge cache pays the transfer once for everybody |
 | `"range"` | exactly the scan prefix (~200 KB), nothing cached | one range read per record run | no caching at all (measurement, memory-starved processes) |
 | `"range+warm"` (`MemoryCache`/`DiskCache` default) | the prefix now; the whole slab into the cache in the background | one range read per record run | an in-process cache: the first query does not wait for 57 MB, later queries hit |
+
+With `"range+warm"`, a single fill range that returns all `size` bytes from offset zero goes straight into the
+cache. Pass the object's exact `size` to avoid a second GET.
 
 Background warms are deduplicated, bounded (`warmConcurrency`, default 2, only 1 while foreground reads are in
 flight; `warmQueue` 1024) and handed to `waitUntil`. Reads without `fill` (rerank records, postings) never fetch whole

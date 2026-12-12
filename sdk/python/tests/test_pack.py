@@ -192,6 +192,7 @@ def test_cache_in_front_of_a_pack_caches_objects_not_the_pack():
     q = b.vectors[: b.dim]
     r1 = idx.query(q, nprobe=8)
     assert r1.stats["io"]["misses"] > 0
+    assert store.drain()
     assert all(k.startswith("idx/gc/") for k in cache._items)
     assert max(reads) < len(pack)  # every read is one object or a range of it, never the pack
     before = len(reads)

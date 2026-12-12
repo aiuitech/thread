@@ -5,7 +5,7 @@
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CachedBlobStore, createLexicalGeneration, MemoryBlobStore, MemoryCache, newTrace, type BlobRange, type GetOptions } from "../src/index.js";
 import { responseParts } from "../src/store.js";
 import { FakeCache, rng, thread } from "./helpers.js";
@@ -36,6 +36,9 @@ class CountingStore extends MemoryBlobStore {
 /** A FakeCache whose puts can be held until a gate opens. */
 class GatedCache extends FakeCache {
 	gate: Promise<void> | null = null;
+	async delete(req: Request): Promise<boolean> {
+		return this.objects.delete(req.url);
+	}
 	override async put(req: Request, res: Response): Promise<void> {
 		if (this.gate) await this.gate;
 		return super.put(req, res);
@@ -61,6 +64,83 @@ async function setup(size: number, opts: { cache?: FakeCache; scope?: string; bl
 const blockUrl = (i: number, scope = "") => `https://t.cache/${scope}${KEY}/~block/${B}/${i}`;
 
 describe("CachedBlobStore blocks", () => {
+	it("checks existence for empty ranges, including empty objects", async () => {
+		const { s, inner } = await setup(0);
+		const empty = { offset: 0, length: 0 };
+		expect(await s.get(KEY, empty, { size: 0 })).toEqual(new Uint8Array());
+		await inner.delete(KEY);
+		expect(await s.get(KEY, empty, { size: 0 })).toBeNull();
+		expect(await s.getRanges(KEY, [empty], { size: 0 })).toBeNull();
+	});
+
+	it("deletes whole entries and blocks populated by another store under the same scope", async () => {
+		const cache = new GatedCache();
+		const { s, inner, size, obj } = await setup(2 * B + 5, { cache, scope: "a/" });
+		await s.getRanges(KEY, [{ offset: 1, length: 2 }, { offset: 2 * B, length: 5 }], { size });
+		await s.drain();
+		await s.store(KEY, obj);
+		cache.objects.set(blockUrl(0, "b/"), obj.slice(0, B));
+		const other = new CachedBlobStore(inner, cache, { origin: s.origin, scope: "a/", blockBytes: B });
+		await other.delete!(KEY);
+		expect([...cache.objects.keys()]).toEqual([blockUrl(0, "b/")]);
+		expect(await s.get(KEY, { offset: 1, length: 2 }, { size })).toBeNull();
+	});
+
+	it("a delayed block put cannot restore a deleted object", async () => {
+		const cache = new GatedCache();
+		const write = gate();
+		cache.gate = write.p;
+		const { s, size } = await setup(B, { cache });
+		const range = { offset: 0, length: 1 };
+		await s.get(KEY, range, { size });
+		await s.delete!(KEY);
+		expect(await s.get(KEY, range, { size })).toBeNull();
+		write.open();
+		await s.drain();
+		expect(cache.objects.size).toBe(0);
+		expect(await s.get(KEY, range, { size })).toBeNull();
+	});
+
+	it("a Worker read cannot wait on another request's abandoned fill or buffer slot", async () => {
+		vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+		const stalled = gate();
+		try {
+			const { s, inner, size, obj } = await setup(B, { blockBuffers: 1 });
+			inner.gate = stalled.p;
+			const range = { offset: 3, length: 5 };
+			const first = s.get(KEY, range, { size, trace: newTrace() });
+			await vi.waitFor(() => expect(inner.inFlight).toBe(1));
+			inner.gate = null;
+			const next = s.get(KEY, range, { size, trace: newTrace() });
+			await vi.waitFor(() => expect(inner.reads).toHaveLength(2));
+			expect(await next).toEqual(obj.slice(3, 8));
+			stalled.open();
+			await first;
+			await s.drain();
+		} finally {
+			stalled.open();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it.each(["short 200", "truncated 206", "wrong range", "bad multipart", "bad length"])("falls back on a %s in a block or whole entry", async (kind) => {
+		const { s, cache, obj, size } = await setup(100);
+		cache.match = async () => {
+			if (kind === "short 200") return new Response(bytes(3));
+			if (kind === "bad length") return new Response(bytes(100), { headers: { "content-length": "101" } });
+			if (kind === "bad multipart") return new Response(bytes(2), { status: 206, headers: { "content-type": "multipart/byteranges" } });
+			return new Response(bytes(4), { status: 206, headers: { "content-range": kind === "wrong range" ? "bytes 0-3/100" : "bytes 8-12/100" } });
+		};
+		const range = { offset: 8, length: 5 };
+		const trace = newTrace();
+		expect(await s.get(KEY, range, { trace })).toEqual(obj.slice(8, 13));
+		expect(await s.getRanges(KEY, [range], { trace })).toEqual([obj.slice(8, 13)]);
+		expect(await s.get(KEY, range, { size, trace })).toEqual(obj.slice(8, 13));
+		expect(trace).toMatchObject({ hits: 0, misses: 3, reads: 3, fills: 1 });
+		await s.drain();
+		expect(cache.objects.get(blockUrl(0))).toEqual(obj);
+	});
+
 	it("a range inside one block: the miss reads and caches that block only, the next read hits it", async () => {
 		const { inner, cache, s, obj, settle } = await setup(5 * B + 100);
 		const trace = newTrace();
@@ -455,7 +535,7 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		expect(await s.get(KEY)).toEqual(obj);
 	});
 
-	it("unreadable cache body awaits eviction before refill and clears contains(key)", async () => {
+	it("an unreadable body never deletes a concurrent replacement and a whole read refills it", async () => {
 		const size = B + 64;
 		const inner = new CountingStore();
 		const obj = bytes(size, 13);
@@ -497,15 +577,17 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		expect(s.contains(KEY)).toBe(true);
 		events.length = 0;
 
-		// A partial read whose cache body throws must await delete (clearing contains), then fall back to origin.
+		// A partial read falls back without deleting a replacement written after the match.
 		const partial = await s.get(KEY, { offset: 0, length: 16 });
 		expect(partial).toEqual(obj.slice(0, 16));
-		expect(events).toEqual(["delete"]);
+		expect(events).toEqual([]);
 		expect(s.contains(KEY)).toBeUndefined();
 
 		// Now a whole-object read refills cleanly, and the subsequent read hits the healed entry with zero origin reads.
+		failBody = true;
 		expect(await s.get(KEY)).toEqual(obj);
 		await Promise.all(pending);
+		expect(events).toEqual(["put"]);
 		const readsBefore = inner.reads.length;
 		expect(await s.get(KEY)).toEqual(obj);
 		expect(inner.reads.length).toBe(readsBefore);

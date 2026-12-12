@@ -524,6 +524,18 @@ class Slots {
 	}
 }
 
+/** Keep both pending reads and the slots they hold in the same I/O context. */
+class BlockScope {
+	readonly fills = new Map<string, Promise<Uint8Array | null>>();
+	readonly buffers: Slots;
+	readonly reads: Slots;
+
+	constructor(buffers: number, inflight: number) {
+		this.buffers = new Slots(buffers, BLOCK_SLOT_STALE_MS);
+		this.reads = new Slots(Math.max(1, Math.min(buffers, inflight)), BLOCK_SLOT_STALE_MS);
+	}
+}
+
 export interface CachedBlobStoreOptions {
 	/** Synthetic origin the cache keys live under (any https URL; objects are keyed `${origin}${scope}${key}`). Cache API only. */
 	origin?: string;
@@ -594,8 +606,21 @@ export interface RangePart {
 
 const latin1 = new TextDecoder("latin1");
 
+function contentRangeBounds(value: string, size?: number): { start: number; end: number } {
+	const m = value.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+	if (!m) throw new ThreadError("206 without a valid Content-Range");
+	const start = Number(m[1]);
+	const end = Number(m[2]);
+	const total = m[3] === "*" ? size : Number(m[3]);
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start ||
+		(total !== undefined && (!Number.isSafeInteger(total) || end >= total || (size !== undefined && total !== size)))) {
+		throw new ThreadError("invalid Content-Range bounds");
+	}
+	return { start, end };
+}
+
 /** Splits a `multipart/byteranges` body into its parts (RFC 9110 §14.6). */
-export function parseMultipart(body: Uint8Array, boundary: string): RangePart[] {
+export function parseMultipart(body: Uint8Array, boundary: string, size?: number): RangePart[] {
 	const parts: RangePart[] = [];
 	const delim = new TextEncoder().encode(`--${boundary}`);
 	const find = (pat: Uint8Array, from: number) => {
@@ -613,15 +638,14 @@ export function parseMultipart(body: Uint8Array, boundary: string): RangePart[] 
 		const hdrEnd = find(crlf2, after);
 		if (hdrEnd < 0) throw new ThreadError("multipart: unterminated part headers");
 		const headers = latin1.decode(body.subarray(after, hdrEnd));
-		const m = headers.match(/content-range:\s*bytes\s+(\d+)-(\d+)\//i);
-		if (!m) throw new ThreadError(`multipart: part without Content-Range: ${headers.slice(0, 200)}`);
-		const start = Number(m[1]);
-		const end = Number(m[2]);
+		const m = headers.match(/^content-range:[ \t]*([^\r\n]+)$/im);
+		const { start, end } = contentRangeBounds(m?.[1].trim() ?? "", size);
 		const dataStart = hdrEnd + 4;
 		const dataEnd = dataStart + (end - start + 1);
-		if (dataEnd > body.length) throw new ThreadError("multipart: part runs past the body");
+		if (body[dataEnd] !== 13 || body[dataEnd + 1] !== 10) throw new ThreadError("multipart: part length does not match Content-Range");
 		parts.push({ start, end, bytes: body.subarray(dataStart, dataEnd) });
 		pos = find(delim, dataEnd);
+		if (pos !== dataEnd + 2) throw new ThreadError("multipart: missing part boundary");
 	}
 	return parts;
 }
@@ -630,18 +654,15 @@ export function parseMultipart(body: Uint8Array, boundary: string): RangePart[] 
  * Parts of a Range response: a multipart/byteranges 206, a single-part 206 (ranges merged by the server)
  * or a 200 (Range ignored, whole object).
  */
-export function responseParts(status: number, contentType: string | null, contentRange: string | null, body: Uint8Array): { parts: RangePart[]; kind: "multipart" | "single" | "full" } {
+export function responseParts(status: number, contentType: string | null, contentRange: string | null, body: Uint8Array, size?: number): { parts: RangePart[]; kind: "multipart" | "single" | "full" } {
 	if (status === 206 && /multipart\/byteranges/i.test(contentType ?? "")) {
 		const b = (contentType ?? "").match(/boundary=("?)([^";]+)\1/i);
 		if (!b) throw new ThreadError(`multipart without boundary: ${contentType}`);
-		return { parts: parseMultipart(body, b[2]), kind: "multipart" };
+		return { parts: parseMultipart(body, b[2], size), kind: "multipart" };
 	}
 	if (status === 206) {
-		const m = (contentRange ?? "").match(/bytes\s+(\d+)-(\d+)\//);
-		if (!m) throw new ThreadError("206 without Content-Range");
-		const start = Number(m[1]);
-		const end = Number(m[2]);
-		if (end < start || body.byteLength !== end - start + 1) throw new ThreadError(`206 Content-Range bytes ${start}-${end} does not match ${body.byteLength}-byte body`);
+		const { start, end } = contentRangeBounds(contentRange ?? "", size);
+		if (body.byteLength !== end - start + 1) throw new ThreadError(`206 Content-Range bytes ${start}-${end} does not match ${body.byteLength}-byte body`);
 		return { parts: [{ start, end, bytes: body }], kind: "single" };
 	}
 	return { parts: [{ start: 0, end: body.length - 1, bytes: body }], kind: "full" };
@@ -679,11 +700,10 @@ export class CachedBlobStore implements BlobStore {
 	/** Block size of the block cache (0: off, always for an in-process `BlobCache`). */
 	readonly blockBytes: number;
 	readonly blockStats: BlockStats = { fills: 0, bytes: 0, failed: 0 };
-	/** Blocks buffered (origin read until cache put) and block reads from the origin in flight. */
-	private readonly blockBuffers: Slots;
-	private readonly blockReads: Slots;
-	/** Block fills in flight by block id, until their cache put settles (concurrent readers of a block share one). */
-	private readonly blockFills = new Map<string, Promise<Uint8Array | null>>();
+	private readonly blocks: BlockScope;
+	private readonly workerBlocks = new WeakMap<BlobTrace, BlockScope>();
+	/** No promises here. A delete invalidates every in-flight fill for this key, including pending puts. */
+	private readonly activeBlocks = new Map<string, { count: number; deleted: boolean }>();
 	private readonly waitUntil: ((p: Promise<unknown>) => void) | undefined;
 	private readonly cacheable: (key: string) => boolean;
 	private readonly cacheControl: string;
@@ -728,8 +748,18 @@ export class CachedBlobStore implements BlobStore {
 		this.blockBytes = isApi ? bb : 0;
 		const nb = opts.blockBuffers ?? Math.max(2, Math.floor(BLOCK_BUFFER_BYTES / (bb || DEFAULT_BLOCK_BYTES)));
 		if (!Number.isInteger(nb) || nb < 1) throw new ThreadError("blockBuffers must be an integer >= 1", 400);
-		this.blockBuffers = new Slots(nb, BLOCK_SLOT_STALE_MS);
-		this.blockReads = new Slots(Math.max(1, Math.min(nb, this.inflight ?? CACHE_API_INFLIGHT)), BLOCK_SLOT_STALE_MS);
+		this.blocks = new BlockScope(nb, this.inflight ?? CACHE_API_INFLIGHT);
+	}
+
+	/** workerd may abandon a request without settling its I/O. Share within a query's trace only.
+	 * Without a per-call trace the only safe scope is this get/getRanges call. */
+	private blockScope(trace?: BlobTrace): BlockScope {
+		if (!inWorkers()) return this.blocks;
+		const current = trace && this.workerBlocks.get(trace);
+		if (current) return current;
+		const scope = new BlockScope(this.blocks.buffers.max, this.blocks.reads.max);
+		if (trace) this.workerBlocks.set(trace, scope);
+		return scope;
 	}
 
 	request(key: string, range?: string): Request {
@@ -869,7 +899,7 @@ export class CachedBlobStore implements BlobStore {
 	}
 
 	private wakeIdle(): void {
-		if (this.warmActive || this.warmQ.length || this.fills.size || this.blockFills.size) return;
+		if (this.warmActive || this.warmQ.length || this.fills.size || this.activeBlocks.size) return;
 		const w = this.idleWaiters;
 		this.idleWaiters = [];
 		for (const fn of w) fn();
@@ -877,7 +907,7 @@ export class CachedBlobStore implements BlobStore {
 
 	/** Resolves once no background warm fetch, whole-object fill or block fill is queued or running (tests, benchmarks). */
 	async drain(): Promise<void> {
-		while (this.warmActive || this.warmQ.length || this.fills.size || this.blockFills.size) await new Promise<void>((r) => this.idleWaiters.push(r));
+		while (this.warmActive || this.warmQ.length || this.fills.size || this.activeBlocks.size) await new Promise<void>((r) => this.idleWaiters.push(r));
 	}
 
 	contains(key: string, range?: BlobRange): boolean | undefined {
@@ -898,7 +928,11 @@ export class CachedBlobStore implements BlobStore {
 		}
 		const trace = opts.trace ? { trace: opts.trace } : undefined;
 		const got = single ? await this.origin_(() => this.inner.get(key, ranges[0], trace)).then((b) => (b ? [b] : null)) : await this.origin_(async () => (await this.inner.getRanges?.(key, ranges, trace)) ?? null);
-		if (got && this.missPolicy === "range+warm") this.warm(key, opts.trace);
+		if (got && this.missPolicy === "range+warm") {
+			if (ranges.length === 1 && ranges[0].offset === 0 && ranges[0].length === opts.size && got[0]?.byteLength === opts.size) {
+				await this.store(key, got[0]);
+			} else this.warm(key, opts.trace);
+		}
 		return got;
 	}
 
@@ -907,87 +941,69 @@ export class CachedBlobStore implements BlobStore {
 		return this.blockBytes > 0 && !opts?.fill && typeof opts?.size === "number" && Number.isSafeInteger(opts.size) && opts.size >= 0;
 	}
 
-	private blockId(key: string, i: number): string {
-		return `${key}\n${i}`;
+	private blockId(key: string, i: number, size: number): string {
+		return `${key}\n${size}\n${i}`;
 	}
 
-	/**
-	 * Cache API lookup + body read: a lookup rejection is treated as a transient miss (the cached entry is left intact);
-	 * an unreadable body evicts the broken entry and waits for deletion to settle before returning null, so a delayed
-	 * eviction cannot race and delete a freshly refilled replacement.
-	 */
-	private async matchBytes(req: Request, key: string, blockIndex?: number): Promise<{ response: Response; body: Uint8Array } | null> {
+	/** Validate the cache response before counting a hit. Only an origin refill may replace a broken entry:
+	 * a delete here could evict another request's successful refill. */
+	private async matchBytes(req: Request, key: string, ranges: BlobRange[], trace?: BlobTrace, size?: number, blockIndex?: number): Promise<RangePart[] | null> {
 		let response: Response | undefined;
 		try {
 			response = await this.cacheApi!.match(req);
-		} catch (e: unknown) {
-			console.error(`thread-sdk: cache match ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
-			return null;
-		}
-		if (!response) return null;
-		try {
+			if (!response) return null;
 			const body = new Uint8Array(await response.arrayBuffer());
-			return { response, body };
-		} catch (e: unknown) {
-			console.error(`thread-sdk: cache read ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
-			if (blockIndex === undefined) this.known.delete(key);
-			if (this.cacheApi?.delete) {
-				const delReq = blockIndex === undefined ? this.request(key) : this.blockRequest(key, blockIndex);
-				await this.cacheApi.delete(delReq).catch(() => false);
+			const { status, headers } = response;
+			const length = headers.get("content-length");
+			const ranged = req.headers.has("range");
+			if (length !== null && (!/^\d+$/.test(length) || Number(length) !== body.byteLength)) throw new ThreadError("incorrect Content-Length");
+			if (status !== 200 && !(ranged && status === 206)) throw new ThreadError(`unexpected status ${status}`);
+			const { parts, kind } = responseParts(status, headers.get("content-type"), headers.get("content-range"), body, size);
+			if (kind === "full" && size !== undefined && body.byteLength !== size) throw new ThreadError("incorrect cached object size");
+			// A valid response for a different range is also a miss.
+			sliceRanges(parts, ranges, key);
+			if (blockIndex === undefined) this.note(key);
+			if (trace) {
+				trace.hits++;
+				trace.bytes += body.byteLength;
+				if (ranged) {
+					if (kind === "full") trace.r200++;
+					else trace.r206++;
+				}
 			}
+			return parts;
+		} catch (e: unknown) {
+			console.error(`thread-sdk: cache ${response ? "read" : "match"} ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
+			if (response && blockIndex === undefined) this.known.delete(key);
 			return null;
 		}
 	}
 
-	/** The Cache API entry of the whole object, answering `ranges`: its parts, or null when it is not cached (not counted). */
-	private async matchWhole(key: string, ranges: BlobRange[], trace?: BlobTrace): Promise<RangePart[] | null> {
-		const hit = await this.matchBytes(this.request(key, rangeHeader(ranges)), key);
-		if (!hit) return null;
-		const { response: r, body } = hit;
-		this.note(key);
-		const { parts, kind } = responseParts(r.status, r.headers.get("content-type"), r.headers.get("content-range"), body);
-		if (trace) {
-			trace.hits++;
-			trace.bytes += body.byteLength;
-			if (kind === "full") trace.r200++;
-			else trace.r206++;
-		}
-		return parts;
+	private matchWhole(key: string, ranges: BlobRange[], trace?: BlobTrace, size?: number): Promise<RangePart[] | null> {
+		return this.matchBytes(this.request(key, ranges.length ? rangeHeader(ranges) : undefined), key, ranges, trace, size);
 	}
 
 	/**
 	 * `pieces` (absolute, all inside block `i`) from a block fill in flight or the block's cache entry (one request,
 	 * the pieces as its ranges), or null when the block has to be filled (counted as a miss).
 	 */
-	private async lookBlock(key: string, i: number, size: number, pieces: BlobRange[], trace?: BlobTrace): Promise<Uint8Array[] | null> {
+	private async lookBlock(scope: BlockScope, key: string, i: number, size: number, pieces: BlobRange[], trace?: BlobTrace): Promise<Uint8Array[] | null> {
 		const start = i * this.blockBytes;
 		const len = Math.min(this.blockBytes, size - start);
 		const rel = pieces.map((p) => ({ offset: p.offset - start, length: p.length }));
-		const pending = this.blockFills.get(this.blockId(key, i));
+		const pending = scope.fills.get(this.blockId(key, i, size));
 		if (pending) {
 			const b = await pending;
-			if (b) return rel.map((p) => copyOut(b, p.offset, p.offset + p.length));
+			if (b?.byteLength === len) return rel.map((p) => copyOut(b, p.offset, p.offset + p.length));
 		}
 		const want = mergeRanges(rel);
 		const whole = want.length === 1 && want[0].offset === 0 && want[0].length === len;
-		const hit = await this.matchBytes(this.blockRequest(key, i, whole ? undefined : rangeHeader(want)), key, i);
-		const r = hit?.response ?? null;
-		const body = hit?.body ?? null;
-		const got = r && body ? responseParts(r.status, r.headers.get("content-type"), r.headers.get("content-range"), body) : null;
-		// A block entry of another length is not this object's block (an entry written under another size): refill it.
-		if (!got || !body || (got.kind === "full" && body.byteLength !== len)) {
+		const parts = await this.matchBytes(this.blockRequest(key, i, whole ? undefined : rangeHeader(want)), key, want, trace, len, i);
+		if (!parts) {
 			if (trace) trace.misses++;
 			return null;
 		}
-		if (trace) {
-			trace.hits++;
-			trace.bytes += body.byteLength;
-			if (!whole) {
-				if (got.kind === "full") trace.r200++;
-				else trace.r206++;
-			}
-		}
-		return sliceRanges(got.parts, rel, key).map((b) => copyOut(b));
+		return sliceRanges(parts, rel, key).map((b) => copyOut(b));
 	}
 
 	/**
@@ -995,28 +1011,33 @@ export class CachedBlobStore implements BlobStore {
 	 * callers share one read until the put settles; at most `blockBuffers` blocks are held at once and `blockReads`
 	 * read at once. Null when the object does not exist.
 	 */
-	private fillBlock(key: string, i: number, size: number, trace?: BlobTrace): Promise<Uint8Array | null> {
-		const id = this.blockId(key, i);
-		const pending = this.blockFills.get(id);
+	private fillBlock(scope: BlockScope, key: string, i: number, size: number, trace?: BlobTrace): Promise<Uint8Array | null> {
+		const id = this.blockId(key, i, size);
+		const pending = scope.fills.get(id);
 		if (pending) return pending;
+		const active = this.activeBlocks.get(key) ?? { count: 0, deleted: false };
+		active.count++;
+		this.activeBlocks.set(key, active);
 		const start = i * this.blockBytes;
 		const len = Math.min(this.blockBytes, size - start);
 		let release = () => {};
 		let put: Promise<void> = Promise.resolve();
 		const p: Promise<Uint8Array | null> = (async () => {
-			release = await this.blockBuffers.take();
-			const read = await this.blockReads.take();
+			release = await scope.buffers.take();
+			const read = await scope.reads.take();
 			let block: Uint8Array | null;
 			try {
 				block = await this.origin_(() => this.inner.get(key, { offset: start, length: len }, trace ? { trace } : undefined));
 			} finally {
 				read();
 			}
+			if (active.deleted) return null;
 			if (block) {
+				if (block.byteLength !== len) throw new ThreadError(`${key} block ${i}: expected ${len} bytes, got ${block.byteLength}`);
 				if (trace) trace.fills = (trace.fills ?? 0) + 1;
 				this.blockStats.fills++;
 				this.blockStats.bytes += block.byteLength;
-				put = this.putBlock(key, i, block);
+				put = this.putBlock(key, i, block, active);
 			}
 			return block;
 		})();
@@ -1026,24 +1047,28 @@ export class CachedBlobStore implements BlobStore {
 		// the slot is given back, nothing the store returned holds the block.
 		const done = () => {
 			release();
-			if (this.blockFills.get(id) === p) this.blockFills.delete(id);
+			if (scope.fills.get(id) === p) scope.fills.delete(id);
+			if (--active.count === 0) this.activeBlocks.delete(key);
 			this.wakeIdle();
 		};
 		p.then(async () => {
 			await put;
 			done();
 		}, done);
-		this.blockFills.set(id, p);
+		scope.fills.set(id, p);
 		return p;
 	}
 
 	/** Puts a block in the cache (handed to `waitUntil`); never rejects. */
-	private putBlock(key: string, i: number, block: Uint8Array): Promise<void> {
+	private putBlock(key: string, i: number, block: Uint8Array, active: { deleted: boolean }): Promise<void> {
 		// The block is this store's own read; readers copy their pieces out of it, so the body need not be a copy.
 		const resp = new Response(block, {
 			headers: { "content-type": "application/octet-stream", "content-length": String(block.byteLength), "cache-control": this.cacheControl, "accept-ranges": "bytes" },
 		});
-		const p = this.cacheApi!.put(this.blockRequest(key, i), resp).catch((e: unknown) => {
+		const req = this.blockRequest(key, i);
+		const p = this.cacheApi!.put(req, resp).then(async () => {
+			if (active.deleted) await this.cacheApi!.delete?.(req);
+		}).catch((e: unknown) => {
 			this.blockStats.failed++;
 			console.error(`thread-sdk: cache put of block ${i} of ${key} failed: ${e instanceof Error ? e.message : String(e)}`);
 		});
@@ -1059,13 +1084,15 @@ export class CachedBlobStore implements BlobStore {
 	 */
 	private async readBlocks(key: string, ranges: BlobRange[], size: number, trace?: BlobTrace): Promise<Uint8Array[] | null> {
 		for (const r of ranges) if (r.offset < 0 || r.length < 0 || r.offset + r.length > size) throw new ThreadError(`${key} [${r.offset}, +${r.length}) is outside the object (${size} bytes)`);
+		if (this.activeBlocks.get(key)?.deleted) return null;
 		const nonEmpty = ranges.filter((r) => r.length > 0);
 		const cut = (parts: RangePart[], rs: BlobRange[]) => rs.map((r) => (r.length === 0 ? new Uint8Array(0) : copyOut(sliceRanges(parts, [r], key)[0])));
-		if (!nonEmpty.length) return ranges.map(() => new Uint8Array(0));
+		if (!nonEmpty.length) return (await this.inner.head(key)) ? ranges.map(() => new Uint8Array(0)) : null;
+		const scope = this.blockScope(trace);
 		let wholeTried = false;
 		if (this.known.has(key)) {
 			wholeTried = true;
-			const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace);
+			const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace, size);
 			if (parts) return cut(parts, ranges);
 		}
 		const B = this.blockBytes;
@@ -1089,7 +1116,7 @@ export class CachedBlobStore implements BlobStore {
 		let anyBlockHit = false;
 		await Promise.all(
 			[...pieces].map(async ([i, ps]) => {
-				const parts = await this.lookBlock(key, i, size, ps, trace);
+				const parts = await this.lookBlock(scope, key, i, size, ps, trace);
 				if (parts) {
 					anyBlockHit = true;
 					got.set(i, parts);
@@ -1097,24 +1124,18 @@ export class CachedBlobStore implements BlobStore {
 			}),
 		);
 		if (anyBlockHit) this.noteWholeMissed(key);
-		let skippedWhole = false;
-		if (missed.length && !wholeTried) {
-			if (this.wholeMissed.has(key)) {
-				skippedWhole = true;
-			} else {
-				wholeTried = true;
-				const want = missed.flatMap((i) => pieces.get(i)!);
-				const parts = await this.matchWhole(key, mergeRanges(want), trace);
-				if (parts) {
-					for (const i of missed) got.set(i, sliceRanges(parts, pieces.get(i)!, key).map((b) => copyOut(b)));
-					missed.length = 0;
-				} else this.noteWholeMissed(key);
-			}
+		if (missed.length && !wholeTried && !this.wholeMissed.has(key)) {
+			const want = missed.flatMap((i) => pieces.get(i)!);
+			const parts = await this.matchWhole(key, mergeRanges(want), trace, size);
+			if (parts) {
+				for (const i of missed) got.set(i, sliceRanges(parts, pieces.get(i)!, key).map((b) => copyOut(b)));
+				missed.length = 0;
+			} else this.noteWholeMissed(key);
 		}
 		let absent = false;
 		await Promise.all(
 			missed.map(async (i) => {
-				const b = await this.fillBlock(key, i, size, trace);
+				const b = await this.fillBlock(scope, key, i, size, trace);
 				if (!b) {
 					absent = true;
 					return;
@@ -1130,7 +1151,7 @@ export class CachedBlobStore implements BlobStore {
 			// before this call skipped `matchWhole`, or between `matchWhole` and `fillBlock`); recheck the whole
 			// cache entry once before reporting the object missing.
 			this.wholeMissed.delete(key);
-			const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace);
+			const parts = await this.matchWhole(key, mergeRanges(nonEmpty), trace, size);
 			if (parts) return cut(parts, ranges);
 			return null;
 		}
@@ -1165,25 +1186,11 @@ export class CachedBlobStore implements BlobStore {
 				return got[0];
 			}
 		} else {
-			const hit = await this.matchBytes(this.request(key, range && rangeHeader([range])), key);
-			if (hit) {
-				const { response: r, body } = hit;
-				this.note(key);
-				if (trace) {
-					trace.hits++;
-					trace.bytes += body.byteLength;
-				}
-				if (!range) return body;
-				if (r.status === 206) {
-					if (trace) trace.r206++;
-					if (body.byteLength !== range.length) throw new ThreadError(`cache range ${key} [${range.offset}, +${range.length}) returned ${body.byteLength} bytes`);
-					return body;
-				}
-				if (trace) trace.r200++;
-				if (body.byteLength < range.offset + range.length) throw new ThreadError(`cached ${key} is ${body.byteLength} bytes, need ${range.offset + range.length}`);
-				// A fill read keeps the view (its reader takes the rest of the object from the buffer); any other read
-				// copies its range out, so that it does not hold the whole object.
-				return opts?.fill ? body.subarray(range.offset, range.offset + range.length) : copyOut(body, range.offset, range.offset + range.length);
+			const parts = await this.matchWhole(key, range ? [range] : [], trace, opts?.size);
+			if (parts) {
+				if (!range) return parts[0].bytes;
+				const bytes = sliceRanges(parts, [range], key)[0];
+				return opts?.fill ? bytes : copyOut(bytes);
 			}
 		}
 		if (trace) trace.misses++;
@@ -1209,7 +1216,7 @@ export class CachedBlobStore implements BlobStore {
 				return got;
 			}
 		} else {
-			const parts = await this.matchWhole(key, ranges, trace);
+			const parts = await this.matchWhole(key, ranges, trace, opts?.size);
 			if (parts) {
 				const out = sliceRanges(parts, ranges, key);
 				return opts?.fill ? out : out.map((b) => copyOut(b));
@@ -1260,16 +1267,27 @@ export class CachedBlobStore implements BlobStore {
 		return inner.listObjects ? (prefix) => inner.listObjects!(prefix) : undefined;
 	}
 
-	/** Deletes from the store and drops the cached copy (in-process; the Cache API entry when it can delete). */
+	/** Get the block count before deleting. Other instances can have populated any block under this scope. */
 	get delete(): BlobStore["delete"] {
 		const inner = this.inner;
 		if (!inner.delete) return undefined;
 		return async (key) => {
+			const head = this.cacheApi?.delete && this.blockBytes && this.cacheable(key) ? await inner.head(key) : null;
 			await inner.delete!(key);
+			const active = this.activeBlocks.get(key);
+			if (active) active.deleted = true;
 			this.known.delete(key);
 			this.wholeMissed.delete(key);
 			this.blobCache?.delete?.(this.scope + key);
-			if (this.cacheApi?.delete) await this.cacheApi.delete(this.request(key)).catch(() => false);
+			const api = this.cacheApi;
+			if (!api?.delete) return;
+			await api.delete(this.request(key)).catch(() => false);
+			if (!head) return;
+			const count = Math.ceil(head.size / this.blockBytes);
+			for (let i = 0; i < count; i += CACHE_API_INFLIGHT) {
+				const batch = Array.from({ length: Math.min(CACHE_API_INFLIGHT, count - i) }, (_, j) => api.delete!(this.blockRequest(key, i + j)).catch(() => false));
+				await Promise.all(batch);
+			}
 		};
 	}
 }
