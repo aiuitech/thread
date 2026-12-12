@@ -7,6 +7,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { CachedBlobStore, createLexicalGeneration, MemoryBlobStore, MemoryCache, newTrace, type BlobRange, type GetOptions } from "../src/index.js";
+import { responseParts } from "../src/store.js";
 import { FakeCache, rng, thread } from "./helpers.js";
 
 const B = 64 * 1024;
@@ -422,43 +423,20 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		expect(r2).toEqual(obj.slice(B + 5, B + 21));
 	});
 
-	it("full-range [0, size) get() uses a plain whole-object request without Range or block splitting", async () => {
-		const size = B + 123;
+	it("transient cacheApi.match() errors fall back without deleting a healthy cache entry", async () => {
+		const size = B + 64;
 		const inner = new CountingStore();
 		const obj = bytes(size, 11);
 		await inner.put(KEY, obj);
-		const seenRanges: (string | null)[] = [];
 		const base = new FakeCache();
-		const cache = {
-			match: async (req: Request) => {
-				seenRanges.push(req.headers.get("range"));
-				return base.match(req);
-			},
-			put: (req: Request, res: Response) => base.put(req, res),
-			delete: async (req: Request) => base.objects.delete(req.url),
-		};
-		const pending: Promise<unknown>[] = [];
-		const s = new CachedBlobStore(inner, cache, { origin: "https://t.cache", waitUntil: (p) => pending.push(p), blockBytes: B });
-		expect(await s.get(KEY, { offset: 0, length: size }, { size, fill: true })).toEqual(obj);
-		await Promise.all(pending);
-		expect(await s.get(KEY, { offset: 0, length: size }, { size })).toEqual(obj);
-		expect(seenRanges).toEqual([null, null]);
-		expect([...base.objects.keys()]).toEqual([`https://t.cache/${KEY}`]);
-	});
-
-	it("cacheApi.match() errors fall back to origin and evict the broken entry", async () => {
-		const size = B + 64;
-		const inner = new CountingStore();
-		const obj = bytes(size, 13);
-		await inner.put(KEY, obj);
-		const deleted: string[] = [];
+		base.objects.set(`https://t.cache/${KEY}`, obj);
 		let failOnce = true;
-		const base = new FakeCache();
+		const deleted: string[] = [];
 		const cache = {
 			match: async (req: Request) => {
 				if (failOnce) {
 					failOnce = false;
-					throw new Error("corrupt cache entry");
+					throw new Error("transient cache lookup failure");
 				}
 				return base.match(req);
 			},
@@ -468,15 +446,73 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 				return base.objects.delete(req.url);
 			},
 		};
+		const s = new CachedBlobStore(inner, cache, { origin: "https://t.cache", blockBytes: B });
+		await inner.delete(KEY);
+		// First lookup fails transiently (origin is gone -> null), but the healthy cached copy is NOT evicted.
+		expect(await s.get(KEY)).toBeNull();
+		expect(deleted).toEqual([]);
+		// Next lookup succeeds from the intact cached copy.
+		expect(await s.get(KEY)).toEqual(obj);
+	});
+
+	it("unreadable cache body awaits eviction before refill and clears contains(key)", async () => {
+		const size = B + 64;
+		const inner = new CountingStore();
+		const obj = bytes(size, 13);
+		await inner.put(KEY, obj);
+		const base = new FakeCache();
+		const events: string[] = [];
+		let failBody = true;
+		const cache = {
+			match: async (req: Request) => {
+				const res = await base.match(req);
+				if (res && failBody) {
+					failBody = false;
+					return {
+						status: res.status,
+						headers: res.headers,
+						arrayBuffer: async () => {
+							throw new Error("corrupt cache body");
+						},
+					} as unknown as Response;
+				}
+				return res;
+			},
+			put: async (req: Request, res: Response) => {
+				events.push("put");
+				return base.put(req, res);
+			},
+			delete: async (req: Request) => {
+				await new Promise((r) => setTimeout(r, 10));
+				events.push("delete");
+				return base.objects.delete(req.url);
+			},
+		};
 		const pending: Promise<unknown>[] = [];
 		const s = new CachedBlobStore(inner, cache, { origin: "https://t.cache", waitUntil: (p) => pending.push(p), blockBytes: B });
-		const got = await s.get(KEY);
+		// Populate the cache first so contains(KEY) is true.
+		await s.get(KEY);
 		await Promise.all(pending);
-		expect(got).toEqual(obj);
-		expect(deleted).toEqual([`https://t.cache/${KEY}`]);
-		// Subsequent read hits the freshly healed cache entry.
-		const before = inner.reads;
+		pending.length = 0;
+		expect(s.contains(KEY)).toBe(true);
+		events.length = 0;
+
+		// A partial read whose cache body throws must await delete (clearing contains), then fall back to origin.
+		const partial = await s.get(KEY, { offset: 0, length: 16 });
+		expect(partial).toEqual(obj.slice(0, 16));
+		expect(events).toEqual(["delete"]);
+		expect(s.contains(KEY)).toBeUndefined();
+
+		// Now a whole-object read refills cleanly, and the subsequent read hits the healed entry with zero origin reads.
 		expect(await s.get(KEY)).toEqual(obj);
-		expect(inner.reads).toBe(before);
+		await Promise.all(pending);
+		const readsBefore = inner.reads.length;
+		expect(await s.get(KEY)).toEqual(obj);
+		expect(inner.reads.length).toBe(readsBefore);
+	});
+
+	it("responseParts rejects a single-part 206 whose body length disagrees with Content-Range", () => {
+		expect(() => responseParts(206, "application/octet-stream", "bytes 0-7/8", new Uint8Array(2))).toThrow(/Content-Range/);
+		expect(responseParts(206, "application/octet-stream", "bytes 0-3/8", new Uint8Array(4)).parts).toEqual([{ start: 0, end: 3, bytes: new Uint8Array(4) }]);
 	});
 });

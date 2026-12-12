@@ -639,7 +639,10 @@ export function responseParts(status: number, contentType: string | null, conten
 	if (status === 206) {
 		const m = (contentRange ?? "").match(/bytes\s+(\d+)-(\d+)\//);
 		if (!m) throw new ThreadError("206 without Content-Range");
-		return { parts: [{ start: Number(m[1]), end: Number(m[2]), bytes: body }], kind: "single" };
+		const start = Number(m[1]);
+		const end = Number(m[2]);
+		if (end < start || body.byteLength !== end - start + 1) throw new ThreadError(`206 Content-Range bytes ${start}-${end} does not match ${body.byteLength}-byte body`);
+		return { parts: [{ start, end, bytes: body }], kind: "single" };
 	}
 	return { parts: [{ start: 0, end: body.length - 1, bytes: body }], kind: "full" };
 }
@@ -908,19 +911,29 @@ export class CachedBlobStore implements BlobStore {
 		return `${key}\n${i}`;
 	}
 
-	/** Cache API lookup + body read: a cache error falls through as a miss and evicts the broken entry. */
+	/**
+	 * Cache API lookup + body read: a lookup rejection is treated as a transient miss (the cached entry is left intact);
+	 * an unreadable body evicts the broken entry and waits for deletion to settle before returning null, so a delayed
+	 * eviction cannot race and delete a freshly refilled replacement.
+	 */
 	private async matchBytes(req: Request, key: string, blockIndex?: number): Promise<{ response: Response; body: Uint8Array } | null> {
+		let response: Response | undefined;
 		try {
-			const response = await this.cacheApi!.match(req);
-			if (!response) return null;
+			response = await this.cacheApi!.match(req);
+		} catch (e: unknown) {
+			console.error(`thread-sdk: cache match ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
+			return null;
+		}
+		if (!response) return null;
+		try {
 			const body = new Uint8Array(await response.arrayBuffer());
 			return { response, body };
 		} catch (e: unknown) {
-			console.error(`thread-sdk: cache match ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
+			console.error(`thread-sdk: cache read ${key}${blockIndex === undefined ? "" : ` block ${blockIndex}`} failed: ${e instanceof Error ? e.message : String(e)}`);
+			if (blockIndex === undefined) this.known.delete(key);
 			if (this.cacheApi?.delete) {
 				const delReq = blockIndex === undefined ? this.request(key) : this.blockRequest(key, blockIndex);
-				const p = this.cacheApi.delete(delReq).catch(() => false);
-				this.waitUntil?.(p);
+				await this.cacheApi.delete(delReq).catch(() => false);
 			}
 			return null;
 		}
@@ -1137,24 +1150,22 @@ export class CachedBlobStore implements BlobStore {
 
 	async get(key: string, range?: BlobRange, opts?: GetOptions): Promise<Uint8Array | null> {
 		if (!this.cacheable(key)) return this.inner.get(key, range, opts);
-		const isFullRange = range !== undefined && opts?.size !== undefined && range.offset === 0 && range.length === opts.size;
-		if (range && !isFullRange && this.blocked(opts)) return (await this.readBlocks(key, [range], opts.size, opts.trace))?.[0] ?? null;
-		const reqRange = isFullRange ? undefined : range;
+		if (range && this.blocked(opts)) return (await this.readBlocks(key, [range], opts.size, opts.trace))?.[0] ?? null;
 		const trace = opts?.trace;
 		if (this.blobCache) {
-			const got = reqRange ? await this.blobCache.getRanges(this.scope + key, [reqRange]) : await this.blobCache.get(this.scope + key).then((b) => (b ? [b] : null));
+			const got = range ? await this.blobCache.getRanges(this.scope + key, [range]) : await this.blobCache.get(this.scope + key).then((b) => (b ? [b] : null));
 			if (got) {
 				if (trace) {
 					trace.hits++;
 					trace.bytes += got[0].byteLength;
-					if (reqRange) trace.r206++;
+					if (range) trace.r206++;
 				}
 				// A seeded prefix served a fill read: fetch the whole slab in the background, as a miss would have.
-				if (reqRange && opts?.fill && this.missPolicy !== "range" && !this.blobCache.has(this.scope + key)) this.warm(key, trace);
+				if (range && opts?.fill && this.missPolicy !== "range" && !this.blobCache.has(this.scope + key)) this.warm(key, trace);
 				return got[0];
 			}
 		} else {
-			const hit = await this.matchBytes(this.request(key, reqRange && rangeHeader([reqRange])), key);
+			const hit = await this.matchBytes(this.request(key, range && rangeHeader([range])), key);
 			if (hit) {
 				const { response: r, body } = hit;
 				this.note(key);
@@ -1162,23 +1173,23 @@ export class CachedBlobStore implements BlobStore {
 					trace.hits++;
 					trace.bytes += body.byteLength;
 				}
-				if (!reqRange) return body;
+				if (!range) return body;
 				if (r.status === 206) {
 					if (trace) trace.r206++;
-					if (body.byteLength !== reqRange.length) throw new ThreadError(`cache range ${key} [${reqRange.offset}, +${reqRange.length}) returned ${body.byteLength} bytes`);
+					if (body.byteLength !== range.length) throw new ThreadError(`cache range ${key} [${range.offset}, +${range.length}) returned ${body.byteLength} bytes`);
 					return body;
 				}
 				if (trace) trace.r200++;
-				if (body.byteLength < reqRange.offset + reqRange.length) throw new ThreadError(`cached ${key} is ${body.byteLength} bytes, need ${reqRange.offset + reqRange.length}`);
+				if (body.byteLength < range.offset + range.length) throw new ThreadError(`cached ${key} is ${body.byteLength} bytes, need ${range.offset + range.length}`);
 				// A fill read keeps the view (its reader takes the rest of the object from the buffer); any other read
 				// copies its range out, so that it does not hold the whole object.
-				return opts?.fill ? body.subarray(reqRange.offset, reqRange.offset + reqRange.length) : copyOut(body, reqRange.offset, reqRange.offset + reqRange.length);
+				return opts?.fill ? body.subarray(range.offset, range.offset + range.length) : copyOut(body, range.offset, range.offset + range.length);
 			}
 		}
 		if (trace) trace.misses++;
-		if (!reqRange) return this.fetchWhole(key, opts, this.missPolicy !== "range");
-		if (opts?.fill) return (await this.missFill(key, [reqRange], true, opts))?.[0] ?? null;
-		return this.origin_(() => this.inner.get(key, reqRange, opts));
+		if (!range) return this.fetchWhole(key, opts, this.missPolicy !== "range");
+		if (opts?.fill) return (await this.missFill(key, [range], true, opts))?.[0] ?? null;
+		return this.origin_(() => this.inner.get(key, range, opts));
 	}
 
 	async getRanges(key: string, ranges: BlobRange[], opts?: GetOptions): Promise<Uint8Array[] | null> {

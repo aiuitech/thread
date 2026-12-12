@@ -4,6 +4,13 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## 0.2.13 (2026-12-11)
+
+- **Cache API lookup safety and 206 length validation** (TypeScript SDK).
+  - Restore standard range handling on full-segment reads so `missPolicy: "range"` never shares un-cancellable whole-object fills, cached blocks are checked under `fillBytes: 0`, and response lengths are verified strictly.
+  - Treat Cache API `match()` rejections as transient misses without evicting healthy cache entries; on body-read failures, await cache deletion and clear `known` before falling back to origin.
+  - Validate single-part `206` response body lengths against `Content-Range` before slicing.
+
 ## 0.2.12 (2026-12-11)
 
 - **Cache API resilience and whole-object GETs** (TypeScript SDK).
