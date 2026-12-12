@@ -421,4 +421,62 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		expect(r1).toEqual(obj.slice(B + 5, B + 21));
 		expect(r2).toEqual(obj.slice(B + 5, B + 21));
 	});
+
+	it("full-range [0, size) get() uses a plain whole-object request without Range or block splitting", async () => {
+		const size = B + 123;
+		const inner = new CountingStore();
+		const obj = bytes(size, 11);
+		await inner.put(KEY, obj);
+		const seenRanges: (string | null)[] = [];
+		const base = new FakeCache();
+		const cache = {
+			match: async (req: Request) => {
+				seenRanges.push(req.headers.get("range"));
+				return base.match(req);
+			},
+			put: (req: Request, res: Response) => base.put(req, res),
+			delete: async (req: Request) => base.objects.delete(req.url),
+		};
+		const pending: Promise<unknown>[] = [];
+		const s = new CachedBlobStore(inner, cache, { origin: "https://t.cache", waitUntil: (p) => pending.push(p), blockBytes: B });
+		expect(await s.get(KEY, { offset: 0, length: size }, { size, fill: true })).toEqual(obj);
+		await Promise.all(pending);
+		expect(await s.get(KEY, { offset: 0, length: size }, { size })).toEqual(obj);
+		expect(seenRanges).toEqual([null, null]);
+		expect([...base.objects.keys()]).toEqual([`https://t.cache/${KEY}`]);
+	});
+
+	it("cacheApi.match() errors fall back to origin and evict the broken entry", async () => {
+		const size = B + 64;
+		const inner = new CountingStore();
+		const obj = bytes(size, 13);
+		await inner.put(KEY, obj);
+		const deleted: string[] = [];
+		let failOnce = true;
+		const base = new FakeCache();
+		const cache = {
+			match: async (req: Request) => {
+				if (failOnce) {
+					failOnce = false;
+					throw new Error("corrupt cache entry");
+				}
+				return base.match(req);
+			},
+			put: (req: Request, res: Response) => base.put(req, res),
+			delete: async (req: Request) => {
+				deleted.push(req.url);
+				return base.objects.delete(req.url);
+			},
+		};
+		const pending: Promise<unknown>[] = [];
+		const s = new CachedBlobStore(inner, cache, { origin: "https://t.cache", waitUntil: (p) => pending.push(p), blockBytes: B });
+		const got = await s.get(KEY);
+		await Promise.all(pending);
+		expect(got).toEqual(obj);
+		expect(deleted).toEqual([`https://t.cache/${KEY}`]);
+		// Subsequent read hits the freshly healed cache entry.
+		const before = inner.reads;
+		expect(await s.get(KEY)).toEqual(obj);
+		expect(inner.reads).toBe(before);
+	});
 });

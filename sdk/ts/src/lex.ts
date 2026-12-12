@@ -390,7 +390,10 @@ export class LexSegment {
 		if (!parts) {
 			parts = await Promise.all(
 				blobRanges.map(async (r) => {
-					const b = await this.store.get(this.ref.key, r, opts);
+					// When fetching the entire segment (`[0, size)`), issue a plain whole-object GET rather than
+					// `Range: bytes=0-(size-1)` so caches (and Miniflare) serve the full entry cleanly without 206 range slicing.
+					const whole = r.offset === 0 && r.length === this.size;
+					const b = await this.store.get(this.ref.key, whole ? undefined : r, opts);
 					if (!b) throw new ThreadError(`missing segment ${this.ref.key}`, 404);
 					return b;
 				}),

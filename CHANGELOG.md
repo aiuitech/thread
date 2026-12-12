@@ -4,6 +4,12 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## 0.2.12 (2026-12-11)
+
+- **Cache API resilience and whole-object GETs** (TypeScript SDK).
+  - `CachedBlobStore` catches Cache API `match()` / body-read errors, evicts the broken cache entry, and falls through to the origin store as a cache miss instead of failing the query.
+  - Full-object `[0, size)` reads (`LexSegment.fetch` and `CachedBlobStore.get`) issue a plain whole-object GET rather than `Range: bytes=0-(size-1)` so caches serve the full entry without 206 framing or block splitting.
+
 ## 0.2.11 (2026-12-11)
 
 - **Search performance across Wasm and R2** (Rust core, wasm, TypeScript SDK).
