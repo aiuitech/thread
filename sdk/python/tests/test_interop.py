@@ -45,9 +45,10 @@ def node(cmd: str, d: Path, *extra: str) -> str:
 
 
 # The trace envelope's shape (docs/observability.md), compared across SDKs: span names (search: top-level sorted, its
-# lists run concurrently), the counters that depend on neither caching nor timing, and the kernel and attrs keys.
+# lists run concurrently), the counters that depend on neither caching, timing nor slab scan order (pushed/candidates
+# vary when a cross-slab score floor prunes dominated entries), and the kernel and attrs keys.
 DETERMINISTIC = {
-    "query": ["hits", "cells", "scanned", "scanBytes", "slabBytes", "pushed", "candidates", "filterDropped",
+    "query": ["hits", "cells", "scanned", "scanBytes", "slabBytes", "filterDropped",
               "tombDropped", "rerankCandidates", "rerankSlabs", "deltas", "deltaBytes", "deltaScanned", "deltaHits",
               "deltaDropped", "deltaTop", "tombstones", "tombSets"],
     "lexical": ["hits", "segments", "numDocs", "tokens", "distinct", "found", "depth", "filterDropped", "passes"],
