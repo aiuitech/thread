@@ -4,6 +4,14 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## 0.2.14 (2026-12-14)
+
+- The TypeScript SDK uses the segment that resolved each key for document reads. On a dedicated pinned handle,
+  `metadataPage` reads one segment at a time and stops at the UTF-8 metadata budget, with at most one record of slack.
+- `upsert` reports `parentRev` so a writer can detect intervening commits, including a manifest ahead of `current.json`.
+- Search can start the keyword list while a promised vector resolves and return that list if the promise fails.
+  It waits for both lists and speculative document reads before releasing the readers.
+
 ## 0.2.13 (2026-12-11)
 
 - **Cache API lookup safety and 206 length validation** (TypeScript SDK).

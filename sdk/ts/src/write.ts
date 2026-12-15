@@ -89,6 +89,8 @@ export type Embedder = (texts: string[]) => Promise<Float32Array | number[] | (F
 
 export interface UpsertResult {
 	gen: string;
+	/** Actual base of this commit. A manifest race can advance it beyond the caller's last revision. */
+	parentRev: number;
 	rev: number;
 	seq: number;
 	count: number;
@@ -759,6 +761,7 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 		return {
 			gen,
 			rev: c.rev,
+			parentRev: c.manifest.parentRev!,
 			seq: st.seq,
 			count: st.batch!.ids.length,
 			ids: Array.from(st.batch!.ids),

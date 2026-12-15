@@ -3,7 +3,7 @@
  * meta and key only) and the others with theirs, in one revision; the delta holds only the rows given, with their
  * ids, attrs and payloads; an older vector of a null-row document is hidden; compaction folds the delta as usual.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MemoryBlobStore } from "../src/index.js";
 import { rng, thread, unitRows } from "./helpers.js";
 
@@ -87,6 +87,67 @@ describe("optional vectors", () => {
 	it("the zero-norm error names the document, not the row", async () => {
 		const { ix, v } = await setup();
 		await expect(ix.upsert({ ids: [7, 8, 9], texts: ["a", "b", "c"], vectors: [null, row(v, 0), new Float32Array(DIM)] })).rejects.toThrow(/vector 2 \(id 9\)/);
+		ix.close();
+	});
+});
+
+describe("hybrid search", () => {
+	it("starts BM25 before the vector and keeps its scores on failure", async () => {
+		const { ix, v } = await setup();
+		await ix.upsert({ keys: ["a"], texts: ["alpha"], vectors: [row(v, 0)] });
+		const expected = await ix.search({ text: "alpha" });
+		const vector = Promise.withResolvers<Float32Array>();
+		const work = vi.spyOn(ix as any, "lexicalInner");
+		const answer = ix.search({ text: "alpha", vector: vector.promise });
+		expect(work).toHaveBeenCalledOnce();
+		vector.reject(new Error("offline"));
+		const r = await answer;
+		expect(r.mode).toBe("lexical");
+		expect(r.hits).toEqual(expected.hits);
+		expect(r.stats.trace.spans.some((s) => s.name === "vector")).toBe(true);
+		expect(work).toHaveBeenCalledOnce();
+		ix.close();
+	});
+
+	it("drops weak dense-only hits before reading text and retries hit reads on the original revision", async () => {
+		const { ix, v } = await setup();
+		const { ids } = await ix.upsert({ keys: ["a", "b"], texts: ["alpha", "beta"], vectors: [row(v, 0), row(v, 1)] });
+		const read = vi.spyOn(ix as any, "docsInner");
+		const r = await ix.search({ text: "alpha", vector: Promise.resolve(row(v, 1)), minDenseScore: 2, docs: "text" });
+		expect(r.dense!.hits.some((h) => h.id === ids[1])).toBe(true);
+		expect(r.hits.map((h) => h.doc?.text)).toEqual(["alpha"]);
+		expect(read.mock.calls.flatMap((args) => args[0])).toEqual([ids[0]]);
+		await ix.upsert({ keys: ["a"], texts: ["changed"] });
+		read.mockClear().mockRejectedValueOnce(new Error("transient"));
+		expect((await ix.docs(r.hits, { text: true })).docs.get(ids[0])?.text).toBe("alpha");
+		expect(read).toHaveBeenCalledTimes(2);
+		expect((read.mock.calls[1][1] as { segHint: Map<number, number> }).segHint.get(ids[0])).toBe(0);
+		ix.close();
+	});
+
+	it("waits for speculative documents before reporting a dense failure", async () => {
+		const { ix, v } = await setup();
+		await ix.upsert({ keys: ["a"], texts: ["alpha"], vectors: [row(v, 0)] });
+		const start = Promise.withResolvers<void>();
+		const done = Promise.withResolvers<void>();
+		const events: string[] = [];
+		vi.spyOn(ix as any, "docsInner").mockImplementation(async () => {
+			start.resolve();
+			await done.promise;
+			events.push("docs");
+			throw new Error("speculation");
+		});
+		vi.spyOn(ix as any, "queryInner").mockImplementation(async () => {
+			await start.promise;
+			events.push("dense");
+			throw new Error("dense failed");
+		});
+		const answer = ix.search({ text: "alpha", vector: row(v, 0), docs: true }).finally(() => events.push("end"));
+		await start.promise;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		done.resolve();
+		await expect(answer).rejects.toThrow("dense failed");
+		expect(events).toEqual(["dense", "docs", "end"]);
 		ix.close();
 	});
 });

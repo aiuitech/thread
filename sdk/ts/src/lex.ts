@@ -1,3 +1,4 @@
+import { join } from "./join.js";
 /**
  * The lexical side of an index: its segments (`manifest.segments`, each a `THREADIX` container object with a BM25
  * index over a batch of documents and/or their `docs` entries) read on demand through the wasm `SegmentReader`.
@@ -388,7 +389,7 @@ export class LexSegment {
 		let parts: Uint8Array[] | null = null;
 		if (blobRanges.length > 1 && this.store.getRanges) parts = await this.store.getRanges(this.ref.key, blobRanges, opts);
 		if (!parts) {
-			parts = await Promise.all(
+			parts = await join(
 				blobRanges.map(async (r) => {
 					const b = await this.store.get(this.ref.key, r, opts);
 					if (!b) throw new ThreadError(`missing segment ${this.ref.key}`, 404);
@@ -423,8 +424,8 @@ export class LexSegment {
 	}
 
 	/** Evicts the transient bytes once they exceed the budget (the resident parts stay). */
-	private trim(): void {
-		if (this.transientBytes <= this.transientBudget || !this.transient.length) return;
+	trim(budget = this.transientBudget): void {
+		if (this.transientBytes <= budget || !this.transient.length) return;
 		const flat = new Float64Array(this.transient.flatMap((r) => [r.offset, r.len]));
 		this.reader.evict_ranges(flat);
 		this.transient = [];
@@ -696,7 +697,7 @@ export class LexIndex {
 		const allow = opts.ids ? idSetBytes(opts.ids) : new Uint8Array(0);
 		const tL = nowMs();
 		const trL = snapTrace(trace);
-		const infos = await Promise.all(lexSegs.map(({ seg }) => seg.run(() => kern.time("bm25Lookup", () => seg.reader.lookup(distinct)), io, trace)));
+		const infos = await join(lexSegs.map(({ seg }) => seg.run(() => kern.time("bm25Lookup", () => seg.reader.lookup(distinct)), io, trace)));
 		spans.push(phaseSpan("lookup", tL - tt0, phaseStat(nowMs() - tL, trace, trL)));
 		const dfs = new Float64Array(distinct.length);
 		for (const inf of infos) for (let i = 0; i < distinct.length; i++) if (inf[3 * i] >= 0) dfs[i] += inf[3 * i];
@@ -707,7 +708,7 @@ export class LexIndex {
 		const w = Float32Array.from(distinct, (t) => weights.get(t)!);
 		const tS = nowMs();
 		const trS = snapTrace(trace);
-		const packed = await Promise.all(
+		const packed = await join(
 			lexSegs.map(({ ref, seg }, i) => {
 				const inf = infos[i];
 				if (!inf.some((v, j) => j % 3 === 0 && v >= 0)) return Promise.resolve(null);
@@ -740,7 +741,7 @@ export class LexIndex {
 	 * one not hidden by a later tombstone set). Runs candidate segments concurrently while preserving newest-wins
 	 * semantics. Ids with no live entry are absent from the result.
 	 */
-	async docs(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	async docs(ids: readonly number[], opts: { text?: boolean; drain?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<number, DocRecord>();
 		const unique = [...new Set(ids)];
@@ -782,6 +783,7 @@ export class LexIndex {
 				}
 			} finally {
 				for (const req of reqs) req.signal.aborted = true;
+				if (opts.drain) await Promise.allSettled(reqs.map((req) => req.p));
 			}
 		};
 		// Query candidate segments concurrently. When a lexical segHint identifies the live segment holding an id
@@ -825,7 +827,7 @@ export class LexIndex {
 	 * Resolves string keys to ids through the `keys` sections, newest segment first (a key's live entry is the
 	 * newest one whose id a later tombstone set does not hide). Runs candidate segments concurrently.
 	 */
-	async resolveKeys(keys: readonly string[], opts: { trace?: BlobTrace } = {}): Promise<{ ids: Map<string, number>; io: LexIo }> {
+	async resolveKeys(keys: readonly string[], opts: { trace?: BlobTrace; hints?: Map<number, number> } = {}): Promise<{ ids: Map<string, number>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<string, number>();
 		const unique = [...new Set(keys)];
@@ -868,7 +870,10 @@ export class LexIndex {
 					if (id < 0) continue;
 					// The newest copy decides: a hidden one means the key was deleted (or its id replaced under another key).
 					decided.add(key);
-					if (!tombHides(this.tomb, id, ref.addedRev)) out.set(key, id);
+					if (!tombHides(this.tomb, id, ref.addedRev)) {
+						out.set(key, id);
+						opts.hints?.set(id, this.segments.findIndex((s) => s.ref === ref));
+					}
 				}
 			}
 		} finally {
@@ -881,14 +886,14 @@ export class LexIndex {
 	 * Keys with a prefix, in key order, over every segment (the newest copy of a key decides whether it is live),
 	 * paged with `after` / `more`.
 	 */
-	async listKeys(opts: ListKeysOptions & { trace?: BlobTrace } = {}): Promise<KeyPage & { io: LexIo }> {
+	async listKeys(opts: ListKeysOptions & { trace?: BlobTrace; hints?: Map<number, number> } = {}): Promise<KeyPage & { io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const prefix = opts.prefix ?? "";
 		const limit = Math.min(MAX_LIST_KEYS, Math.max(0, Math.floor(opts.limit ?? 100)));
 		const after = opts.after;
 		const segs = this.segments.filter((s) => s.seg.hasKeys);
 		if (!limit || !segs.length) return { entries: [], more: false, io };
-		const pages = await Promise.all(
+		const pages = await join(
 			segs.map(async ({ seg }) => {
 				await seg.ensureKeys(io, opts.trace);
 				return seg.run(() => seg.reader.keys_list(prefix, after, limit), io, opts.trace) as Promise<{ entries: [string, number][]; more: boolean }>;
@@ -909,7 +914,10 @@ export class LexIndex {
 			for (const [key, id] of page.entries) {
 				if (decided.has(key)) continue;
 				decided.add(key);
-				if (!tombHides(this.tomb, id, segs[i].ref.addedRev)) live.set(key, id);
+				if (!tombHides(this.tomb, id, segs[i].ref.addedRev)) {
+					live.set(key, id);
+					opts.hints?.set(id, this.segments.indexOf(segs[i]));
+				}
 			}
 		}
 		let entries = [...live].map(([key, id]) => ({ key, id })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

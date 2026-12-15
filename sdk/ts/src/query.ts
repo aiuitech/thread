@@ -1,3 +1,4 @@
+import { join } from "./join.js";
 /**
  * The query path (same semantics as the reference Worker, examples/cloudflare-worker/src/index.ts):
  *  1. route (flat over the cell means by default), build the PQ table (v3),
@@ -516,7 +517,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 				return out;
 			}
 		}
-		await Promise.all(
+		await join(
 			runs.map(async (run) => {
 				const r = rangeOf(run);
 				const bytes = await lim.read(() => rd(low ? "spec" : "records", si.key, 1, (t) => store.get(si.key, r, { trace: t })), low);
@@ -658,12 +659,12 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 	// T distinct candidates passed the filter or maxNprobe cells were scanned.
 	const slabPhase = (async () => {
 		let to = Math.min(nprobe, cells.length);
-		await Promise.all(cells.slice(0, to).map((cell) => scanCell(cell, to)));
+		await join(cells.slice(0, to).map((cell) => scanCell(cell, to)));
 		scannedCells = to;
 		const step = Math.max(4, Math.ceil(nprobe / 2));
 		while (filtered && cand.size < T && scannedCells < cells.length) {
 			to = Math.min(cells.length, scannedCells + step);
-			await Promise.all(cells.slice(scannedCells, to).map((cell) => scanCell(cell, to)));
+			await join(cells.slice(scannedCells, to).map((cell) => scanCell(cell, to)));
 			scannedCells = to;
 		}
 	})();
@@ -674,7 +675,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 	let deltaBytes = 0;
 	let deltaScanned = 0;
 	let deltaDropped = 0;
-	const deltaPhase = Promise.all(
+	const deltaPhase = join(
 		deltas.map(async (d, i) => {
 			const bytes = await deltaReads[i];
 			deltaBytes += bytes.byteLength;
@@ -701,7 +702,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 	let tPhase1: number;
 	let trPhase1: BlobTrace;
 	try {
-		await Promise.all([slabPhase, deltaPhase]);
+		await join([slabPhase, deltaPhase]);
 		merged = kern.time("merge", () => {
 			if (cand.size === 0) return [];
 			const arr = [...cand.values()];
@@ -721,7 +722,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 			}
 			rerankSlabs = byCell.size;
 			const rescored: { id: number; score: number }[] = [];
-			await Promise.all(
+			await join(
 				[...byCell].map(async ([cell, ws]) => {
 					const si = slabInfo.get(cell)!;
 					const recLen = si.recLen;
@@ -753,6 +754,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 			slabResults = rescored;
 		} else slabResults = merged.map((h) => ({ id: h.id, score: h.score }));
 	} finally {
+		await Promise.allSettled(specReads.values());
 		if (table && epoch === ctx.epoch()) safeFree(table);
 	}
 	const tPhase2 = nowMs();
@@ -963,10 +965,10 @@ async function fetchPayloads(top: (Hit & { cand?: Cand })[], slabInfo: Map<numbe
 		if (!l) bySlab.set(si.key, (l = []));
 		l.push({ hit: h, range: { offset: si.payloadOff + c.payloadOff, length: c.payloadLen } });
 	}
-	await Promise.all(
+	await join(
 		[...bySlab].map(async ([key, items]) => {
 			const ranges = items.map((i) => i.range);
-			const got = (store.getRanges && items.length > 1 ? await lim.read(() => rd("payload", key, ranges.length, (trace) => store.getRanges!(key, ranges, { trace }))) : null) ?? (await Promise.all(ranges.map((r) => lim.read(() => rd("payload", key, 1, (trace) => store.get(key, r, { trace }))))));
+			const got = (store.getRanges && items.length > 1 ? await lim.read(() => rd("payload", key, ranges.length, (trace) => store.getRanges!(key, ranges, { trace }))) : null) ?? (await join(ranges.map((r) => lim.read(() => rd("payload", key, 1, (trace) => store.get(key, r, { trace }))))));
 			items.forEach((it, i) => {
 				const b = got[i];
 				if (!b) throw new ThreadError(`missing slab ${key}`, 404);

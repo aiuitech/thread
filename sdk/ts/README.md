@@ -233,13 +233,19 @@ of them to a function. See [docs/observability.md](../../docs/observability.md).
 
 ### `index.search(request): Promise<SearchResult>`
 
+The `vector` span and `stats.timing.vector` measure the wait for a promised vector in milliseconds.
+This wait overlaps BM25 and is part of `total`. A list failure waits for both lists and speculative document reads to finish.
+Pass original hits from one search to `index.docs(hits, {text: true})` to read a subset on the same revision.
+This form uses the segment hints from BM25 and retries a failed read once. Keep the index open until the read finishes.
+
 Text, vector or both (see [docs/lexical.md](../../docs/lexical.md)). A text needs `manifest.lex` (`configureLexical`),
 a vector a dense generation.
 
 | field | default | meaning |
 |---|---|---|
 | `text` | - | the query text, tokenized with the index's tokenizer, BM25 over the lexical segments; also embedded for the dense list when the index can embed (below) and no `vector` is given |
-| `vector` | - | the query embedding (`query` with `dense` options) |
+| `vector` | - | the query embedding or a promise for it. BM25 starts immediately. If the promise rejects or returns null, search returns the BM25 list alone when available |
+| `minDenseScore` | - | discard dense-only hits below this cosine after fusion and before reading documents |
 | `embed` | when `index.canEmbed` | whether to embed `text` for the dense list; `true` fails when the index cannot embed, `false` keeps the text BM25-only |
 | `topK` | 10 | results |
 | `recallK` | `lex.defaults.recallK`, else max(topK, 50) | depth of each list before fusion |
@@ -256,7 +262,7 @@ interface SearchResult {
 	params: { topK; recallK; rrfK; weights };
 	dense?: QueryResult;                         // the dense query's full result
 	lexical?: { hits; tokens; found; stats: { segments; numDocs; totalLen; df; io: { rounds; ranges; bytes }; ms } };
-	stats: { docsIo?; timing: { total; dense; lexical; docs } };
+	stats: { docsIo?; timing: { total; vector; dense; lexical; docs } };
 }
 ```
 
@@ -363,6 +369,7 @@ const k = await index.upsert({ keys: ["s3://b/a.bin", "s3://b/c.bin"], metas: ["
 const { records } = await index.get(["s3://b/a.bin"], { text: true });   // Map<key, { key, id, meta, attrs, text? }>
 const { ids } = await index.resolveKeys(["s3://b/a.bin"]);              // Map<key, id>
 const page = await index.listKeys({ prefix: "s3://b/", limit: 100 });   // { entries: [{ key, id }], more, next }; continue with { after: page.next }
+const scan = await index.metadataPage({ limit: 500, maxBytes: 4 << 20 }); // { records, next }; continue with after until next is absent
 await index.deleteKeys(["s3://b/c.bin"]);                                // { count, missing, ... }
 // one side only: a vector for an existing key (text, meta, key untouched), or new text without the vector
 await index.upsert({ keys: ["s3://b/a.bin"], vectors: [emb], scope: "dense" });

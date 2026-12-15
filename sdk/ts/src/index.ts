@@ -1,3 +1,4 @@
+import { join } from "./join.js";
 /**
  * thread-sdk: query and update a thread blob-native search index (dense vectors, BM25 text, or both fused) from a
  * Cloudflare Worker.
@@ -66,8 +67,10 @@ export interface SearchRequest {
 	 * false.
 	 */
 	text?: string;
-	/** The query embedding (dense index). */
-	vector?: Float32Array | number[];
+	/** A promised embedding overlaps lexical search. Null or rejection falls back to that list when available. */
+	vector?: Float32Array | number[] | Promise<Float32Array | number[] | null>;
+	/** Drop dense-only hits below this score after fusion, before reading documents. */
+	minDenseScore?: number;
 	/**
 	 * Whether to embed `text` for the dense list (default: when the index can embed and no `vector` is given).
 	 * `true` fails when the index cannot embed; `false` keeps the text lexical-only.
@@ -121,7 +124,7 @@ export interface SearchResult {
 	lexical?: LexSearchResult;
 	stats: {
 		docsIo?: LexIo;
-		timing: { total: number; dense: number; lexical: number; docs: number };
+		timing: { total: number; vector?: number; dense: number; lexical: number; docs: number };
 		/** The search's trace envelope: `embed`, `dense` (the query's phases), `lexical`, `fuse`, `docs` spans. */
 		trace: TraceEnvelope;
 	};
@@ -377,6 +380,7 @@ interface LexSlot {
 
 /** An opened index: one (gen, rev) snapshot plus the generation's routing table in wasm memory. */
 export class ThreadIndex {
+	private readonly hitSources = new WeakMap<SearchHit, { rev: RevState; id: number; segment?: number }>();
 	readonly store: BlobStore;
 	/** Where `open` spent its time and reads (see `OpenStats`). */
 	openStats!: OpenStats;
@@ -776,6 +780,9 @@ export class ThreadIndex {
 	 * returned as is. With `docs`, hits are resolved through the `docs` store.
 	 */
 	async search(req: SearchRequest): Promise<SearchResult> {
+		// Observe rejection even if validation fails before the lists start.
+		const pending = req.vector instanceof Promise ? req.vector : undefined;
+		pending?.catch(() => {});
 		if (this.closed) throw new ThreadError("index is closed", 400);
 		const t0 = Date.now();
 		const tt0 = nowMs();
@@ -805,12 +812,13 @@ export class ThreadIndex {
 			if (e instanceof RangeError) throw new ThreadError(e.message, 400);
 			throw e;
 		}
-		const mode = plan.mode as SearchResult["mode"];
+		let mode = plan.mode as SearchResult["mode"];
 		const topK = plan.top_k;
 		const depth = plan.depth;
 		const params = { topK, recallK: depth, rrfK: plan.rrf_k, weights: { dense: plan.dense_weight, lexical: plan.lexical_weight } };
 		// The filter is compiled once and applied to both lists.
 		const filter = req.filter ? compileFilter(rev.manifest.attrs ? validateSchema(rev.manifest.attrs) : null, req.filter) : undefined;
+		let tVector = 0;
 		let tDense = 0;
 		let tLex = 0;
 		let dense: QueryResult | undefined;
@@ -833,7 +841,7 @@ export class ThreadIndex {
 				try {
 					return await this.withLex(rev, async (lex) => {
 						const warmIo: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
-						await Promise.all(lex.segments.map(({ seg }) => (seg.hasDocs ? seg.ensureDocs(warmIo, docsTrace) : null)));
+						await join(lex.segments.map(({ seg }) => (seg.hasDocs ? seg.ensureDocs(warmIo, docsTrace) : null)));
 						return warmIo;
 					});
 				} catch {
@@ -844,11 +852,25 @@ export class ThreadIndex {
 			})();
 		}
 		try {
-			[dense, lexical] = await Promise.all([
+			const lists = await Promise.allSettled([
 				hasVector
 					? (async () => {
 							try {
-								let vector = req.vector;
+								let vector = req.vector instanceof Promise ? undefined : req.vector;
+								if (pending) {
+									const start = nowMs();
+									const at = Date.now();
+									try {
+										vector = (await pending) ?? undefined;
+										if (!vector) throw new ThreadError("query vector unavailable", 400);
+									} catch (error) {
+										if (!lexText) throw error;
+										return undefined;
+									} finally {
+										tVector = Date.now() - at;
+										spans.push({ name: "vector", start: roundMs(start - tt0), ms: roundMs(nowMs() - start) });
+									}
+								}
 								if (willEmbed) {
 									const tE = nowMs();
 									vector = (await this.embed([req.text!], "query"))[0];
@@ -881,7 +903,7 @@ export class ThreadIndex {
 								const prefetchK = Math.max(1, Math.min(topK, Math.ceil(topK / 2)));
 								const prefetchIds = r.hits.slice(0, prefetchK).map((h) => h.id);
 								specDocs.start = nowMs();
-								specDocs.p = this.docsInner(prefetchIds, { text: req.docs === "text", trace: docsTrace, segHint: segHintOf(r) }, rev)
+								specDocs.p = this.docsInner(prefetchIds, { text: req.docs === "text", trace: docsTrace, segHint: segHintOf(r), drain: true }, rev)
 									.catch(() => null)
 									.finally(() => {
 										specDocs.end = nowMs();
@@ -891,6 +913,16 @@ export class ThreadIndex {
 						})()
 					: Promise.resolve(undefined),
 			]);
+			if (lists[0].status === "rejected") throw lists[0].reason;
+			if (lists[1].status === "rejected") throw lists[1].reason;
+			dense = lists[0].value;
+			lexical = lists[1].value;
+			if (pending && !dense) {
+				const fallback = W.plan_search(topK, true, false, true, revHasDense, params.rrfK, depth, undefined, undefined, undefined, undefined, undefined, undefined);
+				safeFree(plan);
+				plan = fallback;
+				mode = "lexical";
+			}
 			tFuse = nowMs();
 			fused = W.fuse_search(
 				plan,
@@ -899,24 +931,30 @@ export class ThreadIndex {
 				lexical && Uint32Array.from(lexical.hits, (h) => h.id),
 				lexical && Float64Array.from(lexical.hits, (h) => h.score),
 			);
+		} catch (error) {
+			await Promise.all([specDocs.p, specDocs.warm]);
+			throw error;
 		} finally {
 			safeFree(plan);
 		}
 		const [ids, scores, dRank, dScore, lRank, lScore] = [fused.ids, fused.scores, fused.dense_rank, fused.dense_score, fused.lexical_rank, fused.lexical_score];
 		safeFree(fused);
 		spans.push({ name: "fuse", start: roundMs(tFuse - tt0), ms: roundMs(nowMs() - tFuse) });
-		const hits: SearchHit[] = Array.from(ids, (id, i) => {
+		const segHint = segHintOf(lexical);
+		const hits: SearchHit[] = [];
+		ids.forEach((id, i) => {
+			if (!lRank[i] && dRank[i] && req.minDenseScore !== undefined && dScore[i] < req.minDenseScore) return;
 			const h: SearchHit = { id, score: scores[i] };
 			if (dRank[i]) h.dense = { rank: dRank[i], score: dScore[i] };
 			if (lRank[i]) h.lexical = { rank: lRank[i], score: lScore[i] };
-			return h;
+			this.hitSources.set(h, { rev, id, segment: segHint?.get(id) });
+			hits.push(h);
 		});
 		let docsIo: LexIo | undefined;
 		let tDocs = 0;
 		if (req.docs && hits.length) {
 			const t = Date.now();
 			const s0 = nowMs();
-			const segHint = segHintOf(lexical);
 			const warmIo = specDocs.warm ? await specDocs.warm : null;
 			const spec = specDocs.p ? await specDocs.p : null;
 			const docsMap = spec ? new Map(spec.docs) : new Map<number, DocRecord>();
@@ -929,7 +967,7 @@ export class ThreadIndex {
 			let restMs = 0;
 			if (missing.length) {
 				const r0 = nowMs();
-				const rest = await this.docsInner(missing, { text: req.docs === "text", trace: docsTrace, segHint }, rev);
+				const rest = await this.readHits(missing, { text: req.docs === "text", trace: docsTrace, segHint }, rev);
 				restMs = nowMs() - r0;
 				for (const [id, d] of rest.docs) docsMap.set(id, d);
 				io.rounds += rest.io.rounds;
@@ -944,6 +982,7 @@ export class ThreadIndex {
 			const totalDocsMs = specDocs.start !== null ? specMs + restMs : nowMs() - s0;
 			spans.push({ name: "docs", start: roundMs(startAt - tt0), ms: roundMs(totalDocsMs), io: ioOf(docsTrace) });
 		}
+		if (!hits.length) await Promise.all([specDocs.p, specDocs.warm]);
 		spans.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
 		const trace = envelope({
 			op: "search",
@@ -967,7 +1006,7 @@ export class ThreadIndex {
 			params,
 			...(dense ? { dense } : {}),
 			...(lexical ? { lexical } : {}),
-			stats: { ...(docsIo ? { docsIo } : {}), timing: { total: Date.now() - t0, dense: tDense, lexical: tLex, docs: tDocs }, trace },
+			stats: { ...(docsIo ? { docsIo } : {}), timing: { total: Date.now() - t0, vector: tVector, dense: tDense, lexical: tLex, docs: tDocs }, trace },
 		};
 	}
 
@@ -993,11 +1032,26 @@ export class ThreadIndex {
 	}
 
 	/** Resolves ids through the `docs` store (newest live copy of each id); ids without an entry are absent. */
-	async docs(ids: readonly number[], opts: { text?: boolean } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
-		return this.docsInner(ids, opts);
+	async docs(ids: readonly number[] | readonly SearchHit[], opts: { text?: boolean } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+		if (!ids.length || typeof ids[0] === "number") return this.docsInner(ids as readonly number[], opts);
+		let rev: RevState | undefined;
+		const segHint = new Map<number, number>();
+		const keys = (ids as readonly SearchHit[]).map((hit) => {
+			const source = this.hitSources.get(hit);
+			if (!source || source.id !== hit.id || (rev && rev !== source.rev)) throw new ThreadError("expected search hits from one revision of this index", 400);
+			rev = source.rev;
+			if (source.segment !== undefined) segHint.set(hit.id, source.segment);
+			return hit.id;
+		});
+		return this.readHits(keys, { ...opts, segHint }, rev!);
 	}
 
-	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}, rev: RevState = this.revState): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	private async readHits(ids: number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> }, rev: RevState) {
+		const read = () => this.docsInner(ids, { ...opts, drain: true }, rev);
+		return read().catch(read);
+	}
+
+	private async docsInner(ids: readonly number[], opts: { text?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number>; drain?: boolean } = {}, rev: RevState = this.revState): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		if (this.closed) throw new ThreadError("index is closed", 400);
 		if (!resolveLexConfig(rev.manifest)) return { docs: new Map(), io: { rounds: 0, ranges: 0, bytes: 0 } };
 		return this.thread.withRecovery("docs", () => this.withLex(rev, (lex) => lex.docs(ids, opts)));
@@ -1044,13 +1098,14 @@ export class ThreadIndex {
 				};
 				const tK = nowMs();
 				const kt = newTrace();
-				const r = await lex.resolveKeys(keys, { trace: kt });
+				const hints = new Map<number, number>();
+				const r = await lex.resolveKeys(keys, { trace: kt, hints });
 				spans.push({ name: "keys", start: roundMs(tK - t0), ms: roundMs(nowMs() - tK), io: ioOf(kt) });
 				add(r.io);
 				if (!r.ids.size) return finish();
 				const tD = nowMs();
 				const dt = newTrace();
-				const d = await lex.docs([...r.ids.values()], { ...opts, trace: dt });
+				const d = await lex.docs([...r.ids.values()], { ...opts, segHint: hints, trace: dt });
 				spans.push({ name: "docs", start: roundMs(tD - t0), ms: roundMs(nowMs() - tD), io: ioOf(dt) });
 				add(d.io);
 				for (const [key, id] of r.ids) {
@@ -1060,6 +1115,46 @@ export class ThreadIndex {
 				return finish();
 			}),
 		);
+	}
+
+	/**
+	 * Scan metadata in key order. Stop after crossing maxBytes of UTF-8 metadata (one record of slack).
+	 * Read one segment and one docs bucket at a time. Use a dedicated handle with a small lexTransientBytes.
+	 */
+	async metadataPage(opts: ListKeysOptions & { maxBytes: number }): Promise<{ records: KeyRecord[]; next?: string }> {
+		if (this.closed || !(opts.maxBytes > 0)) throw new ThreadError("expected an open index and a positive byte budget", 400);
+		const rev = this.revState;
+		if (!resolveLexConfig(rev.manifest)) return { records: [] };
+		return this.thread.withRecovery("metadataPage", () => this.withLex(rev, async (lex) => {
+			const hints = new Map<number, number>();
+			const page = await lex.listKeys({ ...opts, hints });
+			const records: KeyRecord[] = [];
+			const encoder = new TextEncoder();
+			let bytes = 0;
+			let active: LexSegment | undefined;
+			try {
+				for (const { key, id } of page.entries) {
+					const seg = lex.segments[hints.get(id)!].seg;
+					if (active !== seg) active?.trim(0);
+					active = seg;
+					const io = { rounds: 0, ranges: 0, bytes: 0 };
+					let doc: DocRecord | undefined;
+					if (seg.hasDocs) {
+						await seg.ensureDocs(io);
+						// Reuse this bucket across adjacent ids even when the idle transient budget is zero.
+						[doc] = await seg.run(() => seg.reader.docs_get(Uint32Array.of(id), false), io, undefined, false, true) as DocRecord[];
+						seg.trim(opts.maxBytes);
+					}
+					const meta = doc?.meta ?? "";
+					records.push({ key, id, meta, attrs: doc?.attrs ?? 0 });
+					bytes += encoder.encode(meta).length;
+					if (bytes >= opts.maxBytes && records.length < page.entries.length) return { records, next: key };
+				}
+				return { records, ...(page.more ? { next: page.next } : {}) };
+			} finally {
+				active?.trim(0);
+			}
+		}));
 	}
 
 	/** Lists keys with a prefix in key order, paged: continue with `after: page.next` while `page.more`. */
@@ -1343,12 +1438,12 @@ export class ThreadIndex {
 		};
 		try {
 			const workers = Math.min(16, toOpen.length);
-			await Promise.all(
+			await join(
 				Array.from({ length: workers }, async () => {
 					while (!aborted) {
 						const pos = cursor++;
 						if (pos >= toOpen.length) break;
-						await openOne(toOpen[pos]);
+						try { await openOne(toOpen[pos]); } catch (error) { aborted = true; throw error; }
 					}
 				}),
 			);

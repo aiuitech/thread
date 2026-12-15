@@ -16,6 +16,26 @@ async function manifestOf(store: MemoryBlobStore, gen: string, rev: number): Pro
 }
 
 describe("keys", () => {
+	it("reads the deciding segment and pages metadata by bytes across replacements and deletes", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "scan", lex: {} });
+		const ix = await thread.open({ store, cache: false, lexTransientBytes: 0 });
+		await ix.upsert({ keys: ["a", "b", "c"], metas: ["old", "two", "gone"] });
+		const previous = (await store.get(keys.current()))!;
+		await ix.upsert({ keys: ["a"], metas: ["éé"] });
+		// Simulate a writer that created the manifest but lost the update to current.json.
+		await store.put(keys.current(), previous);
+		expect((await ix.upsert({ keys: ["d"], metas: ["four"] })).parentRev).toBe(2);
+		await ix.deleteKeys(["c"]);
+		const first = await ix.metadataPage({ maxBytes: 4 });
+		expect(first.records.map((r) => r.meta)).toEqual(["éé"]);
+		expect(first.next).toBe("a");
+		const rest = await ix.metadataPage({ after: first.next, maxBytes: 10 });
+		expect(rest.records.map((r) => r.meta)).toEqual(["two", "four"]);
+		expect(rest.next).toBeUndefined();
+		ix.close();
+	});
+
 	it("allocates ids for keys, resolves and lists them, replaces by key, deletes by key, survives compaction", async () => {
 		const store = new MemoryBlobStore();
 		await createLexicalGeneration({ store, gen: "kv", lex: { tokenizer: { identifiers: "keep" }, bucketKeys: 2, bucketDocs: 2, bucketTerms: 4 } });
