@@ -87,3 +87,49 @@ fn prefixed_and_counting_stores() {
     let c = counted.counts();
     assert!(c.requests > 0 && c.gets > 0 && c.heads == 2 && c.lists == 1 && c.multi_range == 1);
 }
+
+/// A store that returns ranges that do not start at 0 one byte short.
+struct ShortRanges(DirBlobStore);
+
+impl BlobStore for ShortRanges {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<ByteRange>,
+    ) -> thread_sdk::BoxFuture<'a, thread_sdk::StoreResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            let mut b = self.0.get(key, range).await?;
+            if let (Some(b), Some(r)) = (b.as_mut(), range) {
+                if r.offset > 0 && !b.is_empty() {
+                    b.pop();
+                }
+            }
+            Ok(b)
+        })
+    }
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> thread_sdk::BoxFuture<'a, thread_sdk::StoreResult<Option<thread_sdk::ObjectHead>>> {
+        self.0.head(key)
+    }
+}
+
+/// A store that answers a range short makes the rerank phase fail with an error, not a panic.
+#[test]
+fn a_short_range_is_an_error() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/ts/test/fixtures/read/sq4");
+    let ix = block_on(thread_sdk::Index::open(
+        Arc::new(ShortRanges(DirBlobStore::new(dir))),
+        thread_sdk::OpenOptions::default(),
+    ))
+    .unwrap();
+    let v = [0.3f32, -0.2, 0.5, 0.1, -0.4, 0.2, 0.6, -0.1];
+    let o = thread_sdk::QueryOptions {
+        rerank: Some(20),
+        ..Default::default()
+    };
+    let err = block_on(ix.query(&v, &o)).unwrap_err();
+    assert_eq!(err.kind, thread_sdk::ErrorKind::Corrupt, "{err:?}");
+}

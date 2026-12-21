@@ -199,6 +199,11 @@ struct Phase1 {
 /// The payload of an entry of a slab read whole. The entry's range is checked against the payload section: the
 /// slab parser checks the section, not each entry.
 fn slab_payload(view: &SlabView<'_>, e: &Entry, cell: u32) -> Result<Vec<u8>> {
+    if !view.has_payload() {
+        return Err(Error::corrupt(format!(
+            "slab {cell} is shorter than its payload section"
+        )));
+    }
     let (a, n) = (e.payload_off as usize, e.payload_len as usize);
     a.checked_add(n)
         .and_then(|b| view.payload_section().get(a..b))
@@ -573,6 +578,18 @@ pub(crate) async fn execute_query(
                         })
                         .collect();
                     let got = read_ranges(store, &si.key, &ranges).await?;
+                    // A store must return each range whole: check, so that a short answer is an error.
+                    if got.len() != ranges.len()
+                        || got
+                            .iter()
+                            .zip(&ranges)
+                            .any(|(b, r)| b.len() as u64 != r.length)
+                    {
+                        return Err(Error::corrupt(format!(
+                            "{}: the store returned short rerank ranges",
+                            si.key
+                        )));
+                    }
                     let rl = si.rec_len as usize;
                     let mut records = Vec::with_capacity(ws.len() * rl);
                     for (run, bytes) in runs.iter().zip(&got) {
@@ -684,7 +701,7 @@ async fn fetch_payloads(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thread_core::slab::SlabBuilderV1;
+    use thread_core::slab::{SlabBuilder, SlabBuilderV1};
 
     #[test]
     fn a_payload_past_its_section_is_corrupt_not_a_panic() {
@@ -704,5 +721,18 @@ mod tests {
             slab_payload(&view, &e, 0).unwrap_err().kind,
             crate::error::ErrorKind::Corrupt
         );
+    }
+
+    #[test]
+    fn a_slab_without_its_payload_section_is_corrupt_not_a_panic() {
+        // A v2 slab cut to its scan prefix, where a whole slab was expected.
+        let mut b = SlabBuilder::new(2, 0, &[0.0, 0.0]);
+        b.push(7, &[0x12], 0.5, &[1, 2], 0.5, b"abc", 0);
+        let scan = b.scan_len();
+        let slab = b.finish();
+        let view = SlabView::parse(&slab[..scan]).unwrap();
+        assert!(!view.has_payload());
+        let err = slab_payload(&view, &view.entry(0), 0).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::Corrupt);
     }
 }
