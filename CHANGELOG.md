@@ -4,6 +4,14 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## Unreleased
+
+- **Rust SDK, read path** (`crates/thread-sdk`). Opens an index over a `BlobStore` trait (folder, memory, prefix
+  and counting stores; no HTTP client, no async runtime) and gives keyword, vector and hybrid search, documents, get
+  by key and key listings. Shared fixtures that the TypeScript SDK writes (`sdk/ts/test/fixtures/read`) check that
+  both SDKs return the same hits and that a cold Rust query makes no more store requests. See
+  [docs/rust-sdk.md](docs/rust-sdk.md).
+
 ## 0.2.14 (2026-12-14)
 
 - The TypeScript SDK uses the segment that resolved each key for document reads. On a dedicated pinned handle,

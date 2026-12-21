@@ -1,0 +1,1 @@
+{"gen":"lx","k1":1,"k2":0,"dim":0,"m":0,"vectors":0,"format":1,"profile":"lexical","createdAt":"2026-01-01T00:00:00.000Z","lex":{"text":true,"bucketTerms":4,"bucketDocs":4,"bucketKeys":4,"tokenizer":{"stemmer":"english","stopwords":"en"},"defaults":{"recallK":20}},"segments":[],"deltas":[],"tombstones":[],"nextSeq":1}

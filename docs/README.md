@@ -39,6 +39,7 @@ Each guide is a task. It starts with the code and ends with the limits.
 |---|---|
 | [TypeScript SDK](../sdk/ts/README.md) | Every call, option and result field, the stores and the caches |
 | [Python SDK](../sdk/python/README.md) | The same for Python, and the differences from TypeScript |
+| [Rust SDK (read path)](rust-sdk.md) | Open an index from Rust: keyword, vector and hybrid search, get and list, the store trait |
 | [The reference Worker](../examples/cloudflare-worker/README.md) | The Worker that serves queries and runs the build pipeline |
 | [Changelog](../CHANGELOG.md) | Every version and what changed |
 

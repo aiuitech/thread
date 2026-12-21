@@ -1,0 +1,2095 @@
+{
+ "name": "lexical",
+ "gen": "lx",
+ "rev": 11,
+ "pinned": [],
+ "cases": [
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "galaxy budget",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "galaxi",
+     "budget"
+    ],
+    "found": 2,
+    "numDocs": 77,
+    "hits": [
+     [
+      5,
+      1.0076824426651
+     ],
+     [
+      17,
+      1.0076824426651
+     ],
+     [
+      23,
+      1.0076824426651
+     ],
+     [
+      28,
+      1.0076824426651
+     ],
+     [
+      35,
+      1.0076824426651
+     ],
+     [
+      41,
+      1.0076824426651
+     ],
+     [
+      54,
+      1.0076824426651
+     ],
+     [
+      61,
+      1.0076824426651
+     ],
+     [
+      67,
+      1.0076824426651
+     ],
+     [
+      71,
+      1.0076824426651
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "deploying deployments",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "deploy",
+     "deploy"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": [
+     [
+      12,
+      1.5673160552978516
+     ],
+     [
+      30,
+      1.5673160552978516
+     ],
+     [
+      56,
+      1.5673160552978516
+     ],
+     [
+      73,
+      1.5673160552978516
+     ],
+     [
+      2,
+      1.144326090812683
+     ],
+     [
+      7,
+      1.144326090812683
+     ],
+     [
+      9,
+      1.144326090812683
+     ],
+     [
+      13,
+      1.144326090812683
+     ],
+     [
+      20,
+      1.144326090812683
+     ],
+     [
+      25,
+      1.144326090812683
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "the review",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "review"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": [
+     [
+      0,
+      0.3622871935367584
+     ],
+     [
+      6,
+      0.3622871935367584
+     ],
+     [
+      9,
+      0.3622871935367584
+     ],
+     [
+      12,
+      0.3622871935367584
+     ],
+     [
+      15,
+      0.3622871935367584
+     ],
+     [
+      16,
+      0.3622871935367584
+     ],
+     [
+      17,
+      0.3622871935367584
+     ],
+     [
+      18,
+      0.3622871935367584
+     ],
+     [
+      21,
+      0.3622871935367584
+     ],
+     [
+      24,
+      0.3622871935367584
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "alpha kilo item3",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "alpha",
+     "kilo",
+     "item3"
+    ],
+    "found": 3,
+    "numDocs": 77,
+    "hits": [
+     [
+      26,
+      1.5834059715270996
+     ],
+     [
+      57,
+      1.5834059715270996
+     ],
+     [
+      0,
+      1.4761779308319092
+     ],
+     [
+      18,
+      1.4761779308319092
+     ],
+     [
+      36,
+      1.4761779308319092
+     ],
+     [
+      62,
+      1.4761779308319092
+     ],
+     [
+      21,
+      1.0777844190597534
+     ],
+     [
+      39,
+      1.0777844190597534
+     ],
+     [
+      65,
+      1.0777844190597534
+     ],
+     [
+      4,
+      0.8426839113235474
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "migration",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "migrat"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": [
+     [
+      45,
+      0.9853255748748779
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "tables locked",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "tabl",
+     "lock"
+    ],
+    "found": 2,
+    "numDocs": 77,
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "nothing-here",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "noth",
+     "here"
+    ],
+    "found": 0,
+    "numDocs": 77,
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "Note",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "note"
+    ],
+    "found": 0,
+    "numDocs": 77,
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "item1 item2 item3 item4",
+    "topK": 10
+   },
+   "want": {
+    "tokens": [
+     "item1",
+     "item2",
+     "item3",
+     "item4"
+    ],
+    "found": 4,
+    "numDocs": 77,
+    "hits": [
+     [
+      26,
+      1.5834059715270996
+     ],
+     [
+      57,
+      1.5834059715270996
+     ],
+     [
+      1,
+      1.4285491704940796
+     ],
+     [
+      2,
+      1.4285491704940796
+     ],
+     [
+      4,
+      1.4285491704940796
+     ],
+     [
+      24,
+      1.4285491704940796
+     ],
+     [
+      25,
+      1.4285491704940796
+     ],
+     [
+      27,
+      1.4285491704940796
+     ],
+     [
+      55,
+      1.4285491704940796
+     ],
+     [
+      56,
+      1.4285491704940796
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "budget review",
+    "topK": 50
+   },
+   "want": {
+    "tokens": [
+     "budget",
+     "review"
+    ],
+    "found": 2,
+    "numDocs": 77,
+    "hits": [
+     [
+      15,
+      0.5882759690284729
+     ],
+     [
+      33,
+      0.5882759690284729
+     ],
+     [
+      59,
+      0.5882759690284729
+     ],
+     [
+      76,
+      0.5882759690284729
+     ],
+     [
+      6,
+      0.5272856950759888
+     ],
+     [
+      16,
+      0.5272856950759888
+     ],
+     [
+      17,
+      0.5272856950759888
+     ],
+     [
+      24,
+      0.5272856950759888
+     ],
+     [
+      28,
+      0.5272856950759888
+     ],
+     [
+      34,
+      0.5272856950759888
+     ],
+     [
+      35,
+      0.5272856950759888
+     ],
+     [
+      42,
+      0.5272856950759888
+     ],
+     [
+      54,
+      0.5272856950759888
+     ],
+     [
+      60,
+      0.5272856950759888
+     ],
+     [
+      61,
+      0.5272856950759888
+     ],
+     [
+      71,
+      0.5272856950759888
+     ],
+     [
+      0,
+      0.3622871935367584
+     ],
+     [
+      9,
+      0.3622871935367584
+     ],
+     [
+      12,
+      0.3622871935367584
+     ],
+     [
+      18,
+      0.3622871935367584
+     ],
+     [
+      21,
+      0.3622871935367584
+     ],
+     [
+      27,
+      0.3622871935367584
+     ],
+     [
+      30,
+      0.3622871935367584
+     ],
+     [
+      36,
+      0.3622871935367584
+     ],
+     [
+      39,
+      0.3622871935367584
+     ],
+     [
+      53,
+      0.3622871935367584
+     ],
+     [
+      56,
+      0.3622871935367584
+     ],
+     [
+      62,
+      0.3622871935367584
+     ],
+     [
+      65,
+      0.3622871935367584
+     ],
+     [
+      70,
+      0.3622871935367584
+     ],
+     [
+      73,
+      0.3622871935367584
+     ],
+     [
+      1,
+      0.16499853134155273
+     ],
+     [
+      2,
+      0.16499853134155273
+     ],
+     [
+      4,
+      0.16499853134155273
+     ],
+     [
+      5,
+      0.16499853134155273
+     ],
+     [
+      7,
+      0.16499853134155273
+     ],
+     [
+      8,
+      0.16499853134155273
+     ],
+     [
+      11,
+      0.16499853134155273
+     ],
+     [
+      13,
+      0.16499853134155273
+     ],
+     [
+      14,
+      0.16499853134155273
+     ],
+     [
+      19,
+      0.16499853134155273
+     ],
+     [
+      20,
+      0.16499853134155273
+     ],
+     [
+      22,
+      0.16499853134155273
+     ],
+     [
+      23,
+      0.16499853134155273
+     ],
+     [
+      25,
+      0.16499853134155273
+     ],
+     [
+      26,
+      0.16499853134155273
+     ],
+     [
+      29,
+      0.16499853134155273
+     ],
+     [
+      32,
+      0.16499853134155273
+     ],
+     [
+      37,
+      0.16499853134155273
+     ],
+     [
+      38,
+      0.16499853134155273
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "budget",
+    "topK": 4,
+    "ids": [
+     1,
+     2,
+     4,
+     8,
+     16,
+     32,
+     64
+    ]
+   },
+   "want": {
+    "tokens": [
+     "budget"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": [
+     [
+      1,
+      0.16499853134155273
+     ],
+     [
+      2,
+      0.16499853134155273
+     ],
+     [
+      4,
+      0.16499853134155273
+     ],
+     [
+      8,
+      0.16499853134155273
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "galaxy budget",
+    "topK": 6,
+    "docs": "text"
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 6,
+     "recallK": 6,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      5,
+      1.0076824426651,
+      null,
+      [
+       1,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 5\"}",
+       "foxtrot galaxy kilo item5 budget",
+       143
+      ]
+     ],
+     [
+      17,
+      1.0076824426651,
+      null,
+      [
+       2,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 17\"}",
+       "galaxy lima review item17 budget",
+       191
+      ]
+     ],
+     [
+      23,
+      1.0076824426651,
+      null,
+      [
+       3,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 23\"}",
+       "foxtrot galaxy kilo item0 budget",
+       215
+      ]
+     ],
+     [
+      28,
+      1.0076824426651,
+      null,
+      [
+       4,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 28\"}",
+       "kilo review galaxy item5 budget",
+       134
+      ]
+     ],
+     [
+      35,
+      1.0076824426651,
+      null,
+      [
+       5,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 35\"}",
+       "galaxy lima review item12 budget",
+       163
+      ]
+     ],
+     [
+      41,
+      1.0076824426651,
+      null,
+      [
+       6,
+       1.0076824426651
+      ],
+      [
+       "{\"title\":\"Note 41\"}",
+       "foxtrot galaxy kilo item18 budget",
+       187
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "migration timed out",
+    "topK": 6,
+    "docs": "text"
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 6,
+     "recallK": 6,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      45,
+      3.4806718826293945,
+      null,
+      [
+       1,
+       3.4806718826293945
+      ],
+      [
+       "Handbook v2",
+       "The deploy failed because the migration timed out. The team",
+       221
+      ]
+     ],
+     [
+      46,
+      1.2152533531188965,
+      null,
+      [
+       2,
+       1.2152533531188965
+      ],
+      [
+       "Handbook v2",
+       "out. The team rolled back the release and op",
+       221
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "review",
+    "topK": 6,
+    "docs": "text"
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 6,
+     "recallK": 6,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      0,
+      0.3622871935367584,
+      null,
+      [
+       1,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 0\"}",
+       "alpha alpha delta item0 review",
+       121
+      ]
+     ],
+     [
+      6,
+      0.3622871935367584,
+      null,
+      [
+       2,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 6\"}",
+       "golf golf budget item6 review",
+       145
+      ]
+     ],
+     [
+      9,
+      0.3622871935367584,
+      null,
+      [
+       3,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 9\"}",
+       "juliet juliet deploy item9 review",
+       157
+      ]
+     ],
+     [
+      12,
+      0.3622871935367584,
+      null,
+      [
+       4,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 12\"}",
+       "deploy deploy juliet item12 review",
+       169
+      ]
+     ],
+     [
+      15,
+      0.3622871935367584,
+      null,
+      [
+       5,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 15\"}",
+       "budget budget golf item15 review",
+       181
+      ]
+     ],
+     [
+      16,
+      0.3622871935367584,
+      null,
+      [
+       6,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 16\"}",
+       "review echo lima item16 budget",
+       186
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "budget",
+    "topK": 3
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 3,
+     "recallK": 3,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      15,
+      0.22598877549171448,
+      null,
+      [
+       1,
+       0.22598877549171448
+      ],
+      "absent"
+     ],
+     [
+      33,
+      0.22598877549171448,
+      null,
+      [
+       2,
+       0.22598877549171448
+      ],
+      "absent"
+     ],
+     [
+      59,
+      0.22598877549171448,
+      null,
+      [
+       3,
+       0.22598877549171448
+      ],
+      "absent"
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "budget",
+    "topK": 5,
+    "filter": {
+     "lang": "fr"
+    }
+   },
+   "want": {
+    "tokens": [
+     "budget"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": [
+     [
+      1,
+      0.16499853134155273
+     ],
+     [
+      4,
+      0.16499853134155273
+     ],
+     [
+      7,
+      0.16499853134155273
+     ],
+     [
+      13,
+      0.16499853134155273
+     ],
+     [
+      16,
+      0.16499853134155273
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "item1 budget",
+    "topK": 5,
+    "filter": {
+     "lang": "fr"
+    },
+    "docs": true
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 5,
+     "recallK": 5,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      1,
+      1.5935477018356323,
+      null,
+      [
+       1,
+       1.5935477018356323
+      ],
+      [
+       "{\"title\":\"Note 1\"}",
+       null,
+       126
+      ]
+     ],
+     [
+      4,
+      0.16499853134155273,
+      null,
+      [
+       2,
+       0.16499853134155273
+      ],
+      [
+       "{\"title\":\"Note 4\"}",
+       null,
+       138
+      ]
+     ],
+     [
+      7,
+      0.16499853134155273,
+      null,
+      [
+       3,
+       0.16499853134155273
+      ],
+      [
+       "{\"title\":\"Note 7\"}",
+       null,
+       150
+      ]
+     ],
+     [
+      13,
+      0.16499853134155273,
+      null,
+      [
+       4,
+       0.16499853134155273
+      ],
+      [
+       "{\"title\":\"Note 13\"}",
+       null,
+       174
+      ]
+     ],
+     [
+      16,
+      0.16499853134155273,
+      null,
+      [
+       5,
+       0.16499853134155273
+      ],
+      [
+       "{\"title\":\"Note 16\"}",
+       null,
+       186
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "compile",
+    "filter": {
+     "lang": "fr"
+    }
+   },
+   "want": [
+    1,
+    3,
+    0,
+    2,
+    0,
+    0
+   ]
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "review galaxy",
+    "topK": 5,
+    "filter": {
+     "year": {
+      "$gte": 2010,
+      "$lt": 2020
+     }
+    }
+   },
+   "want": {
+    "tokens": [
+     "review",
+     "galaxi"
+    ],
+    "found": 2,
+    "numDocs": 77,
+    "hits": [
+     [
+      17,
+      1.2049710750579834
+     ],
+     [
+      35,
+      1.2049710750579834
+     ],
+     [
+      71,
+      1.2049710750579834
+     ],
+     [
+      41,
+      0.8426839113235474
+     ],
+     [
+      12,
+      0.3622871935367584
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "galaxy",
+    "topK": 5,
+    "filter": {
+     "year": {
+      "$gte": 2010,
+      "$lt": 2020
+     }
+    },
+    "docs": true
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 5,
+     "recallK": 5,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      17,
+      0.8426839113235474,
+      null,
+      [
+       1,
+       0.8426839113235474
+      ],
+      [
+       "{\"title\":\"Note 17\"}",
+       null,
+       191
+      ]
+     ],
+     [
+      35,
+      0.8426839113235474,
+      null,
+      [
+       2,
+       0.8426839113235474
+      ],
+      [
+       "{\"title\":\"Note 35\"}",
+       null,
+       163
+      ]
+     ],
+     [
+      41,
+      0.8426839113235474,
+      null,
+      [
+       3,
+       0.8426839113235474
+      ],
+      [
+       "{\"title\":\"Note 41\"}",
+       null,
+       187
+      ]
+     ],
+     [
+      71,
+      0.8426839113235474,
+      null,
+      [
+       4,
+       0.8426839113235474
+      ],
+      [
+       "{\"title\":\"Note 64\"}",
+       null,
+       178
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "compile",
+    "filter": {
+     "year": {
+      "$gte": 2010,
+      "$lt": 2020
+     }
+    }
+   },
+   "want": [
+    1,
+    508,
+    4,
+    160,
+    196,
+    0
+   ]
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "alpha",
+    "topK": 5,
+    "filter": {
+     "lang": {
+      "$nin": [
+       "de"
+      ]
+     },
+     "year": 2005
+    }
+   },
+   "want": {
+    "tokens": [
+     "alpha"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "review",
+    "topK": 5,
+    "filter": {
+     "lang": {
+      "$nin": [
+       "de"
+      ]
+     },
+     "year": 2005
+    },
+    "docs": true
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 5,
+     "recallK": 5,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": [
+     [
+      30,
+      0.3622871935367584,
+      null,
+      [
+       1,
+       0.3622871935367584
+      ],
+      [
+       "{\"title\":\"Note 30\"}",
+       null,
+       141
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "compile",
+    "filter": {
+     "lang": {
+      "$nin": [
+       "de"
+      ]
+     },
+     "year": 2005
+    }
+   },
+   "want": [
+    2,
+    3,
+    3,
+    0,
+    0,
+    1,
+    3,
+    508,
+    0,
+    140,
+    0,
+    0
+   ]
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "budget",
+    "topK": 5,
+    "filter": {
+     "year": {
+      "$lte": 1990
+     }
+    }
+   },
+   "want": {
+    "tokens": [
+     "budget"
+    ],
+    "found": 1,
+    "numDocs": 77,
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "search",
+    "text": "alpha",
+    "topK": 5,
+    "filter": {
+     "year": {
+      "$lte": 1990
+     }
+    },
+    "docs": true
+   },
+   "want": {
+    "mode": "lexical",
+    "params": {
+     "topK": 5,
+     "recallK": 5,
+     "rrfK": 60,
+     "weights": {
+      "dense": 1,
+      "lexical": 1
+     }
+    },
+    "hits": []
+   }
+  },
+  {
+   "req": {
+    "kind": "compile",
+    "filter": {
+     "year": {
+      "$lte": 1990
+     }
+    }
+   },
+   "want": [
+    1,
+    508,
+    4,
+    0,
+    80,
+    0
+   ]
+  },
+  {
+   "req": {
+    "kind": "docs",
+    "ids": [
+     0,
+     1,
+     3,
+     10,
+     30,
+     61,
+     62,
+     500
+    ],
+    "text": true
+   },
+   "want": [
+    [
+     0,
+     "{\"title\":\"Note 0\"}",
+     "alpha alpha delta item0 review",
+     121
+    ],
+    [
+     1,
+     "{\"title\":\"Note 1\"}",
+     "bravo hotel india item1 budget",
+     126
+    ],
+    null,
+    null,
+    [
+     30,
+     "{\"title\":\"Note 30\"}",
+     "deploy deploy juliet item7 review",
+     141
+    ],
+    [
+     61,
+     "{\"title\":\"Note 53\"}",
+     "galaxy lima review item7 budget",
+     135
+    ],
+    [
+     62,
+     "{\"title\":\"Note 54\"}",
+     "alpha alpha delta item8 review",
+     137
+    ],
+    null
+   ]
+  },
+  {
+   "req": {
+    "kind": "get",
+    "keys": [
+     "notes/000.md",
+     "notes/003.md",
+     "notes/005.md",
+     "notes/010.md",
+     "notes/031.md",
+     "notes/061.md",
+     "notes/069.md",
+     "handbook.md#0",
+     "handbook.md#4",
+     "handbook.md#9",
+     "nope"
+    ],
+    "text": true
+   },
+   "want": [
+    [
+     "notes/000.md",
+     0,
+     "{\"title\":\"Note 0\"}",
+     "alpha alpha delta item0 review",
+     121
+    ],
+    null,
+    [
+     "notes/005.md",
+     5,
+     "{\"title\":\"Note 5\"}",
+     "foxtrot galaxy kilo item5 budget",
+     143
+    ],
+    null,
+    null,
+    [
+     "notes/061.md",
+     68,
+     "{\"title\":\"Note 61\"}",
+     "hotel deployments charlie item15 budget",
+     166
+    ],
+    [
+     "notes/069.md",
+     76,
+     "{\"title\":\"Note 69\"}",
+     "budget budget golf item0 review",
+     197
+    ],
+    [
+     "handbook.md#0",
+     45,
+     "Handbook v2",
+     "The deploy failed because the migration timed out. The team",
+     221
+    ],
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "notes/",
+    "limit": 25
+   },
+   "want": {
+    "entries": [
+     [
+      "notes/000.md",
+      0
+     ],
+     [
+      "notes/001.md",
+      1
+     ],
+     [
+      "notes/002.md",
+      2
+     ],
+     [
+      "notes/004.md",
+      4
+     ],
+     [
+      "notes/005.md",
+      5
+     ],
+     [
+      "notes/006.md",
+      6
+     ],
+     [
+      "notes/007.md",
+      7
+     ],
+     [
+      "notes/008.md",
+      8
+     ],
+     [
+      "notes/009.md",
+      9
+     ],
+     [
+      "notes/011.md",
+      11
+     ],
+     [
+      "notes/012.md",
+      12
+     ],
+     [
+      "notes/013.md",
+      13
+     ],
+     [
+      "notes/014.md",
+      14
+     ],
+     [
+      "notes/015.md",
+      15
+     ],
+     [
+      "notes/016.md",
+      16
+     ],
+     [
+      "notes/017.md",
+      17
+     ],
+     [
+      "notes/018.md",
+      18
+     ],
+     [
+      "notes/019.md",
+      19
+     ],
+     [
+      "notes/020.md",
+      20
+     ],
+     [
+      "notes/021.md",
+      21
+     ],
+     [
+      "notes/022.md",
+      22
+     ],
+     [
+      "notes/023.md",
+      23
+     ],
+     [
+      "notes/024.md",
+      24
+     ],
+     [
+      "notes/025.md",
+      25
+     ],
+     [
+      "notes/026.md",
+      26
+     ]
+    ],
+    "more": true,
+    "next": "notes/026.md"
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "notes/",
+    "limit": 25,
+    "after": "notes/024.md"
+   },
+   "want": {
+    "entries": [
+     [
+      "notes/025.md",
+      25
+     ],
+     [
+      "notes/026.md",
+      26
+     ],
+     [
+      "notes/027.md",
+      27
+     ],
+     [
+      "notes/028.md",
+      28
+     ],
+     [
+      "notes/029.md",
+      29
+     ],
+     [
+      "notes/030.md",
+      30
+     ],
+     [
+      "notes/032.md",
+      32
+     ],
+     [
+      "notes/033.md",
+      33
+     ],
+     [
+      "notes/034.md",
+      34
+     ],
+     [
+      "notes/035.md",
+      35
+     ],
+     [
+      "notes/036.md",
+      36
+     ],
+     [
+      "notes/037.md",
+      37
+     ],
+     [
+      "notes/038.md",
+      38
+     ],
+     [
+      "notes/039.md",
+      39
+     ],
+     [
+      "notes/040.md",
+      40
+     ],
+     [
+      "notes/041.md",
+      41
+     ],
+     [
+      "notes/042.md",
+      42
+     ],
+     [
+      "notes/043.md",
+      43
+     ],
+     [
+      "notes/044.md",
+      44
+     ],
+     [
+      "notes/045.md",
+      53
+     ],
+     [
+      "notes/046.md",
+      54
+     ],
+     [
+      "notes/047.md",
+      55
+     ],
+     [
+      "notes/048.md",
+      56
+     ],
+     [
+      "notes/049.md",
+      57
+     ],
+     [
+      "notes/050.md",
+      58
+     ]
+    ],
+    "more": true,
+    "next": "notes/050.md"
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "notes/0",
+    "limit": 7,
+    "after": "notes/055.md"
+   },
+   "want": {
+    "entries": [
+     [
+      "notes/056.md",
+      64
+     ],
+     [
+      "notes/057.md",
+      65
+     ],
+     [
+      "notes/058.md",
+      66
+     ],
+     [
+      "notes/059.md",
+      67
+     ],
+     [
+      "notes/061.md",
+      68
+     ],
+     [
+      "notes/062.md",
+      69
+     ],
+     [
+      "notes/063.md",
+      70
+     ]
+    ],
+    "more": true,
+    "next": "notes/063.md"
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "handbook.md#",
+    "limit": 100
+   },
+   "want": {
+    "entries": [
+     [
+      "handbook.md#0",
+      45
+     ],
+     [
+      "handbook.md#1",
+      46
+     ]
+    ],
+    "more": false,
+    "next": null
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "limit": 1000
+   },
+   "want": {
+    "entries": [
+     [
+      "handbook.md#0",
+      45
+     ],
+     [
+      "handbook.md#1",
+      46
+     ],
+     [
+      "notes/000.md",
+      0
+     ],
+     [
+      "notes/001.md",
+      1
+     ],
+     [
+      "notes/002.md",
+      2
+     ],
+     [
+      "notes/004.md",
+      4
+     ],
+     [
+      "notes/005.md",
+      5
+     ],
+     [
+      "notes/006.md",
+      6
+     ],
+     [
+      "notes/007.md",
+      7
+     ],
+     [
+      "notes/008.md",
+      8
+     ],
+     [
+      "notes/009.md",
+      9
+     ],
+     [
+      "notes/011.md",
+      11
+     ],
+     [
+      "notes/012.md",
+      12
+     ],
+     [
+      "notes/013.md",
+      13
+     ],
+     [
+      "notes/014.md",
+      14
+     ],
+     [
+      "notes/015.md",
+      15
+     ],
+     [
+      "notes/016.md",
+      16
+     ],
+     [
+      "notes/017.md",
+      17
+     ],
+     [
+      "notes/018.md",
+      18
+     ],
+     [
+      "notes/019.md",
+      19
+     ],
+     [
+      "notes/020.md",
+      20
+     ],
+     [
+      "notes/021.md",
+      21
+     ],
+     [
+      "notes/022.md",
+      22
+     ],
+     [
+      "notes/023.md",
+      23
+     ],
+     [
+      "notes/024.md",
+      24
+     ],
+     [
+      "notes/025.md",
+      25
+     ],
+     [
+      "notes/026.md",
+      26
+     ],
+     [
+      "notes/027.md",
+      27
+     ],
+     [
+      "notes/028.md",
+      28
+     ],
+     [
+      "notes/029.md",
+      29
+     ],
+     [
+      "notes/030.md",
+      30
+     ],
+     [
+      "notes/032.md",
+      32
+     ],
+     [
+      "notes/033.md",
+      33
+     ],
+     [
+      "notes/034.md",
+      34
+     ],
+     [
+      "notes/035.md",
+      35
+     ],
+     [
+      "notes/036.md",
+      36
+     ],
+     [
+      "notes/037.md",
+      37
+     ],
+     [
+      "notes/038.md",
+      38
+     ],
+     [
+      "notes/039.md",
+      39
+     ],
+     [
+      "notes/040.md",
+      40
+     ],
+     [
+      "notes/041.md",
+      41
+     ],
+     [
+      "notes/042.md",
+      42
+     ],
+     [
+      "notes/043.md",
+      43
+     ],
+     [
+      "notes/044.md",
+      44
+     ],
+     [
+      "notes/045.md",
+      53
+     ],
+     [
+      "notes/046.md",
+      54
+     ],
+     [
+      "notes/047.md",
+      55
+     ],
+     [
+      "notes/048.md",
+      56
+     ],
+     [
+      "notes/049.md",
+      57
+     ],
+     [
+      "notes/050.md",
+      58
+     ],
+     [
+      "notes/051.md",
+      59
+     ],
+     [
+      "notes/052.md",
+      60
+     ],
+     [
+      "notes/053.md",
+      61
+     ],
+     [
+      "notes/054.md",
+      62
+     ],
+     [
+      "notes/055.md",
+      63
+     ],
+     [
+      "notes/056.md",
+      64
+     ],
+     [
+      "notes/057.md",
+      65
+     ],
+     [
+      "notes/058.md",
+      66
+     ],
+     [
+      "notes/059.md",
+      67
+     ],
+     [
+      "notes/061.md",
+      68
+     ],
+     [
+      "notes/062.md",
+      69
+     ],
+     [
+      "notes/063.md",
+      70
+     ],
+     [
+      "notes/064.md",
+      71
+     ],
+     [
+      "notes/065.md",
+      72
+     ],
+     [
+      "notes/066.md",
+      73
+     ],
+     [
+      "notes/067.md",
+      74
+     ],
+     [
+      "notes/068.md",
+      75
+     ],
+     [
+      "notes/069.md",
+      76
+     ]
+    ],
+    "more": false,
+    "next": null
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "zzz",
+    "limit": 5
+   },
+   "want": {
+    "entries": [],
+    "more": false,
+    "next": null
+   }
+  }
+ ],
+ "reads": {
+  "keyword": {
+   "text": "galaxy budget review",
+   "topK": 10,
+   "open": 8,
+   "query": 6
+  },
+  "dense": null
+ }
+}

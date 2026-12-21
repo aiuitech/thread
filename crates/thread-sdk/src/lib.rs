@@ -1,0 +1,51 @@
+//! The read path of a thread index in Rust: open an index over a [`BlobStore`], then keyword (BM25), dense and
+//! hybrid search, documents by id, records by key, and key listings. It gives the hits of the TypeScript SDK on
+//! the same index (`tests/parity.rs` checks it against fixtures that SDK writes).
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use thread_sdk::{block_on, DirBlobStore, Index, LexSearchOptions, OpenOptions};
+//!
+//! let store = Arc::new(DirBlobStore::new("/data/my-index"));
+//! let index = block_on(Index::open(store, OpenOptions::default())).unwrap();
+//! let r = block_on(index.lexical_search("deploy failed", 10, &LexSearchOptions::default())).unwrap();
+//! for h in r.hits {
+//!     println!("{} {}", h.id, h.score);
+//! }
+//! ```
+//!
+//! No async runtime is assumed: every call is a future that completes on any executor, and [`block_on`] drives
+//! one on the current thread. The crate does not write, does not embed texts, and has no HTTP client: a store
+//! over a network is a [`BlobStore`] implementation of the caller's.
+
+// Boxed futures of tuples are this crate's way to stay free of an async runtime.
+#![allow(clippy::type_complexity)]
+
+mod attrs;
+mod dense;
+mod error;
+mod index;
+mod join;
+mod json;
+mod lex;
+mod revision;
+mod store;
+pub mod wire;
+
+pub use attrs::{compile_filter, filter_matches, AttrField, AttrSchema, FieldType};
+pub use dense::{Hit, HitSource, QueryOptions, QueryParams, QueryResult};
+pub use error::{Error, ErrorKind, Result};
+pub use index::{
+    DocsOption, Index, KeyRecord, ListKeysOptions, ListRank, OpenOptions, SearchHit, SearchParams,
+    SearchRequest, SearchResult,
+};
+pub use join::{block_on, join_all};
+pub use json::JsonValue;
+pub use lex::{
+    DocRecord, KeyPage, LexHit, LexIo, LexSearchOptions, LexSearchResult, MAX_LIST_KEYS,
+};
+pub use revision::{head_revision, load_rev_state, resolve_target, RevState};
+pub use store::{
+    BlobStore, BoxFuture, ByteRange, CountingBlobStore, DirBlobStore, MemoryBlobStore, ObjectHead,
+    PrefixedBlobStore, ReadCounts, StoreError, StoreResult,
+};

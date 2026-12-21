@@ -1,5 +1,5 @@
 {
-  "_": "Shared by sdk/ts/test/attrs.test.ts and sdk/python/tests/test_attrs.py: both SDKs must compile these expressions to exactly these words (thread-core/src/filter.rs wire form) and pack these values to these words.",
+  "_": "Shared by sdk/ts/test/attrs.test.ts, sdk/python/tests/test_attrs.py and crates/thread-sdk/tests/filters.rs: every SDK must compile these expressions to exactly these words (thread-core/src/filter.rs wire form) and pack these values to these words.",
   "spec": { "tenant": { "bits": 12 }, "lang": { "values": ["en", "fr", "de"] }, "public": "bool", "year": { "bits": 7, "min": 1970 } },
   "schema": {
     "fields": [

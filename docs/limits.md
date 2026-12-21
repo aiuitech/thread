@@ -17,6 +17,7 @@ still change between minor versions. [The changelog](../CHANGELOG.md) records ev
 | Writes through the S3 API | The conditional requests are documented by R2 and AWS S3 but not yet verified by thread against a live endpoint. Prefer the R2 binding or a file store for writers. |
 | Compaction of vectors | TypeScript SDK and the reference Worker. Not in the Python SDK. |
 | Bulk build (`thread.bulkBuild`) | Experimental. TypeScript only. |
+| Rust SDK (`crates/thread-sdk`) | Reads only. Gives the hits of the TypeScript SDK on shared test indexes. Not yet on crates.io. See [Rust SDK](rust-sdk.md). |
 
 ## Hard limits
 

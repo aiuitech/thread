@@ -101,6 +101,7 @@ TypeScript return the same results from the same index. The write path in the SD
 | `crates/thread-core` | The engine: file formats, quantization, k-means, routing, scan, filters, BM25, fusion |
 | `crates/thread-wasm`, `crates/thread-py` | wasm-bindgen and PyO3 bindings over the engine |
 | `crates/thread-cli` | A native CLI for text segments (`thread seg build`, `thread tokenize`, `thread chunk`) |
+| `crates/thread-sdk` | The read path in Rust: open, search, get and list over a blob store ([Rust SDK](docs/rust-sdk.md)) |
 | `sdk/ts`, `sdk/python` | The SDK packages ([TypeScript reference](sdk/ts/README.md), [Python reference](sdk/python/README.md)) |
 | `examples/cloudflare-worker` | The reference Worker: queries, writes, and the build pipeline for large indexes |
 | `bench` | The build driver, benchmarks and dataset preparation |

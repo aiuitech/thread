@@ -1,0 +1,486 @@
+//! The index layout as the reader sees it: object keys, `idx/current.json`, manifests, slabs tables and
+//! tombstone sets (`docs/update-path.md`, `docs/lexical.md`).
+
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+
+/// Format extensions this reader applies. A manifest that lists another one is refused.
+pub const KNOWN_FEATURES: &[&str] = &["scoped-tombstones"];
+
+/// Object keys of the index layout, relative to the store root.
+pub mod keys {
+    pub fn current() -> String {
+        "idx/current.json".into()
+    }
+    pub fn manifest(gen: &str, rev: u64) -> String {
+        if rev == 0 {
+            format!("idx/{gen}/manifest.json")
+        } else {
+            format!("idx/{gen}/manifest.{rev}.json")
+        }
+    }
+    pub fn slabs_table(gen: &str, rev: u64) -> String {
+        if rev == 0 {
+            format!("idx/{gen}/slabs.json")
+        } else {
+            format!("idx/{gen}/slabs.{rev}.json")
+        }
+    }
+    pub fn slab(gen: &str, cell: usize, slab_rev: u64) -> String {
+        if slab_rev == 0 {
+            format!("idx/{gen}/slab/{cell:05}")
+        } else {
+            format!("idx/{gen}/slab/{cell:05}.{slab_rev}")
+        }
+    }
+}
+
+/// `manifest.defaults`: the query parameters an absent option takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryDefaults {
+    pub nprobe: u32,
+    pub rerank: u32,
+    pub pc: u32,
+}
+
+/// The defaults of manifests without `defaults`.
+pub const LEGACY_DEFAULTS: QueryDefaults = QueryDefaults {
+    nprobe: 1,
+    rerank: 32,
+    pc: 0,
+};
+
+/// The objects a dense generation reads at open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexFiles {
+    pub coarse: String,
+    pub fine: String,
+    pub pq: Option<String>,
+    pub slabs: Option<String>,
+}
+
+/// A delta segment of the manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaRef {
+    pub key: String,
+    pub bytes: u64,
+    /// The rev that first listed it: tombstone sets with a higher rev hide its entries.
+    pub added_rev: u64,
+}
+
+/// A lexical / docs segment of the manifest (oldest first in the list).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentRef {
+    pub key: String,
+    /// Its size; 0 when the manifest does not say (the reader then asks the store).
+    pub bytes: u64,
+    pub added_rev: u64,
+}
+
+/// Which side a tombstone set hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TombScope {
+    Both,
+    Dense,
+    Lexical,
+}
+
+/// A tombstone set of the manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TombRef {
+    pub rev: u64,
+    pub key: String,
+    pub scope: TombScope,
+}
+
+/// `manifest.lex.defaults`: the fusion parameters of `search`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LexDefaults {
+    pub rrf_k: Option<f64>,
+    pub recall_k: Option<u32>,
+    pub dense_weight: Option<f64>,
+    pub lexical_weight: Option<f64>,
+}
+
+/// `manifest.lex` with its defaults filled in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LexConfig {
+    /// The tokenizer object (JSON), `None` for the default tokenizer.
+    pub tokenizer: Option<Value>,
+    pub k1: f64,
+    pub b: f64,
+    pub defaults: LexDefaults,
+}
+
+/// A parsed manifest: the fields the reader uses, plus the whole document as JSON.
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    pub gen: String,
+    pub rev: u64,
+    pub k1: u32,
+    pub k2: u32,
+    pub dim: u32,
+    pub vectors: u64,
+    /// 1 (int8 slabs), 2 (4-bit scan + int8 rerank) or 3 (PQ scan + int8 rerank).
+    pub format: u32,
+    pub defaults: Option<QueryDefaults>,
+    /// `pq.m`, the PQ subspaces of a format-3 generation.
+    pub pq_m: Option<u32>,
+    pub files: IndexFiles,
+    /// Whether the manifest names its files (`files`); without it, a format-1 generation may lack a slabs table.
+    pub has_files: bool,
+    pub lex: Option<LexConfig>,
+    /// `attrs`, the attribute schema (JSON).
+    pub attrs: Option<Value>,
+    pub deltas: Vec<DeltaRef>,
+    pub segments: Vec<SegmentRef>,
+    pub tombstones: Vec<TombRef>,
+    pub features: Vec<String>,
+    /// The whole manifest.
+    pub json: Value,
+}
+
+impl Manifest {
+    /// Whether the generation has a dense index (a lexical-only one has `k2: 0, dim: 0`).
+    pub fn has_dense(&self) -> bool {
+        self.k2 > 0 && self.dim > 0
+    }
+    /// Cells: `k1 * k2`.
+    pub fn cells(&self) -> usize {
+        self.k1 as usize * self.k2 as usize
+    }
+}
+
+fn int_field(m: &Value, f: &str, what: &str) -> Result<u64> {
+    let v = m
+        .get(f)
+        .ok_or_else(|| Error::corrupt(format!("{what}: missing {f}")))?;
+    as_uint(v).ok_or_else(|| Error::corrupt(format!("{what}: missing {f}")))
+}
+
+/// A JSON number that is a non-negative integer.
+fn as_uint(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    let f = v.as_f64()?;
+    (f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64).then_some(f as u64)
+}
+
+fn opt_uint(v: Option<&Value>) -> Option<u64> {
+    v.and_then(as_uint)
+}
+
+fn str_field(v: &Value, f: &str) -> Option<String> {
+    v.get(f).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Parses and checks a manifest for (`gen`, `rev`), as the TypeScript `checkManifest` does.
+pub fn check_manifest(m: Value, gen: &str, rev: u64) -> Result<Manifest> {
+    let what = format!("manifest {gen} rev {rev}");
+    if !m.is_object() {
+        return Err(Error::corrupt(format!(
+            "manifest for {gen} rev {rev} is not an object"
+        )));
+    }
+    let mg = m.get("gen").and_then(Value::as_str).unwrap_or_default();
+    if mg != gen {
+        return Err(Error::corrupt(format!(
+            "manifest for {gen} rev {rev} is for generation {mg}"
+        )));
+    }
+    for f in ["k1", "k2", "dim", "vectors"] {
+        int_field(&m, f, &what)?;
+    }
+    let mrev = match m.get("rev") {
+        None | Some(Value::Null) => 0,
+        Some(v) => as_uint(v).ok_or_else(|| Error::corrupt(format!("{what} says rev {v}")))?,
+    };
+    if mrev != rev {
+        return Err(Error::corrupt(format!("{what} says rev {mrev}")));
+    }
+    let features: Vec<String> = m
+        .get("features")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let unknown: Vec<&str> = features
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !KNOWN_FEATURES.contains(f))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Error::invalid(format!(
+            "{what} uses {}, which this SDK does not understand: upgrade it",
+            unknown.join(", ")
+        )));
+    }
+    let format = opt_uint(m.get("format")).unwrap_or(1) as u32;
+    let files = match m.get("files") {
+        Some(f) if f.is_object() => IndexFiles {
+            coarse: str_field(f, "coarse").unwrap_or_default(),
+            fine: str_field(f, "fine").unwrap_or_default(),
+            pq: str_field(f, "pq"),
+            slabs: str_field(f, "slabs"),
+        },
+        _ => IndexFiles {
+            coarse: format!("idx/{gen}/coarse.f32"),
+            fine: format!("idx/{gen}/fine.f32"),
+            pq: (format == 3).then(|| format!("idx/{gen}/pq.bin")),
+            slabs: Some(format!("idx/{gen}/slabs.json")),
+        },
+    };
+    let defaults = m
+        .get("defaults")
+        .filter(|d| d.is_object())
+        .map(|d| QueryDefaults {
+            nprobe: opt_uint(d.get("nprobe")).unwrap_or(0) as u32,
+            rerank: opt_uint(d.get("rerank")).unwrap_or(0) as u32,
+            pc: opt_uint(d.get("pc")).unwrap_or(0) as u32,
+        });
+    let lex = m.get("lex").filter(|l| l.is_object()).map(|l| {
+        let d = l.get("defaults");
+        let w = d.and_then(|d| d.get("weights"));
+        LexConfig {
+            tokenizer: l.get("tokenizer").filter(|t| !t.is_null()).cloned(),
+            k1: l.get("k1").and_then(Value::as_f64).unwrap_or(1.2),
+            b: l.get("b").and_then(Value::as_f64).unwrap_or(0.75),
+            defaults: LexDefaults {
+                rrf_k: d.and_then(|d| d.get("rrfK")).and_then(Value::as_f64),
+                recall_k: d
+                    .and_then(|d| d.get("recallK"))
+                    .and_then(as_uint)
+                    .map(|v| v as u32),
+                dense_weight: w.and_then(|w| w.get("dense")).and_then(Value::as_f64),
+                lexical_weight: w.and_then(|w| w.get("lexical")).and_then(Value::as_f64),
+            },
+        }
+    });
+    let list = |f: &str| {
+        m.get(f)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let deltas = list("deltas")
+        .iter()
+        .map(|d| DeltaRef {
+            key: str_field(d, "key").unwrap_or_default(),
+            bytes: opt_uint(d.get("bytes")).unwrap_or(0),
+            added_rev: opt_uint(d.get("addedRev")).unwrap_or(0),
+        })
+        .collect();
+    let segments = list("segments")
+        .iter()
+        .map(|s| SegmentRef {
+            key: str_field(s, "key").unwrap_or_default(),
+            bytes: opt_uint(s.get("bytes")).unwrap_or(0),
+            added_rev: opt_uint(s.get("addedRev")).unwrap_or(0),
+        })
+        .collect();
+    let tombstones = list("tombstones")
+        .iter()
+        .map(|t| TombRef {
+            rev: opt_uint(t.get("rev")).unwrap_or(0),
+            key: str_field(t, "key").unwrap_or_default(),
+            scope: match t.get("scope").and_then(Value::as_str) {
+                Some("dense") => TombScope::Dense,
+                Some("lexical") => TombScope::Lexical,
+                _ => TombScope::Both,
+            },
+        })
+        .collect();
+    Ok(Manifest {
+        gen: gen.to_string(),
+        rev,
+        k1: int_field(&m, "k1", &what)? as u32,
+        k2: int_field(&m, "k2", &what)? as u32,
+        dim: int_field(&m, "dim", &what)? as u32,
+        vectors: int_field(&m, "vectors", &what)?,
+        format,
+        defaults,
+        pq_m: m
+            .get("pq")
+            .and_then(|p| p.get("m"))
+            .and_then(as_uint)
+            .map(|v| v as u32),
+        has_files: m.get("files").is_some_and(Value::is_object),
+        files,
+        lex,
+        attrs: m.get("attrs").filter(|a| !a.is_null()).cloned(),
+        deltas,
+        segments,
+        tombstones,
+        features,
+        json: m,
+    })
+}
+
+/// Parses manifest bytes for (`gen`, `rev`).
+pub fn parse_manifest(b: &[u8], gen: &str, rev: u64) -> Result<Manifest> {
+    let v: Value = serde_json::from_slice(b)
+        .map_err(|e| Error::corrupt(format!("manifest {gen} rev {rev}: {e}")))?;
+    check_manifest(v, gen, rev)
+}
+
+/// `idx/current.json`: the generation and revision an open reads by default.
+#[derive(Clone, Debug)]
+pub struct CurrentPointer {
+    pub gen: String,
+    pub rev: u64,
+    /// The manifest of (gen, rev) when the pointer carries a valid copy of it.
+    pub manifest: Option<Manifest>,
+}
+
+/// Parses `idx/current.json`; a pointer without `rev` means rev 0. An inline manifest that does not check out is
+/// ignored (the reader then fetches the manifest).
+pub fn parse_current(b: &[u8]) -> Result<CurrentPointer> {
+    let j: Value =
+        serde_json::from_slice(b).map_err(|e| Error::corrupt(format!("current.json: {e}")))?;
+    let gen = match j.get("gen").and_then(Value::as_str) {
+        Some(g) if !g.is_empty() => g.to_string(),
+        _ => return Err(Error::corrupt("current.json has no gen")),
+    };
+    let rev = match j.get("rev") {
+        None => 0,
+        Some(v) => {
+            as_uint(v).ok_or_else(|| Error::corrupt(format!("current.json has a bad rev {v}")))?
+        }
+    };
+    let manifest = match j.get("manifest") {
+        Some(m) if m.is_object() => check_manifest(m.clone(), &gen, rev).ok(),
+        _ => None,
+    };
+    Ok(CurrentPointer { gen, rev, manifest })
+}
+
+/// One row of a slabs table: `[scanLen, rerankOff, count, bytes, slabRev?]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabRow {
+    pub scan_len: u64,
+    pub rerank_off: u64,
+    pub count: u64,
+    pub bytes: u64,
+    pub slab_rev: u64,
+}
+
+/// Parses a slabs table of `cells` rows.
+pub fn parse_slabs_table(b: &[u8], cells: usize, key: &str) -> Result<Vec<SlabRow>> {
+    let t: Value = serde_json::from_slice(b).map_err(|e| Error::corrupt(format!("{key}: {e}")))?;
+    let rows = t
+        .as_array()
+        .ok_or_else(|| Error::corrupt(format!("{key} has no rows, expected {cells}")))?;
+    if rows.len() != cells {
+        return Err(Error::corrupt(format!(
+            "{key} has {} rows, expected {cells}",
+            rows.len()
+        )));
+    }
+    rows.iter()
+        .map(|r| {
+            let a = r
+                .as_array()
+                .filter(|a| a.len() >= 4)
+                .ok_or_else(|| Error::corrupt(format!("{key}: bad row {r}")))?;
+            let n = |i: usize| a.get(i).and_then(as_uint);
+            Ok(SlabRow {
+                scan_len: n(0).ok_or_else(|| Error::corrupt(format!("{key}: bad row {r}")))?,
+                rerank_off: n(1).unwrap_or(0),
+                count: n(2).unwrap_or(0),
+                bytes: n(3).unwrap_or(0),
+                slab_rev: n(4).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+// ---- tombstones ----
+
+/// One tombstone set, its ids sorted and unique.
+#[derive(Clone, Debug)]
+pub struct TombSet {
+    pub rev: u64,
+    pub ids: Vec<u32>,
+    pub scope: TombScope,
+}
+
+impl TombSet {
+    fn hides_dense(&self) -> bool {
+        self.scope != TombScope::Lexical
+    }
+    fn hides_lexical(&self) -> bool {
+        self.scope != TombScope::Dense
+    }
+}
+
+/// The tombstone sets of a revision with the rule of `docs/update-path.md`.
+///
+/// - A slab entry of a slab written at slab rev `s` is hidden by a dense-side set with rev `>= s`.
+/// - A delta entry of a segment added at rev `a` is hidden by a dense-side set with rev `> a`.
+/// - A lexical segment entry of a segment added at rev `a` is hidden by a lexical-side set with rev `> a`.
+///
+/// A set without a scope hides both sides.
+#[derive(Clone, Debug, Default)]
+pub struct TombState {
+    pub sets: Vec<TombSet>,
+}
+
+impl TombState {
+    /// Builds the state; each set's ids are sorted and deduplicated (membership does not change).
+    pub fn new(mut sets: Vec<TombSet>) -> TombState {
+        for s in &mut sets {
+            s.ids.sort_unstable();
+            s.ids.dedup();
+        }
+        TombState { sets }
+    }
+
+    /// Ids over every set, with repeats.
+    pub fn total(&self) -> usize {
+        self.sets.iter().map(|s| s.ids.len()).sum()
+    }
+
+    fn union(&self, keep: impl Fn(&TombSet) -> bool) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .sets
+            .iter()
+            .filter(|s| keep(s))
+            .flat_map(|s| s.ids.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The ids hidden in a slab written at `slab_rev`.
+    pub fn for_slab(&self, slab_rev: u64) -> Vec<u32> {
+        self.union(|s| s.rev >= slab_rev && s.hides_dense())
+    }
+
+    /// The ids hidden in a delta segment added at `added_rev`.
+    pub fn for_delta(&self, added_rev: u64) -> Vec<u32> {
+        self.union(|s| s.rev > added_rev && s.hides_dense())
+    }
+
+    /// The ids hidden in a lexical segment added at `added_rev`.
+    pub fn for_segment(&self, added_rev: u64) -> Vec<u32> {
+        self.union(|s| s.rev > added_rev && s.hides_lexical())
+    }
+
+    /// Whether `id` is hidden in a lexical segment added at `added_rev`.
+    pub fn hides_in_segment(&self, id: u32, added_rev: u64) -> bool {
+        self.sets
+            .iter()
+            .any(|s| s.rev > added_rev && s.hides_lexical() && s.ids.binary_search(&id).is_ok())
+    }
+}
+
+/// The u32 little-endian bytes of sorted ids (the tombstone buffer format).
+pub fn id_bytes(ids: &[u32]) -> Vec<u8> {
+    ids.iter().flat_map(|i| i.to_le_bytes()).collect()
+}

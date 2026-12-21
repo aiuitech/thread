@@ -470,6 +470,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread-sdk"
+version = "0.2.14"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thread-core",
+]
+
+[[package]]
 name = "thread-wasm"
 version = "0.2.14"
 dependencies = [
