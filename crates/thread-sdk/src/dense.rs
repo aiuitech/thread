@@ -15,7 +15,7 @@ use thread_core::filter::AttrFilter;
 use thread_core::pq::{Codebook, QueryTable};
 use thread_core::route::Router;
 use thread_core::search::{rerank_records, scan_delta, scan_slab, scan_slab_pq};
-use thread_core::slab::SlabView;
+use thread_core::slab::{Entry, SlabView};
 use thread_core::tomb::Tombstones;
 use thread_core::topk::TopK;
 
@@ -194,6 +194,16 @@ struct Phase1 {
     updates_since_floor: usize,
     slab_info: HashMap<u32, SlabInfo>,
     versions: Vec<u16>,
+}
+
+/// The payload of an entry of a slab read whole. The entry's range is checked against the payload section: the
+/// slab parser checks the section, not each entry.
+fn slab_payload(view: &SlabView<'_>, e: &Entry, cell: u32) -> Result<Vec<u8>> {
+    let (a, n) = (e.payload_off as usize, e.payload_len as usize);
+    a.checked_add(n)
+        .and_then(|b| view.payload_section().get(a..b))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| Error::corrupt(format!("slab {cell}: payload of id {} out of range", e.id)))
 }
 
 /// Greatest f32 strictly below `x` (the TypeScript `nextDownF32`).
@@ -443,6 +453,11 @@ pub(crate) async fn execute_query(
                     )));
                 }
                 let e = view.entry(hit.idx as usize);
+                let payload = if whole && o.return_payload {
+                    Some(slab_payload(&view, &e, cell)?)
+                } else {
+                    None
+                };
                 st.cand.insert(
                     hit.id,
                     Cand {
@@ -452,8 +467,7 @@ pub(crate) async fn execute_query(
                         attrs: e.attrs,
                         payload_off: e.payload_off,
                         payload_len: e.payload_len,
-                        payload: (whole && o.return_payload)
-                            .then(|| view.payload(hit.idx as usize).to_vec()),
+                        payload,
                     },
                 );
                 st.updates_since_floor += 1;
@@ -665,4 +679,30 @@ async fn fetch_payloads(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thread_core::slab::SlabBuilderV1;
+
+    #[test]
+    fn a_payload_past_its_section_is_corrupt_not_a_panic() {
+        let mut b = SlabBuilderV1::new(2, 0, &[0.0, 0.0]);
+        b.push(7, &[1, 2], 0.5, b"a", 0);
+        b.push(8, &[3, 4], 0.5, b"bc", 0);
+        let mut slab = b.finish();
+        let view = SlabView::parse(&slab).unwrap();
+        assert_eq!(slab_payload(&view, &view.entry(1), 0).unwrap(), b"bc");
+        // Entry 1's payload length (entries at the offset in header bytes 24..28; [id, off, len, attrs]).
+        let entries = u32::from_le_bytes(slab[24..28].try_into().unwrap()) as usize;
+        slab[entries + 16 + 8..entries + 16 + 12].copy_from_slice(&5u32.to_le_bytes());
+        let view = SlabView::parse(&slab).unwrap();
+        let e = view.entry(1);
+        assert_eq!(e.payload_len, 5);
+        assert_eq!(
+            slab_payload(&view, &e, 0).unwrap_err().kind,
+            crate::error::ErrorKind::Corrupt
+        );
+    }
 }

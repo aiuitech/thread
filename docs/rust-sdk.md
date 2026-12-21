@@ -137,7 +137,8 @@ cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 - `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
   cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
   beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
-- `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query.
+- `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query
+  when a slab hit has a payload that is not empty (it reads a slab's payload layout only for the rerank phase).
 
 ## Not yet in the Rust SDK
 
