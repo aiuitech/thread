@@ -258,7 +258,10 @@ cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 
 `crates/thread-sdk/tests/write_proofs.rs` runs every write through a store that fails any put to an existing key,
 except the create-only put of a manifest and the compare-and-swap of `idx/current.json`. It checks a commit that
-loses the race, a segment compaction that loses the race to a delete, and the live count after every kind of write.
+loses the race, a segment compaction that loses the race to a delete, and a bounded segment compaction that loses
+the race to an upsert. It checks the tracked live count against an exact count on a keyword-only generation, after
+keyed and chunked upserts, a lexical-scoped upsert, an upsert with `ids`, deletes by key and by id, and a full
+segment compaction. It does not run a dense-scoped upsert or a configure there: the table above gives their counts.
 It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, two of them on top of a
 TypeScript fixture (the keyword-only one, and the dense one after the TypeScript SDK compacted and split it), with
 the answers of this crate. `sdk/ts/test/rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. To
@@ -273,8 +276,10 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 - `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
   cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
   beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
-- `compact_segments` builds its merge again when a commit that it lost to added a tombstone set. The TypeScript
-  SDK keeps the merge of its first attempt, which can bring back a document deleted in between.
+- `compact_segments` without `max_input_bytes` builds its merge again when a commit that it lost to added a
+  tombstone set. The TypeScript SDK keeps the merge of its first attempt, which can bring back a document deleted in
+  between. With `max_input_bytes`, both SDKs keep the merge while the run is the same: the merged segment keeps
+  the newest `addedRev` of its run, so readers apply the newer sets to it.
 - An upsert builds its segment again when a commit that it lost to changed the lexical configuration.
 - A write to a format-1 generation of the first layout (no `files`, no slabs table) keeps `files` absent, so the
   revision stays readable. The TypeScript writer adds `files`.

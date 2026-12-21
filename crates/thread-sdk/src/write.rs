@@ -770,7 +770,9 @@ pub struct CreateGenerationOptions {
     pub gen: String,
     /// The vector size (or `embedding.dim`).
     pub dim: Option<u32>,
-    /// `manifest.embedding`, the embedding configuration (an object with `dim`). Stored as given.
+    /// `manifest.embedding`, the embedding configuration: an object with `provider` (`workers-ai`, `openai` or
+    /// `custom`), `model` and `dim`, and optionally `queryPrefix`, `docPrefix`, `baseUrl`, `options` and `maxBatch`.
+    /// It is checked, and only these fields are stored (credentials never reach the index).
     pub embedding: Option<JsonValue>,
     /// `manifest.lex`: absent = `{}`; `Some(Null)` = no lexical configuration.
     pub lex: Option<JsonValue>,
@@ -1006,6 +1008,8 @@ pub async fn create_generation(
         for (k, v) in d.entries().unwrap_or_default() {
             defaults.set(k, v.clone());
         }
+        // As `{ ...CREATE_DEFAULTS, ...defaults }` orders the keys.
+        defaults = defaults.normalized();
     }
     for (name, min) in [("nprobe", 1.0), ("rerank", 0.0), ("pc", 0.0)] {
         let ok = defaults
@@ -1027,7 +1031,7 @@ pub async fn create_generation(
                     p.set(k, v.clone());
                 }
             }
-            Some(p)
+            Some(p.normalized())
         }
     };
     let lex = match &c.lex {
@@ -2425,12 +2429,18 @@ impl Writer {
                     .unwrap_or("")
                     .to_string()
             };
-            // The merge applies the tombstone sets of this head: a set that a lost race added must be applied too
-            // (the TypeScript SDK reuses the merge of its first head), or the merged segment, newer
-            // than that set, would bring its deleted documents back.
-            let for_keys = segs
-                .iter()
-                .chain(&sets)
+            // A full merge gets addedRev = the new rev, so it is newer than every set: a set that a lost race added
+            // must be applied in the merge too (the TypeScript SDK reuses the merge of its first head), or it would
+            // bring the set's deleted documents back. A bounded merge keeps the newest addedRev of its run, so readers
+            // apply every newer set to it: the merge of an earlier head stays right, and a set that a lost race added
+            // must stay outside it. Applied in the merge, it would drop the newest copy of a key in the run, and an
+            // older copy before the run would resolve again.
+            let mut cache_keys: Vec<&JsonValue> = segs.iter().collect();
+            if max_input_bytes.is_none() {
+                cache_keys.extend(&sets);
+            }
+            let for_keys = cache_keys
+                .into_iter()
                 .map(seg_key)
                 .collect::<Vec<_>>()
                 .join("|");

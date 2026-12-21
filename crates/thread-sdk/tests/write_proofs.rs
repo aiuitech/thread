@@ -241,6 +241,71 @@ fn a_compaction_that_races_a_delete_keeps_the_delete() {
     assert_eq!(ids.len(), 2);
 }
 
+/// A bounded segment compaction keeps the newest `addedRev` of its run, so the sets newer than that stay outside
+/// the merge: readers apply them to the merged segment. Here S1 (k -> 1) is too large for the budget, and the run is
+/// S2 (k -> 2) and S3 (x -> 3). Before the compaction commits, B gives id 2 the key j. If the retry applied B's set
+/// in the merge, the merged segment would lose k -> 2, and k would resolve to id 1 of S1 again.
+#[test]
+fn a_bounded_compaction_that_races_an_upsert_keeps_the_newest_copy_of_a_key() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    let by_id = |id: u32, key: &str, text: &str| UpsertInput {
+        ids: Some(vec![id]),
+        keys: Some(vec![key.to_string()]),
+        texts: Some(vec![Some(text.to_string())]),
+        ..UpsertInput::default()
+    };
+    let long = (0..400)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    block_on(w.upsert(by_id(1, "k", &long))).unwrap();
+    block_on(w.upsert(by_id(2, "k", "second copy of k"))).unwrap();
+    block_on(w.upsert(by_id(3, "x", "the document x"))).unwrap();
+    let segs = open(store.clone()).manifest().segments.clone();
+    assert_eq!(segs.len(), 3);
+    // Room for S2 and S3 and the 4 bytes of each id of the sets (3 now, 4 after B), with less slack than S1 or B's
+    // segment takes.
+    let max = segs[1].bytes + segs[2].bytes + 4 * 4 + 64;
+    assert!(segs[0].bytes > max, "S1 must not fit");
+    let b_store = store.clone();
+    let racing = Racing::new(move || {
+        let b = Writer::new(b_store, "g", fixed_options());
+        let r = block_on(b.upsert(by_id(2, "j", &long))).unwrap();
+        assert_eq!(r.rev, 4);
+    });
+    let a = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let before = resolves(&open(store.clone()), &["k", "x"]);
+    assert_eq!(before, [Some(2), Some(3)]);
+    let r = block_on(a.compact_segments(Some(max))).unwrap();
+    assert_eq!((r.merged, r.conflicts), (2, 1), "{r:?}");
+    let ix = open(store.clone());
+    assert_eq!(
+        ix.manifest().segments.len(),
+        3,
+        "S1, the merged run, B's segment"
+    );
+    assert_eq!(
+        resolves(&ix, &["k", "x", "j"]),
+        [None, Some(3), Some(2)],
+        "the newest copy of k (id 2, now j) decides"
+    );
+    let hits = block_on(ix.lexical_search("second", 10, &LexSearchOptions::default())).unwrap();
+    assert!(
+        hits.hits.is_empty(),
+        "B's set still hides the old text of id 2: {:?}",
+        hits.hits
+    );
+}
+
 // ---- the live count ----
 
 /// The tracked count equals an exact count after every kind of write.
@@ -436,6 +501,43 @@ fn continue_lexical() -> (MemoryBlobStore, Vec<Value>) {
     let c = block_on(w.compact_segments(None)).unwrap();
     assert!(c.merged > 1);
     put(vec![90, 91]);
+    // Two ids with the key shared.md, then a bounded compaction of the newer one and x.md that loses its commit to
+    // an upsert that gives the newer id the key moved.md (see a_bounded_compaction_that_races_an_upsert...).
+    let by_id = |id: u32, key: &str, text: String| UpsertInput {
+        ids: Some(vec![id]),
+        keys: Some(vec![key.to_string()]),
+        texts: Some(vec![Some(text)]),
+        ..UpsertInput::default()
+    };
+    let long = || (0..60).map(text).collect::<Vec<_>>().join(". ");
+    block_on(w.upsert(by_id(5000, "shared.md", long()))).unwrap();
+    block_on(w.upsert(by_id(5001, "shared.md", text(1)))).unwrap();
+    block_on(w.upsert(by_id(5002, "x.md", text(2)))).unwrap();
+    let m = open(store.clone()).manifest().clone();
+    let n = m.segments.len();
+    let ids: f64 = m.json["tombstones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["count"].as_f64().unwrap())
+        .sum();
+    let max = m.segments[n - 2].bytes + m.segments[n - 1].bytes + (ids as u64 + 1) * 4 + 64;
+    assert!(m.segments[n - 4].bytes + m.segments[n - 3].bytes > max);
+    let b_store = store.clone();
+    let racing = Racing::new(move || {
+        let b = Writer::new(b_store, "lx", fixed_options());
+        block_on(b.upsert(by_id(5001, "moved.md", long()))).unwrap();
+    });
+    let a = Writer::new(
+        store.clone(),
+        "lx",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let c = block_on(a.compact_segments(Some(max))).unwrap();
+    assert_eq!((c.merged, c.conflicts), (2, 1), "{c:?}");
     let mut reqs = reqs_json(&root().join("lexical.json"));
     for t in [
         "galaxy budget",
@@ -448,6 +550,12 @@ fn continue_lexical() -> (MemoryBlobStore, Vec<Value>) {
         reqs.push(serde_json::json!({"kind": "search", "text": t, "topK": 5, "docs": "text"}));
     }
     reqs.push(serde_json::json!({"kind": "get", "keys": ["notes/000.md", "notes/001.md", "notes/002.md", "notes/071.md", "notes/075.md", "notes/080.md", "notes/091.md", "guide.md#0", "guide.md#3", "handbook.md#1"], "text": true}));
+    reqs.push(
+        serde_json::json!({"kind": "get", "keys": ["shared.md", "moved.md", "x.md"], "text": true}),
+    );
+    for prefix in ["shared", "moved", "x."] {
+        reqs.push(serde_json::json!({"kind": "listKeys", "prefix": prefix, "limit": 10}));
+    }
     reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "notes/0", "limit": 40, "after": "notes/060.md"}));
     reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "guide.md#", "limit": 100}));
     reqs.push(serde_json::json!({"kind": "lexical", "text": "budget", "topK": 8, "filter": {"lang": "fr", "year": {"$gte": 2012}}}));
@@ -756,6 +864,34 @@ fn an_embedding_block_drops_unknown_fields() {
         let b = block_on(mem.get(&k, None)).unwrap().unwrap();
         assert!(!String::from_utf8_lossy(&b).contains("secret"), "{k}");
     }
+}
+
+/// The overrides of the query defaults and of the compaction policy merge as a JavaScript object spread does: a key
+/// that is an array index comes first.
+#[test]
+fn overrides_keep_the_key_order_of_javascript() {
+    let (_, store) = strict();
+    let r = block_on(create_generation(
+        store.as_ref(),
+        &CreateGenerationOptions {
+            gen: "o".into(),
+            dim: Some(4),
+            defaults: Some(json(r#"{"rerank":100,"7":{"b":1,"2":2}}"#)),
+            compaction: Some(json(r#"{"maxDeltas":4,"10":true}"#)),
+            ..CreateGenerationOptions::default()
+        },
+        &fixed_options(),
+    ))
+    .unwrap();
+    assert_eq!(
+        r.manifest.get("defaults").unwrap().to_json(),
+        r#"{"7":{"2":2,"b":1},"nprobe":32,"rerank":100,"pc":0}"#
+    );
+    let compaction = r.manifest.get("compaction").unwrap().to_json();
+    assert!(
+        compaction.starts_with(r#"{"10":true,"maxDeltas":4,"#),
+        "{compaction}"
+    );
 }
 
 /// A generation's late creation step never moves `idx/current.json` back from a newer revision of it.
