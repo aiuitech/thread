@@ -212,7 +212,8 @@ committer in `WriterOptions::committer` to send the commit to a party that alone
 
 The live count is the number of keys that resolve: keys whose newest copy no tombstone set hides. A manifest does
 not hold it. `Writer::track_live_count(seed)` makes the writer keep it: every commit carries it in
-`Commit::live_count`, and every result reports it. The count lives beside the index, with the party that keeps
+`Commit::live_count`, and the result of every upsert, delete and compaction that commits reports it
+(`live_count`). `Writer::live_count()` gives it at any time. The count lives beside the index, with the party that keeps
 it, for example the committer that records it with each commit. Give that record as `seed`
 (`LiveCount { gen, rev, count }`). When it is for the head, the writer starts from it. Otherwise it lists every key
 of the head once.
@@ -253,11 +254,31 @@ To write the fixtures again after a change to the format or the SDK:
 cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 ```
 
+### Indexes that both SDKs write
+
+`crates/thread-sdk/tests/write_proofs.rs` runs every write through a store that fails any put to an existing key,
+except the create-only put of a manifest and the compare-and-swap of `idx/current.json`. It checks a commit that
+loses the race, a segment compaction that loses the race to a delete, and the live count after every kind of write.
+It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, two of them on top of a
+TypeScript fixture (the keyword-only one, and the dense one after the TypeScript SDK compacted and split it), with
+the answers of this crate. `sdk/ts/test/rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. To
+write them again:
+
+```sh
+THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
+```
+
 ## Differences from the TypeScript SDK
 
 - `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
   cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
   beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
+- `compact_segments` builds its merge again when a commit that it lost to added a tombstone set. The TypeScript
+  SDK keeps the merge of its first attempt, which can bring back a document deleted in between.
+- An upsert builds its segment again when a commit that it lost to changed the lexical configuration.
+- A write to a format-1 generation of the first layout (no `files`, no slabs table) keeps `files` absent, so the
+  revision stays readable. The TypeScript writer adds `files`.
+- `create_lexical_generation` with a `Null` lexical configuration writes `{}`.
 - `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query
   when a slab hit has a payload that is not empty (it reads a slab's payload layout only for the rerank phase).
 

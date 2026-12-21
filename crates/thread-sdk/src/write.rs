@@ -268,7 +268,9 @@ async fn advance_current(
                 }
             }
             Some(cur) => {
-                if !switch && (cur.gen != gen || cur.rev >= rev) {
+                // The pointer only moves forward within a generation; another generation is left alone unless this
+                // commit publishes a new one.
+                if (cur.gen == gen && cur.rev >= rev) || (!switch && cur.gen != gen) {
                     return Ok((false, conflicts));
                 }
                 let o = PutOptions {
@@ -575,12 +577,23 @@ async fn live_after(ix: &Index, hidden: &HashSet<u32>, added: &[String]) -> Resu
 struct Head {
     rev: u64,
     json: JsonValue,
+    /// A format-1 generation of the first layout: no `files` and no slabs table. Its revisions keep `files` absent,
+    /// since readers allow the missing table only then.
+    legacy_files: bool,
     manifest: Manifest,
     seen: Option<SeenCurrent>,
     index: Option<Index>,
 }
 
 impl Head {
+    fn inherit(&self) -> JsonValue {
+        let mut n = inherit(&self.json);
+        if self.legacy_files {
+            n.remove("files");
+        }
+        n
+    }
+
     fn dim(&self) -> u32 {
         if self.manifest.has_dense() {
             self.manifest.dim
@@ -744,7 +757,7 @@ pub struct CreateResult {
 #[derive(Clone, Debug, Default)]
 pub struct CreateLexicalOptions {
     pub gen: String,
-    /// `manifest.lex` (an object).
+    /// `manifest.lex` (an object; `Null`, the default, is `{}`).
     pub lex: JsonValue,
     /// Point `idx/current.json` at the new generation (default true).
     pub set_current: Option<bool>,
@@ -842,6 +855,11 @@ pub async fn create_lexical_generation(
     opts: &WriterOptions,
 ) -> Result<CreateResult> {
     check_gen_name(&c.gen)?;
+    let lex = match &c.lex {
+        JsonValue::Null => JsonValue::Object(Vec::new()),
+        l @ JsonValue::Object(_) => l.clone().normalized(),
+        _ => return Err(Error::invalid("lex must be an object")),
+    };
     let mut m = JsonValue::object([
         ("gen", JsonValue::string(&c.gen)),
         ("k1", num(1)),
@@ -852,7 +870,7 @@ pub async fn create_lexical_generation(
         ("format", num(1)),
         ("profile", JsonValue::string("lexical")),
         ("createdAt", JsonValue::string(opts.now())),
-        ("lex", c.lex.clone().normalized()),
+        ("lex", lex),
         ("segments", JsonValue::Array(Vec::new())),
         ("deltas", JsonValue::Array(Vec::new())),
         ("tombstones", JsonValue::Array(Vec::new())),
@@ -885,6 +903,72 @@ fn schema_from(spec: &JsonValue, prev: Option<&JsonValue>) -> Result<(JsonValue,
     Ok((schema, is_schema))
 }
 
+/// Checks an `embedding` block and returns it with unknown fields dropped (credentials never reach the index), as
+/// the TypeScript `validateEmbeddingConfig` does.
+fn embedding_config(c: &JsonValue, dim: Option<u32>) -> Result<JsonValue> {
+    if !matches!(c, JsonValue::Object(_)) {
+        return Err(Error::invalid(
+            "embedding must be an object {provider, model, dim, ...}",
+        ));
+    }
+    let c = c.clone().normalized();
+    let provider = c.get("provider").and_then(JsonValue::as_str).unwrap_or("");
+    if !["workers-ai", "openai", "custom"].contains(&provider) {
+        return Err(Error::invalid(
+            "embedding.provider must be one of workers-ai, openai, custom",
+        ));
+    }
+    let model = c.get("model").and_then(JsonValue::as_str).unwrap_or("");
+    if model.is_empty() {
+        return Err(Error::invalid("embedding.model must be a non-empty string"));
+    }
+    let d = c
+        .get("dim")
+        .and_then(JsonValue::as_f64)
+        .filter(|d| d.fract() == 0.0 && *d >= 1.0);
+    let Some(d) = d else {
+        return Err(Error::invalid("embedding.dim must be an integer >= 1"));
+    };
+    if dim.is_some_and(|x| f64::from(x) != d) {
+        return Err(Error::invalid(format!(
+            "embedding.dim {d} does not match the generation's dim {}",
+            dim.unwrap_or(0)
+        )));
+    }
+    let mut out = JsonValue::object([
+        ("provider", JsonValue::string(provider)),
+        ("model", JsonValue::string(model)),
+        ("dim", num(d)),
+    ]);
+    for f in ["queryPrefix", "docPrefix", "baseUrl"] {
+        match c.get(f) {
+            None => {}
+            Some(JsonValue::String(v)) => {
+                if !v.is_empty() {
+                    out.set(f, JsonValue::string(v.as_str()));
+                }
+            }
+            Some(_) => return Err(Error::invalid(format!("embedding.{f} must be a string"))),
+        }
+    }
+    match c.get("options") {
+        None => {}
+        Some(JsonValue::Object(o)) => {
+            if !o.is_empty() {
+                out.set("options", JsonValue::Object(o.clone()));
+            }
+        }
+        Some(_) => return Err(Error::invalid("embedding.options must be an object")),
+    }
+    if let Some(m) = c.get("maxBatch") {
+        if !m.as_f64().is_some_and(|x| x.fract() == 0.0 && x >= 1.0) {
+            return Err(Error::invalid("embedding.maxBatch must be an integer >= 1"));
+        }
+        out.set("maxBatch", m.clone());
+    }
+    Ok(out)
+}
+
 /// Publishes a dense generation from nothing: rev 0 with one empty format-2 cell (or one per given mean), the
 /// lexical configuration and the compaction policy of the profile, as the TypeScript `createGeneration`.
 pub async fn create_generation(
@@ -894,22 +978,16 @@ pub async fn create_generation(
 ) -> Result<CreateResult> {
     check_gen_name(&c.gen)?;
     let gen = c.gen.as_str();
-    let emb_dim = match &c.embedding {
-        None => None,
-        Some(e) => Some(
-            e.get("dim")
-                .and_then(JsonValue::as_f64)
-                .filter(|d| d.fract() == 0.0 && *d >= 1.0)
-                .ok_or_else(|| Error::invalid("embedding needs a dim"))? as u32,
-        ),
-    };
-    if let (Some(a), Some(b)) = (emb_dim, c.dim) {
-        if a != b {
-            return Err(Error::invalid(format!(
-                "embedding.dim {a} and dim {b} differ"
-            )));
-        }
-    }
+    let embedding = c
+        .embedding
+        .as_ref()
+        .map(|e| embedding_config(e, c.dim))
+        .transpose()?;
+    let emb_dim = embedding
+        .as_ref()
+        .and_then(|e| e.get("dim"))
+        .and_then(JsonValue::as_f64)
+        .map(|d| d as u32);
     let dim = emb_dim.or(c.dim).ok_or_else(|| {
         Error::invalid(
             "createGeneration needs an embedding model (embedding) or a vector size (dim)",
@@ -1015,8 +1093,8 @@ pub async fn create_generation(
     if let Some(a) = attrs {
         m.set("attrs", a);
     }
-    if let Some(e) = &c.embedding {
-        m.set("embedding", e.clone().normalized());
+    if let Some(e) = embedding {
+        m.set("embedding", e);
     }
     if let Some(cp) = compaction {
         m.set("compaction", cp);
@@ -1437,6 +1515,8 @@ struct EncodedDelta {
 struct EncodedSegment {
     key: String,
     reference: JsonValue,
+    /// The lexical configuration it was built under (`manifest.lex` as JSON).
+    lex_key: String,
 }
 
 // ---- the writer ----
@@ -1534,9 +1614,14 @@ impl Writer {
             .ok_or_else(|| Error::not_found(format!("no manifest {key}")))?;
         let manifest = wire::parse_manifest(&b, gen, rev)?;
         let json = utf8_json(&b, &key)?;
+        let legacy_files = json.get("files").is_none()
+            && manifest.has_dense()
+            && manifest.format == 1
+            && store.head(&keys::slabs_table(gen, 0)).await?.is_none();
         Ok(Head {
             rev,
             json,
+            legacy_files,
             manifest,
             seen,
             index: None,
@@ -1677,7 +1762,11 @@ impl Writer {
         if b.keys.is_some() {
             r.set("keys", JsonValue::Bool(true));
         }
-        Ok(EncodedSegment { key, reference: r })
+        Ok(EncodedSegment {
+            key,
+            reference: r,
+            lex_key: String::new(),
+        })
     }
 
     async fn encode_delta(&self, m: &Manifest, b: &Batch, seq: u64) -> Result<EncodedDelta> {
@@ -1826,7 +1915,7 @@ impl Writer {
                     "scope \"lexical\" needs a lexical configuration",
                 ));
             }
-            let mut next = inherit(&head.json);
+            let mut next = head.inherit();
             let new_rev = rev + 1;
             let files = &head.manifest.files;
             let files_key = format!(
@@ -1962,11 +2051,19 @@ impl Writer {
             if b.vectors.is_some() && delta.as_ref().is_none_or(|d| d.files_key != files_key) {
                 delta = Some(self.encode_delta(&head.manifest, b, seq).await?);
             }
-            if want_seg && seg.is_none() {
-                seg = Some(
-                    self.encode_segment(seq, lex.as_ref().expect("lex"), b)
-                        .await?,
-                );
+            // A segment is reused across attempts unless the ids or the lexical configuration changed (another
+            // writer may configure the tokenizer before the first segment commits).
+            let lex_key = head
+                .json
+                .get("lex")
+                .map(JsonValue::to_json)
+                .unwrap_or_default();
+            if want_seg && seg.as_ref().is_none_or(|s| s.lex_key != lex_key) {
+                let mut e = self
+                    .encode_segment(seq, lex.as_ref().expect("lex"), b)
+                    .await?;
+                e.lex_key = lex_key;
+                seg = Some(e);
             }
             let mut tomb_key = None;
             if !tomb_ids.is_empty() {
@@ -2149,7 +2246,7 @@ impl Writer {
                 None
             };
             let tb = tomb_bytes(&ids);
-            let mut next = inherit(&head.json);
+            let mut next = head.inherit();
             let key = self
                 .put_unique(&key_tombstones(&self.gen, head.rev + 1), &tb)
                 .await?;
@@ -2209,7 +2306,7 @@ impl Writer {
             } else {
                 None
             };
-            let mut next = inherit(&head.json);
+            let mut next = head.inherit();
             let key = self
                 .put_unique(&key_tombstones(&self.gen, head.rev + 1), &tb)
                 .await?;
@@ -2328,7 +2425,15 @@ impl Writer {
                     .unwrap_or("")
                     .to_string()
             };
-            let for_keys = segs.iter().map(seg_key).collect::<Vec<_>>().join("|");
+            // The merge applies the tombstone sets of this head: a set that a lost race added must be applied too
+            // (the TypeScript SDK reuses the merge of its first head), or the merged segment, newer
+            // than that set, would bring its deleted documents back.
+            let for_keys = segs
+                .iter()
+                .chain(&sets)
+                .map(seg_key)
+                .collect::<Vec<_>>()
+                .join("|");
             if built.as_ref().is_none_or(|b| b.0 != for_keys) {
                 let store = self.store.as_ref();
                 let mut parts = Vec::with_capacity(segs.len());
@@ -2349,6 +2454,12 @@ impl Writer {
                         .get(&k, None)
                         .await?
                         .ok_or_else(|| Error::not_found(format!("missing {k}")))?;
+                    if b.len() % 4 != 0 {
+                        return Err(Error::corrupt(format!(
+                            "{k}: {} bytes is not a list of u32 ids",
+                            b.len()
+                        )));
+                    }
                     let scope = match t.get("scope").and_then(JsonValue::as_str) {
                         Some("dense") => TombScope::Dense,
                         Some("lexical") => TombScope::Lexical,
@@ -2435,7 +2546,7 @@ impl Writer {
                 .cloned()
                 .collect();
             let dropped = sets.len() - kept.len();
-            let mut next = inherit(&head.json);
+            let mut next = head.inherit();
             next.set("segments", JsonValue::Array(segments));
             next.set("tombstones", JsonValue::Array(kept));
             let mut change = JsonValue::object([
@@ -2486,7 +2597,7 @@ impl Writer {
         for attempt in 1..=COMMIT_ATTEMPTS {
             let mut head = self.read_head(use_list).await?;
             let config = make(&head)?;
-            let mut next = inherit(&head.json);
+            let mut next = head.inherit();
             next.set(field, config.clone());
             next.set(
                 "change",

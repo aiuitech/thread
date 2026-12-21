@@ -18,7 +18,9 @@ from source, runs every check and publishes.
   `upsert` (ids or keys, vectors, texts, metas, attributes, payloads, scopes, chunks), `delete_keys`, `delete_ids`,
   `compact_segments`, `configure_attrs` and `configure_lexical`. Every object is put create-only; the commit (the
   manifest and the compare-and-swap of `idx/current.json`) is a `Committer` a caller can replace. A writer can
-  track the number of live keys. With a fixed clock it writes the bytes of the TypeScript writer.
+  track the number of live keys. With a fixed clock it writes the bytes of the TypeScript writer. Shared fixtures
+  in `sdk/ts/test/fixtures/rust` are indexes the Rust writer wrote (two continue TypeScript fixtures), which the
+  TypeScript SDK reads in `test/rust-fixtures.test.ts`.
 
 ## 0.2.14 (2026-12-14)
 

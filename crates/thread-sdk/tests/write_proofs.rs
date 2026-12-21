@@ -1,0 +1,874 @@
+//! The write path under the conditions of a store that only creates: races, the live count, and indexes that one
+//! SDK starts and the other continues.
+//!
+//! Every write here goes through [`Strict`], a store that fails any put to an existing key except the two
+//! conditional control puts (the create-only put of a manifest and the compare-and-swap of `idx/current.json`).
+//!
+//! The Rust-written fixtures (`sdk/ts/test/fixtures/rust/<name>/` and `<name>.json`) are indexes this crate wrote,
+//! some on top of an index the TypeScript SDK wrote, with the answers this crate gives. `sdk/ts/test/
+//! rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. This test checks that the writer still
+//! writes the same objects and that the answers hold. To write them again: `THREAD_WRITE_FIXTURES=1 cargo test -p
+//! thread-sdk --test write_proofs`.
+
+mod common;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use serde_json::Value;
+use thread_sdk::{
+    block_on, create_generation, create_lexical_generation, BlobStore, BoxFuture, ByteRange,
+    ChunkOptions, Commit, CommitOutcome, Committer, CreateGenerationOptions, CreateLexicalOptions,
+    Index, JsonValue, LexSearchOptions, MemoryBlobStore, ObjectHead, OpenOptions, PutOptions,
+    StoreCommitter, StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
+};
+
+// ---- a store that only creates ----
+
+/// Fails every put to an existing key, except a create-only put of anything (which the store refuses with
+/// `Ok(None)`) and a compare-and-swap of `idx/current.json`. Deletes fail.
+#[derive(Clone)]
+struct Strict(MemoryBlobStore);
+
+impl BlobStore for Strict {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u8>>>> {
+        self.0.get(key, range)
+    }
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        self.0.head(key)
+    }
+    fn list<'a>(&'a self, prefix: &'a str) -> Option<BoxFuture<'a, StoreResult<Vec<String>>>> {
+        self.0.list(prefix)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        let exists = self.0.keys().iter().any(|k| k == key);
+        let control = opts.if_match.is_some() && key == "idx/current.json";
+        if opts.if_match.is_some() && !control {
+            return Box::pin(
+                async move { Err(StoreError::Io(format!("compare-and-swap of {key}"))) },
+            );
+        }
+        if exists && !opts.if_absent && !control {
+            return Box::pin(async move { Err(StoreError::Io(format!("overwrite of {key}"))) });
+        }
+        self.0.put(key, data, opts)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move { Err(StoreError::Io(format!("delete of {key}"))) })
+    }
+}
+
+fn strict() -> (MemoryBlobStore, Arc<Strict>) {
+    let mem = MemoryBlobStore::new();
+    (mem.clone(), Arc::new(Strict(mem)))
+}
+
+/// A fixed clock and a counting nonce: the same calls write the same bytes.
+fn fixed_options() -> WriterOptions {
+    let n = Arc::new(AtomicU64::new(0));
+    WriterOptions {
+        clock: Some(Arc::new(|| "2026-01-01T00:00:00.000Z".to_string())),
+        nonce: Some(Arc::new(move || {
+            format!("{:08x}", n.fetch_add(1, Ordering::Relaxed))
+        })),
+        ..WriterOptions::default()
+    }
+}
+
+/// Runs `before` once, just before the first commit it sees, then commits on the store.
+struct Racing {
+    before: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Racing {
+    fn new(f: impl FnOnce() + Send + 'static) -> Arc<Racing> {
+        Arc::new(Racing {
+            before: Mutex::new(Some(Box::new(f))),
+        })
+    }
+}
+
+impl Committer for Racing {
+    fn commit<'a>(
+        &'a self,
+        store: &'a dyn BlobStore,
+        commit: &'a Commit,
+    ) -> BoxFuture<'a, thread_sdk::Result<CommitOutcome>> {
+        let f = self.before.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+        StoreCommitter.commit(store, commit)
+    }
+}
+
+fn json(s: &str) -> JsonValue {
+    JsonValue::parse(s).unwrap()
+}
+
+fn lexical_gen(store: &Strict, gen: &str) {
+    block_on(create_lexical_generation(
+        store,
+        &CreateLexicalOptions {
+            gen: gen.into(),
+            lex: json(r#"{"text":true}"#),
+            ..CreateLexicalOptions::default()
+        },
+        &fixed_options(),
+    ))
+    .unwrap();
+}
+
+fn keyed(keys: &[&str], texts: &[&str]) -> UpsertInput {
+    UpsertInput {
+        keys: Some(keys.iter().map(|k| k.to_string()).collect()),
+        texts: Some(texts.iter().map(|t| Some(t.to_string())).collect()),
+        ..UpsertInput::default()
+    }
+}
+
+fn open(store: Arc<Strict>) -> Index {
+    block_on(Index::open(store, OpenOptions::default())).unwrap()
+}
+
+fn resolves(ix: &Index, keys: &[&str]) -> Vec<Option<u32>> {
+    let ks: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    let found = block_on(ix.resolve_keys(&ks)).unwrap();
+    ks.iter().map(|k| found.get(k).copied()).collect()
+}
+
+fn exact_count(store: Arc<Strict>, gen: &str) -> u64 {
+    // A writer that does not track counts the keys of the head.
+    block_on(Writer::new(store, gen, WriterOptions::default()).live_count())
+        .unwrap()
+        .count
+}
+
+// ---- races ----
+
+/// Writer A builds a revision; writer B commits first. A's create-only manifest put fails, A builds again on B's
+/// revision (its new keys get new ids) and commits. Nothing of either write is lost.
+#[test]
+fn a_commit_that_loses_the_race_is_built_again_and_loses_nothing() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let b_store = store.clone();
+    let racing = Racing::new(move || {
+        let b = Writer::new(b_store, "g", fixed_options());
+        let r = block_on(b.upsert(keyed(&["b/1", "b/2"], &["bravo one", "bravo two"]))).unwrap();
+        assert_eq!(r.rev, 1);
+    });
+    let a = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    a.track_live_count(None);
+    let r = block_on(a.upsert(keyed(
+        &["a/1", "a/2", "a/3"],
+        &["alpha one", "alpha two", "alpha three"],
+    )))
+    .unwrap();
+    assert_eq!((r.conflicts, r.parent_rev, r.rev), (1, 1, 2), "{r:?}");
+    assert_eq!(r.live_count, Some(5));
+    let ix = open(store.clone());
+    let ids = resolves(&ix, &["a/1", "a/2", "a/3", "b/1", "b/2"]);
+    assert!(ids.iter().all(Option::is_some), "{ids:?}");
+    let distinct: HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), 5, "every key keeps its own id: {ids:?}");
+    let hits =
+        block_on(ix.lexical_search("alpha bravo", 10, &LexSearchOptions::default())).unwrap();
+    assert_eq!(hits.hits.len(), 5);
+    assert_eq!(exact_count(store, "g"), 5);
+}
+
+/// A segment compaction builds its merged segment at the head; a delete commits before the compaction does. The
+/// compaction loses the race and builds again: the merged segment must leave out the deleted document, which the
+/// delete's tombstone set no longer hides once the merged segment is newer than it.
+#[test]
+fn a_compaction_that_races_a_delete_keeps_the_delete() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    for i in 0..3 {
+        let k = format!("n/{i}");
+        block_on(w.upsert(keyed(
+            &[k.as_str()],
+            &[format!("note number {i} galaxy").as_str()],
+        )))
+        .unwrap();
+    }
+    let d_store = store.clone();
+    let racing = Racing::new(move || {
+        let d = Writer::new(d_store, "g", fixed_options());
+        let r = block_on(d.delete_keys(&["n/1".into()])).unwrap();
+        assert_eq!(r.count, 1);
+    });
+    let c = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let r = block_on(c.compact_segments(None)).unwrap();
+    assert_eq!((r.merged, r.conflicts), (3, 1), "{r:?}");
+    let ix = open(store.clone());
+    assert_eq!(ix.manifest().segments.len(), 1);
+    assert_eq!(
+        resolves(&ix, &["n/0", "n/1", "n/2"]),
+        [Some(0), None, Some(2)]
+    );
+    let hits = block_on(ix.lexical_search("galaxy", 10, &LexSearchOptions::default())).unwrap();
+    let ids: Vec<u32> = hits.hits.iter().map(|h| h.id).collect();
+    assert!(!ids.contains(&1), "the deleted document is back: {ids:?}");
+    assert_eq!(ids.len(), 2);
+}
+
+// ---- the live count ----
+
+/// The tracked count equals an exact count after every kind of write.
+#[test]
+fn the_tracked_live_count_stays_exact() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    w.track_live_count(None);
+    let check = |what: &str, got: Option<u64>| {
+        let want = exact_count(store.clone(), "g");
+        assert_eq!(got, Some(want), "{what}");
+    };
+    let r = block_on(w.upsert(keyed(&["a", "b", "c"], &["one", "two", "three"]))).unwrap();
+    check("new keys", r.live_count);
+    let r = block_on(w.upsert(keyed(&["b", "d"], &["two again", "four"]))).unwrap();
+    check("a known key and a new one", r.live_count);
+    let long = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10";
+    let chunked = |text: &str| UpsertInput {
+        chunk: Some(ChunkOptions {
+            words: 3,
+            overlap: 0,
+        }),
+        ..keyed(&["doc"], &[text])
+    };
+    let r = block_on(w.upsert(chunked(long))).unwrap();
+    check("four chunks", r.live_count);
+    let r = block_on(w.upsert(chunked("w1 w2 w3 w4"))).unwrap();
+    assert_eq!(r.chunks.unwrap().stale, 2);
+    check("two chunks, two stale", r.live_count);
+    let r = block_on(w.delete_keys(&["a".into(), "nope".into()])).unwrap();
+    check("delete by key", r.live_count);
+    let ix = open(store.clone());
+    let id_c = resolves(&ix, &["c"])[0].unwrap();
+    let r = block_on(w.delete_ids(&[id_c, 9999])).unwrap();
+    check("delete by id", r.live_count);
+    let id_b = resolves(&ix, &["b"])[0].unwrap();
+    let r = block_on(w.upsert(UpsertInput {
+        ids: Some(vec![id_b, 500]),
+        keys: Some(vec!["b2".into(), "e".into()]),
+        texts: Some(vec![Some("b renamed".into()), Some("five".into())]),
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    check("ids with new keys (the old key of b goes)", r.live_count);
+    let r = block_on(w.upsert(UpsertInput {
+        scope: UpsertScope::Lexical,
+        ..keyed(&["d"], &["four, lexical only"])
+    }))
+    .unwrap();
+    check("a lexical-scoped upsert", r.live_count);
+    let r = block_on(w.compact_segments(None)).unwrap();
+    check("a compaction", r.live_count);
+    // A writer seeded with a stale count recounts; one seeded with the head's count trusts it.
+    let head = block_on(w.live_count()).unwrap();
+    let w2 = Writer::new(store.clone(), "g", fixed_options());
+    w2.track_live_count(Some(thread_sdk::LiveCount {
+        rev: head.rev - 1,
+        ..head.clone()
+    }));
+    let r = block_on(w2.upsert(keyed(&["f"], &["six"]))).unwrap();
+    check("a stale seed", r.live_count);
+}
+
+/// A committer receives the count with the commit.
+#[test]
+fn the_committer_receives_the_live_count() {
+    struct Recording(Mutex<Vec<(u64, Option<u64>)>>);
+    impl Committer for Recording {
+        fn commit<'a>(
+            &'a self,
+            store: &'a dyn BlobStore,
+            c: &'a Commit,
+        ) -> BoxFuture<'a, thread_sdk::Result<CommitOutcome>> {
+            self.0.lock().unwrap().push((c.rev, c.live_count));
+            StoreCommitter.commit(store, c)
+        }
+    }
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let rec = Arc::new(Recording(Mutex::new(Vec::new())));
+    let w = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(rec.clone()),
+            ..fixed_options()
+        },
+    );
+    w.track_live_count(Some(thread_sdk::LiveCount {
+        gen: "g".into(),
+        rev: 0,
+        count: 0,
+    }));
+    block_on(w.upsert(keyed(&["a", "b"], &["one", "two"]))).unwrap();
+    block_on(w.delete_keys(&["a".into()])).unwrap();
+    assert_eq!(*rec.0.lock().unwrap(), [(1, Some(2)), (2, Some(1))]);
+}
+
+// ---- fixtures for the TypeScript SDK ----
+
+fn rust_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/ts/test/fixtures/rust")
+}
+
+fn write_mode() -> bool {
+    std::env::var("THREAD_WRITE_FIXTURES").as_deref() == Ok("1")
+}
+
+const WORDS: [&str; 8] = [
+    "orbit", "comet", "galaxy", "budget", "review", "deploy", "nebula", "quasar",
+];
+
+fn text(i: usize) -> String {
+    format!(
+        "{} {} {} item{}",
+        WORDS[i % 8],
+        WORDS[(i * 3 + 1) % 8],
+        WORDS[(i * 5 + 2) % 8],
+        i % 7
+    )
+}
+
+/// Copies a fixture directory of the TypeScript SDK into a strict memory store.
+fn from_dir(dir: &Path) -> (MemoryBlobStore, Arc<Strict>) {
+    let mem = to_memory(dir, "");
+    (mem.clone(), Arc::new(Strict(mem)))
+}
+
+/// A deterministic unit vector.
+fn vector(i: usize, dim: usize) -> Vec<f32> {
+    (0..dim)
+        .map(|d| {
+            (((i * 31 + d * 17) % 23) as f32 - 11.0) / 7.0 + if d == i % dim { 2.0 } else { 0.0 }
+        })
+        .collect()
+}
+
+/// `lexical-continued`: the TypeScript `lexical` fixture, then Rust writes: new notes, a re-put, a chunked document,
+/// deletes by key and by id, and a segment compaction of everything.
+fn continue_lexical() -> (MemoryBlobStore, Vec<Value>) {
+    let (mem, store) = from_dir(&root().join("lexical"));
+    let w = Writer::new(store.clone(), "lx", fixed_options());
+    let langs = ["en", "fr", "de"];
+    let put = |ns: Vec<usize>| {
+        block_on(
+            w.upsert(UpsertInput {
+                keys: Some(ns.iter().map(|i| format!("notes/{i:03}.md")).collect()),
+                texts: Some(ns.iter().map(|&i| Some(text(i))).collect()),
+                metas: Some(
+                    ns.iter()
+                        .map(|i| Some(format!("{{\"title\":\"Rust note {i}\"}}")))
+                        .collect(),
+                ),
+                attrs: Some(
+                    ns.iter()
+                        .map(|i| {
+                            json(&format!(
+                                "{{\"lang\":\"{}\",\"year\":{}}}",
+                                langs[i % 3],
+                                2010 + i % 9
+                            ))
+                        })
+                        .collect(),
+                ),
+                ..UpsertInput::default()
+            }),
+        )
+        .unwrap();
+    };
+    put((70..90).collect());
+    put(vec![0, 1, 75]);
+    block_on(w.upsert(UpsertInput {
+        keys: Some(vec!["guide.md".into()]),
+        texts: Some(vec![Some((0..40).map(text).collect::<Vec<_>>().join(". "))]),
+        metas: Some(vec![Some("Guide".into())]),
+        chunk: Some(ChunkOptions {
+            words: 25,
+            overlap: 5,
+        }),
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.delete_keys(&[
+        "notes/002.md".into(),
+        "notes/080.md".into(),
+        "handbook.md#1".into(),
+    ]))
+    .unwrap();
+    let ix = open(store.clone());
+    let id = resolves(&ix, &["notes/071.md"])[0].unwrap();
+    block_on(w.delete_ids(&[id])).unwrap();
+    let c = block_on(w.compact_segments(None)).unwrap();
+    assert!(c.merged > 1);
+    put(vec![90, 91]);
+    let mut reqs = reqs_json(&root().join("lexical.json"));
+    for t in [
+        "galaxy budget",
+        "nebula quasar",
+        "orbit",
+        "comet review item3",
+        "deploy",
+    ] {
+        reqs.push(serde_json::json!({"kind": "lexical", "text": t, "topK": 10}));
+        reqs.push(serde_json::json!({"kind": "search", "text": t, "topK": 5, "docs": "text"}));
+    }
+    reqs.push(serde_json::json!({"kind": "get", "keys": ["notes/000.md", "notes/001.md", "notes/002.md", "notes/071.md", "notes/075.md", "notes/080.md", "notes/091.md", "guide.md#0", "guide.md#3", "handbook.md#1"], "text": true}));
+    reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "notes/0", "limit": 40, "after": "notes/060.md"}));
+    reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "guide.md#", "limit": 100}));
+    reqs.push(serde_json::json!({"kind": "lexical", "text": "budget", "topK": 8, "filter": {"lang": "fr", "year": {"$gte": 2012}}}));
+    (mem, reqs)
+}
+
+/// `sq4-continued`: the TypeScript `sq4` fixture (dense, compacted and split by the TypeScript SDK), then Rust
+/// writes: keyed upserts with vectors and payloads (delta segments), a document without a vector, a dense-scoped
+/// and a lexical-scoped upsert, deletes, and a segment compaction.
+fn continue_sq4() -> (MemoryBlobStore, Vec<Value>) {
+    const DIM: usize = 8;
+    let (mem, store) = from_dir(&root().join("sq4"));
+    let w = Writer::new(store.clone(), "sq", fixed_options());
+    let put = |a: usize, b: usize| {
+        block_on(
+            w.upsert(UpsertInput {
+                keys: Some((a..b).map(|i| format!("r/{i}")).collect()),
+                vectors: Some(
+                    (a..b)
+                        .map(|i| {
+                            if i % 9 == 4 {
+                                None
+                            } else {
+                                Some(vector(i, DIM))
+                            }
+                        })
+                        .collect(),
+                ),
+                texts: Some((a..b).map(|i| Some(text(i))).collect()),
+                metas: Some((a..b).map(|i| Some(format!("rust {i}"))).collect()),
+                attrs: Some(
+                    (a..b)
+                        .map(|i| json(&format!("{{\"tag\":{}}}", i % 16)))
+                        .collect(),
+                ),
+                payloads: Some(
+                    (a..b)
+                        .map(|i| {
+                            if i % 9 == 4 {
+                                Vec::new()
+                            } else {
+                                format!("rp{i}").into_bytes()
+                            }
+                        })
+                        .collect(),
+                ),
+                ..UpsertInput::default()
+            }),
+        )
+        .unwrap();
+    };
+    put(0, 25);
+    put(25, 40);
+    block_on(w.upsert(UpsertInput {
+        keys: Some(vec!["r/3".into(), "v/10".into()]),
+        vectors: Some(vec![Some(vector(100, DIM)), Some(vector(101, DIM))]),
+        scope: UpsertScope::Dense,
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.upsert(UpsertInput {
+        keys: Some(vec!["r/5".into(), "v/11".into()]),
+        texts: Some(vec![
+            Some("renamed by rust nebula".into()),
+            Some("renamed eleven nebula".into()),
+        ]),
+        metas: Some(vec![Some("r5b".into()), Some("v11b".into())]),
+        scope: UpsertScope::Lexical,
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.delete_keys(&["r/7".into(), "v/12".into()])).unwrap();
+    block_on(w.compact_segments(Some(6000))).unwrap();
+    put(40, 46);
+    let mut reqs = reqs_json(&root().join("sq4.json"));
+    for i in [0usize, 3, 4, 5, 7, 13, 30, 45, 100] {
+        reqs.push(serde_json::json!({"kind": "query", "vector": vector(i, DIM), "topK": 5, "nprobe": 3, "payload": true}));
+    }
+    reqs.push(serde_json::json!({"kind": "search", "text": "nebula", "vector": vector(5, DIM), "topK": 6, "docs": "text"}));
+    reqs.push(serde_json::json!({"kind": "lexical", "text": "renamed nebula", "topK": 6}));
+    reqs.push(serde_json::json!({"kind": "get", "keys": ["r/3", "r/4", "r/5", "r/7", "r/45", "v/10", "v/11", "v/12"], "text": false}));
+    reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "r/", "limit": 50}));
+    (mem, reqs)
+}
+
+/// `dense-rust`: a dense generation the Rust writer creates, with three cells from given means, an attribute schema
+/// and a payload per vector, grown by upserts (deltas), a delete and a segment compaction.
+fn dense_rust() -> (MemoryBlobStore, Vec<Value>) {
+    const DIM: usize = 6;
+    let (mem, store) = strict();
+    let means: Vec<f32> = (0..3).flat_map(|c| unit(&vector(c * 2, DIM))).collect();
+    block_on(create_generation(
+        store.as_ref(),
+        &CreateGenerationOptions {
+            gen: "dr".into(),
+            dim: Some(DIM as u32),
+            means: Some(means),
+            attrs: Some(json(
+                r#"{"kind":{"values":["note","mail"]},"prio":{"bits":3}}"#,
+            )),
+            lex: Some(json(r#"{"text":true}"#)),
+            defaults: Some(json(r#"{"nprobe":2}"#)),
+            ..CreateGenerationOptions::default()
+        },
+        &fixed_options(),
+    ))
+    .unwrap();
+    let w = Writer::new(store.clone(), "dr", fixed_options());
+    let put = |a: usize, b: usize| {
+        block_on(
+            w.upsert(UpsertInput {
+                keys: Some((a..b).map(|i| format!("d/{i:02}")).collect()),
+                vectors: Some((a..b).map(|i| Some(vector(i, DIM))).collect()),
+                texts: Some((a..b).map(|i| Some(text(i))).collect()),
+                attrs: Some(
+                    (a..b)
+                        .map(|i| {
+                            json(&format!(
+                                "{{\"kind\":\"{}\",\"prio\":{}}}",
+                                ["note", "mail"][i % 2],
+                                i % 8
+                            ))
+                        })
+                        .collect(),
+                ),
+                payloads: Some(
+                    (a..b)
+                        .map(|i| format!("payload {i}").into_bytes())
+                        .collect(),
+                ),
+                ..UpsertInput::default()
+            }),
+        )
+        .unwrap();
+    };
+    put(0, 20);
+    put(20, 30);
+    put(5, 8);
+    block_on(w.delete_keys(&["d/09".into(), "d/21".into()])).unwrap();
+    block_on(w.compact_segments(None)).unwrap();
+    put(30, 34);
+    let mut reqs = Vec::new();
+    for i in [0usize, 5, 9, 12, 21, 33] {
+        reqs.push(serde_json::json!({"kind": "query", "vector": vector(i, DIM), "topK": 6, "nprobe": 3, "payload": true}));
+        reqs.push(serde_json::json!({"kind": "query", "vector": vector(i, DIM), "topK": 4, "nprobe": 1, "filter": {"kind": "mail"}}));
+    }
+    for t in ["galaxy", "budget review", "orbit item2"] {
+        reqs.push(serde_json::json!({"kind": "lexical", "text": t, "topK": 6}));
+        reqs.push(serde_json::json!({"kind": "search", "text": t, "vector": vector(3, DIM), "topK": 5, "docs": true}));
+    }
+    reqs.push(serde_json::json!({"kind": "search", "text": "comet", "vector": vector(14, DIM), "topK": 5, "filter": {"prio": {"$gte": 4}}, "docs": "text"}));
+    reqs.push(serde_json::json!({"kind": "get", "keys": ["d/00", "d/05", "d/09", "d/21", "d/33", "d/99"], "text": true}));
+    reqs.push(serde_json::json!({"kind": "listKeys", "prefix": "d/", "limit": 40}));
+    (mem, reqs)
+}
+
+fn unit(v: &[f32]) -> Vec<f32> {
+    let n = v
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum::<f64>()
+        .sqrt();
+    v.iter().map(|x| (f64::from(*x) / n) as f32).collect()
+}
+
+fn reqs_json(path: &Path) -> Vec<Value> {
+    let fx: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    fx["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["req"].clone())
+        .collect()
+}
+
+fn objects(mem: &MemoryBlobStore) -> BTreeMap<String, Vec<u8>> {
+    mem.keys()
+        .into_iter()
+        .map(|k| {
+            let b = block_on(mem.get(&k, None)).unwrap().unwrap();
+            (k, b)
+        })
+        .collect()
+}
+
+fn dir_objects(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mem = to_memory(dir, "");
+    objects(&mem)
+}
+
+type Build = fn() -> (MemoryBlobStore, Vec<Value>);
+
+#[test]
+fn rust_written_fixtures_are_what_the_writer_writes() {
+    // A continued fixture holds only the objects the Rust writer added (and `idx/current.json`); the TypeScript
+    // fixture it continues holds the others.
+    let builds: [(&str, Option<&str>, Build); 3] = [
+        ("lexical-continued", Some("lexical"), continue_lexical),
+        ("sq4-continued", Some("sq4"), continue_sq4),
+        ("dense-rust", None, dense_rust),
+    ];
+    let mut failures = Vec::new();
+    let mut total = 0;
+    for (name, base, build) in builds {
+        let (mem, reqs) = build();
+        let base_objects = base
+            .map(|b| dir_objects(&root().join(b)))
+            .unwrap_or_default();
+        let got: BTreeMap<String, Vec<u8>> = objects(&mem)
+            .into_iter()
+            .filter(|(k, b)| base_objects.get(k) != Some(b))
+            .collect();
+        let dir = rust_root().join(name);
+        let ix = block_on(Index::open(Arc::new(mem.clone()), OpenOptions::default())).unwrap();
+        if write_mode() {
+            let _ = std::fs::remove_dir_all(&dir);
+            for (k, b) in &got {
+                let p = dir.join(k);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b).unwrap();
+            }
+            let reqs_ordered: Vec<JsonValue> = reqs
+                .iter()
+                .map(|r| JsonValue::parse(&r.to_string()).unwrap())
+                .collect();
+            let cases: Vec<Value> = reqs
+                .iter()
+                .zip(&reqs_ordered)
+                .map(|(r, ro)| serde_json::json!({"req": r, "want": answer(&ix, ro)}))
+                .collect();
+            let fx =
+                serde_json::json!({"name": name, "gen": ix.gen(), "rev": ix.rev(), "cases": cases});
+            std::fs::write(
+                rust_root().join(format!("{name}.json")),
+                serde_json::to_string_pretty(&fx).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+        // The committed objects are what the writer writes now, and it replaced none of the base but the pointer.
+        for k in got.keys() {
+            assert!(
+                k == "idx/current.json" || !base_objects.contains_key(k),
+                "{name}: {k} replaced"
+            );
+        }
+        let want = dir_objects(&dir);
+        let differ: Vec<&String> = want
+            .keys()
+            .chain(got.keys())
+            .filter(|k| want.get(*k) != got.get(*k))
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "{name}: objects differ from the committed fixture: {differ:?}"
+        );
+        // And the committed answers are this crate's.
+        let text = std::fs::read_to_string(rust_root().join(format!("{name}.json"))).unwrap();
+        let fx: Value = serde_json::from_str(&text).unwrap();
+        let ordered = JsonValue::parse(&text).unwrap();
+        assert_eq!(
+            (fx["gen"].as_str().unwrap(), fx["rev"].as_u64().unwrap()),
+            (ix.gen(), ix.rev())
+        );
+        let merged = to_memory(&dir, "");
+        for (k, b) in &base_objects {
+            if !want.contains_key(k) {
+                merged.insert(k.clone(), b.clone());
+            }
+        }
+        let dix = block_on(Index::open(Arc::new(merged), OpenOptions::default())).unwrap();
+        total += check_cases(
+            name,
+            &dix,
+            &reqs_of(ordered.get("cases").unwrap()),
+            &wants_of(&fx["cases"]),
+            &mut failures,
+        );
+    }
+    eprintln!("rust fixtures: {total} requests, {} differ", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---- review cases ----
+
+/// The embedding block keeps only its known fields: credentials never reach the manifest or `idx/current.json`.
+#[test]
+fn an_embedding_block_drops_unknown_fields() {
+    let (mem, store) = strict();
+    let r = block_on(create_generation(
+        store.as_ref(),
+        &CreateGenerationOptions {
+            gen: "e".into(),
+            embedding: Some(json(
+                r#"{"provider":"openai","model":"m","dim":4,"apiKey":"secret","docPrefix":"d: "}"#,
+            )),
+            ..CreateGenerationOptions::default()
+        },
+        &fixed_options(),
+    ))
+    .unwrap();
+    assert_eq!(
+        r.manifest.get("embedding").unwrap().to_json(),
+        r#"{"provider":"openai","model":"m","dim":4,"docPrefix":"d: "}"#
+    );
+    for k in mem.keys() {
+        let b = block_on(mem.get(&k, None)).unwrap().unwrap();
+        assert!(!String::from_utf8_lossy(&b).contains("secret"), "{k}");
+    }
+}
+
+/// A generation's late creation step never moves `idx/current.json` back from a newer revision of it.
+#[test]
+fn a_late_creation_does_not_move_the_pointer_back() {
+    struct LateCreate(Arc<Strict>);
+    impl Committer for LateCreate {
+        fn commit<'a>(
+            &'a self,
+            store: &'a dyn BlobStore,
+            c: &'a Commit,
+        ) -> BoxFuture<'a, thread_sdk::Result<CommitOutcome>> {
+            Box::pin(async move {
+                // The manifest goes in; another writer commits rev 1 before the pointer moves.
+                store
+                    .put(&c.manifest_key, &c.manifest, PutOptions::if_absent())
+                    .await?;
+                let b = Writer::new(self.0.clone(), &c.gen, fixed_options());
+                b.upsert(keyed(&["k"], &["text"])).await?;
+                let mut rest = c.clone();
+                rest.manifest_key = format!("idx/{}/late.json", c.gen);
+                StoreCommitter.commit(store, &rest).await
+            })
+        }
+    }
+    let (_, store) = strict();
+    let r = block_on(create_lexical_generation(
+        store.as_ref(),
+        &CreateLexicalOptions {
+            gen: "g".into(),
+            ..CreateLexicalOptions::default()
+        },
+        &WriterOptions {
+            committer: Some(Arc::new(LateCreate(store.clone()))),
+            ..fixed_options()
+        },
+    ))
+    .unwrap();
+    assert!(!r.current_updated);
+    let ix = open(store.clone());
+    assert_eq!((ix.gen(), ix.rev()), ("g", 1));
+    assert_eq!(resolves(&ix, &["k"]), [Some(0)]);
+}
+
+/// A first-layout format-1 generation (no `files`, no slabs table) stays readable after a write.
+#[test]
+fn a_write_keeps_the_first_layout_of_a_format_1_generation() {
+    use thread_core::slab::SlabWriter;
+    let (mem, store) = strict();
+    let dim = 4;
+    let mean = [0.5f32; 4];
+    let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    mem.insert(
+        "idx/old/manifest.json",
+        r#"{"gen":"old","k1":1,"k2":1,"dim":4,"m":1,"vectors":0,"format":1}"#,
+    );
+    mem.insert("idx/old/coarse.f32", f32s(&mean));
+    mem.insert("idx/old/fine.f32", f32s(&mean));
+    mem.insert(
+        "idx/old/slab/00000",
+        SlabWriter::new(1, dim, 0, &mean).unwrap().finish(),
+    );
+    mem.insert("idx/current.json", r#"{"gen":"old"}"#);
+    open(store.clone());
+    let w = Writer::new(store.clone(), "old", fixed_options());
+    block_on(w.delete_ids(&[1])).unwrap();
+    let m = block_on(mem.get("idx/old/manifest.1.json", None))
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&m).contains("\"files\""));
+    let ix = open(store);
+    assert_eq!(ix.rev(), 1);
+}
+
+/// A segment built under one tokenizer is built again when another writer changes the tokenizer first.
+#[test]
+fn an_upsert_rebuilds_its_segment_when_the_tokenizer_changed() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let c_store = store.clone();
+    let racing = Racing::new(move || {
+        let c = Writer::new(c_store, "g", fixed_options());
+        block_on(c.configure_lexical(&json(r#"{"text":true,"tokenizer":{"stopwords":null}}"#)))
+            .unwrap();
+    });
+    let w = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let r = block_on(w.upsert(keyed(&["a"], &["the cat"]))).unwrap();
+    assert_eq!(r.conflicts, 1);
+    let ix = open(store);
+    let hits = block_on(ix.lexical_search("the", 5, &LexSearchOptions::default())).unwrap();
+    assert_eq!(
+        hits.hits.len(),
+        1,
+        "\"the\" is a token under the new tokenizer"
+    );
+}
+
+/// A tombstone object that is not a list of u32 ids stops a compaction.
+#[test]
+fn a_compaction_refuses_a_truncated_tombstone_set() {
+    let (mem, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    block_on(w.upsert(keyed(&["a", "b"], &["one", "two"]))).unwrap();
+    let d = block_on(w.delete_keys(&["a".into()])).unwrap();
+    mem.insert(d.key.clone(), vec![0u8; 3]);
+    let e = block_on(w.compact_segments(None)).unwrap_err();
+    assert!(e.message.contains("not a list of u32 ids"), "{e}");
+}

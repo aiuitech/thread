@@ -141,7 +141,8 @@ impl JsonValue {
     }
 
     /// The value as `JSON.parse` gives it: in each object, a repeated key keeps the place of its first occurrence
-    /// and the value of its last.
+    /// and the value of its last, and keys that are array indexes (`"0"`, `"17"`) come first, in numeric order, as
+    /// JavaScript enumerates them.
     pub fn normalized(self) -> JsonValue {
         match self {
             JsonValue::Array(a) => {
@@ -156,6 +157,8 @@ impl JsonValue {
                         None => out.push((k, v)),
                     }
                 }
+                // A stable sort: the indexes first by value, the other keys in their order.
+                out.sort_by_key(|(k, _)| array_index(k).map_or((1, 0), |i| (0, i)));
                 JsonValue::Object(out)
             }
             v => v,
@@ -230,6 +233,12 @@ impl From<&str> for JsonValue {
     fn from(s: &str) -> JsonValue {
         JsonValue::String(s.to_string())
     }
+}
+
+/// The value of a key that is an array index: the canonical decimal of an integer below 2^32 - 1.
+fn array_index(k: &str) -> Option<u32> {
+    let i: u32 = k.parse().ok()?;
+    (i != u32::MAX && i.to_string() == k).then_some(i)
 }
 
 /// A number as JavaScript's `Number.prototype.toString` prints it (ECMA-262 Number::toString): the shortest digits
@@ -413,5 +422,13 @@ mod tests {
             .unwrap()
             .normalized();
         assert_eq!(dup.to_json(), r#"{"a":3,"b":2}"#);
+        // JSON.stringify(JSON.parse(..)) puts array indexes first, in numeric order.
+        let ix = JsonValue::parse(r#"{"z":1,"2":2,"1":3,"01":4,"4294967295":5,"10":6}"#)
+            .unwrap()
+            .normalized();
+        assert_eq!(
+            ix.to_json(),
+            r#"{"1":3,"2":2,"10":6,"z":1,"01":4,"4294967295":5}"#
+        );
     }
 }
