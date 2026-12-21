@@ -2463,8 +2463,9 @@ impl Writer {
                     );
                 }
                 let read: u64 = parts.iter().map(|p| p.len() as u64).sum();
+                // Every set is read and checked (the new revision lists them all); the merge applies `applied`.
                 let mut tsets = Vec::with_capacity(applied.len());
-                for t in &applied {
+                for t in &sets {
                     let k = seg_key(t);
                     let b = store
                         .get(&k, None)
@@ -2475,6 +2476,9 @@ impl Writer {
                             "{k}: {} bytes is not a list of u32 ids",
                             b.len()
                         )));
+                    }
+                    if f(t, "rev") > added_rev {
+                        continue;
                     }
                     let scope = match t.get("scope").and_then(JsonValue::as_str) {
                         Some("dense") => TombScope::Dense,

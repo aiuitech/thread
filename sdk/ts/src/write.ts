@@ -872,7 +872,9 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 				}),
 			);
 			readBytes = parts.reduce((a, b) => a + b.byteLength, 0);
-			const tombSets = await Promise.all(applied.map(async (t) => ({ rev: t.rev, ids: new Uint32Array((await store.get(t.key))!.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) })));
+			// Every set is read (the new revision lists them all, so a broken one fails here); the merge applies `applied`.
+			const allSets = await Promise.all(sets.map(async (t) => ({ rev: t.rev, ids: new Uint32Array((await store.get(t.key))!.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) })));
+			const tombSets = allSets.filter((t) => t.rev <= addedRev);
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
 			const concat = new Uint8Array(readBytes);
 			let o = 0;

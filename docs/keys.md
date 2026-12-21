@@ -159,7 +159,9 @@ segment a page is one contiguous range read (`ceil((limit + 1) / bucketKeys) + 1
 
 `deleteKeys` resolves the keys through the head revision and writes one tombstone set for the ids found (nothing
 when none was). `compactSegments` merges the `keys` sections like the `docs` sections: inputs oldest first, the
-newest copy of a key wins, entries whose id a tombstone set hides are dropped; the base carries `keys: true`. GC,
+newest copy of a key wins, entries whose id a tombstone set hides are dropped; the base carries `keys: true`. A
+bounded merge (`maxInputBytes`) drops only the entries that the sets up to its `addedRev` hide: it keeps those that a
+newer set hides, and readers apply that set to them. GC,
 snapshots and packs treat segments as opaque objects, so keys travel with them, and the interop test checks that
 an index keyed from one SDK resolves identically from the other.
 

@@ -1099,4 +1099,14 @@ fn a_compaction_refuses_a_truncated_tombstone_set() {
     mem.insert(d.key.clone(), vec![0u8; 3]);
     let e = block_on(w.compact_segments(None)).unwrap_err();
     assert!(e.message.contains("not a list of u32 ids"), "{e}");
+    // A bounded merge does not apply a set newer than its run, but the revision lists it: it is checked too.
+    let (mem, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    block_on(w.upsert(keyed(&["a"], &["one"]))).unwrap();
+    block_on(w.upsert(keyed(&["b"], &["two"]))).unwrap();
+    let d = block_on(w.delete_keys(&["a".into()])).unwrap();
+    mem.insert(d.key.clone(), vec![0u8; 3]);
+    let e = block_on(w.compact_segments(Some(1 << 20))).unwrap_err();
+    assert!(e.message.contains("not a list of u32 ids"), "{e}");
 }

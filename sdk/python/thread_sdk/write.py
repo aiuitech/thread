@@ -970,12 +970,16 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
                     raise ThreadError(f"missing segment {s['key']}", 404)
                 parts.append(p)
             st["read_bytes"] = sum(len(p) for p in parts)
+            # Every set is read (the new revision lists them all, so a broken one fails here); the merge applies
+            # `applied`.
             tomb_sets = []
-            for t in applied:
+            for t in sets:
                 tb = store.get(t["key"])
                 if tb is None:
                     raise ThreadError(f"missing {t['key']}", 404)
-                tomb_sets.append((t["rev"], u32_array(tb, t["key"])))
+                ids = u32_array(tb, t["key"])
+                if t["rev"] <= added:
+                    tomb_sets.append((t["rev"], ids))
             tomb = build_tomb_state(tomb_sets, [t.get("scope") for t in applied]) if tomb_sets else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
             out = _native.merge_segments(parts, tombs, dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths,
