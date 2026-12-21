@@ -113,11 +113,12 @@ same number of requests as the TypeScript SDK, or fewer:
 | `hybrid` (PQ, text, deltas, keys) | 17 | 4 | 9 |
 | `lexical` (text only) | 8 | 6 | — |
 | `sq4` (4-bit scan, scoped deletes) | 10 | 5 | 6 |
+| `unikeys` (keys beyond U+FFFF) | 3 | 2 | — |
 
 ## How the results are checked
 
-`sdk/ts/test/read-fixtures.test.ts` builds three small indexes with the TypeScript SDK and records its answers to
-144 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
+`sdk/ts/test/read-fixtures.test.ts` builds four small indexes with the TypeScript SDK and records its answers to
+147 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
 listings, compiled filters, and the same requests on an older revision. `crates/thread-sdk/tests/parity.rs` asks
 the same requests and compares.
 
@@ -130,6 +131,13 @@ To write the fixtures again after a change to the format or the SDK:
 ```sh
 cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 ```
+
+## Differences from the TypeScript SDK
+
+- `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
+  cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
+  beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
+- `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query.
 
 ## Not yet in the Rust SDK
 

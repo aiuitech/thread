@@ -380,7 +380,25 @@ async function buildSq4(store: BlobStore): Promise<Built> {
 	return { gen: "sq", rev, cases, pinned: [], keyword: { text: "galaxy budget", topK: 10 }, dense: { vector: row(v, DIM, 42), topK: 10 } };
 }
 
-const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4 };
+/**
+ * `unikeys`: keys whose UTF-8 order and UTF-16 order differ (U+FF3A sorts before U+1F600 in UTF-8, after it in
+ * UTF-16), in separate segments. The cases do not list across them: the two orders give different pages there.
+ */
+async function buildUnikeys(store: BlobStore): Promise<Built> {
+	await createLexicalGeneration({ store, gen: "uk", lex: { text: true, bucketKeys: 2 } });
+	const index = await thread.open({ store, cache: false, refreshInterval: 0 });
+	await index.upsert({ keys: ["k/a", "k/\uFF3A", "k/b"], texts: ["alpha wide", "zulu wide", "bravo"] });
+	await index.upsert({ keys: ["k/\u{1F600}", "k/c", "k/\u00E9"], texts: ["smile wide", "charlie", "accent"] });
+	const cases: Req[] = [];
+	cases.push({ kind: "get", keys: ["k/a", "k/\uFF3A", "k/\u{1F600}", "k/\u00E9", "k/none"], text: true });
+	cases.push({ kind: "lexical", text: "wide", topK: 5 });
+	cases.push({ kind: "listKeys", prefix: "k/", limit: 2 });
+	const rev = index.rev;
+	index.close();
+	return { gen: "uk", rev, cases, pinned: [], keyword: { text: "wide", topK: 5 }, dense: null };
+}
+
+const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys };
 
 async function writeFixture(name: string): Promise<void> {
 	const dir = fixtureDir(name);

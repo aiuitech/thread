@@ -542,3 +542,157 @@ fn refresh_moves_to_the_head_and_answers_as_a_fresh_open() {
     assert!(block_on(pinned.refresh()).unwrap().is_none());
     eprintln!("refresh: {reads} store requests");
 }
+
+/// Paging through the keys one or two at a time gives the keys of one large page, each once, in UTF-8 byte order
+/// (the order of the core's key sections and of the `after` cursor). `unikeys` has keys whose UTF-16 order differs.
+#[test]
+fn key_pages_cover_every_key_once() {
+    for name in fixtures() {
+        let ix = block_on(Index::open(
+            Arc::new(DirBlobStore::new(root().join(&name))),
+            OpenOptions::default(),
+        ))
+        .unwrap();
+        let all = block_on(ix.list_keys(&ListKeysOptions {
+            limit: Some(10_000),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(!all.more);
+        let keys: Vec<&String> = all.entries.iter().map(|e| &e.0).collect();
+        assert!(
+            keys.windows(2).all(|w| w[0] < w[1]),
+            "{name}: not in byte order: {keys:?}"
+        );
+        for limit in [1, 2] {
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let p = block_on(ix.list_keys(&ListKeysOptions {
+                    after: after.clone(),
+                    limit: Some(limit),
+                    ..Default::default()
+                }))
+                .unwrap();
+                paged.extend(p.entries);
+                if !p.more {
+                    break;
+                }
+                after = p.next;
+            }
+            assert_eq!(paged, all.entries, "{name}: pages of {limit}");
+        }
+    }
+}
+
+/// `rev` without `gen` opens that revision of the current generation.
+#[test]
+fn a_revision_without_a_generation_is_one_of_the_current_generation() {
+    let fx = load("hybrid");
+    let p = &fx.json["pinned"][0];
+    let store = Arc::new(DirBlobStore::new(root().join("hybrid")));
+    let ix = block_on(Index::open(
+        store,
+        OpenOptions {
+            rev: p["rev"].as_u64(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(ix.rev(), p["rev"].as_u64().unwrap());
+    let mut failures = Vec::new();
+    let cases = fx.ordered.get("pinned").unwrap().as_array().unwrap()[0]
+        .get("cases")
+        .unwrap();
+    check_cases(
+        "hybrid@rev",
+        &ix,
+        &reqs_of(cases),
+        &wants_of(&p["cases"]),
+        &mut failures,
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A compiled filter in the dense options of a search applies when the search has no filter of its own.
+#[test]
+fn a_search_keeps_the_filter_of_its_dense_options() {
+    let ix = block_on(Index::open(
+        Arc::new(DirBlobStore::new(root().join("sq4"))),
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    let words = ix
+        .compile_filter(&JsonValue::parse(r#"{"tag": 1}"#).unwrap())
+        .unwrap();
+    let v: Vec<f32> = (0..8).map(|i| ((i * 7 % 5) as f32) - 2.0).collect();
+    let dense = QueryOptions {
+        nprobe: Some(1),
+        filter: words.clone(),
+        ..Default::default()
+    };
+    let s = block_on(ix.search(&SearchRequest {
+        vector: Some(v.clone()),
+        top_k: Some(5),
+        dense: dense.clone(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let q = block_on(ix.query(
+        &v,
+        &QueryOptions {
+            top_k: Some(s.params.recall_k),
+            ..dense
+        },
+    ))
+    .unwrap();
+    assert!(!q.hits.is_empty() && q.hits.iter().all(|h| h.attrs & 0xf == 1));
+    let got: Vec<u32> = s.hits.iter().map(|h| h.id).collect();
+    let want: Vec<u32> = q.hits.iter().take(5).map(|h| h.id).collect();
+    assert_eq!(got, want);
+}
+
+/// Payloads come back without the rerank phase too, and they are the payloads the TypeScript SDK returned.
+#[test]
+fn payloads_without_rerank() {
+    let fx = load("sq4");
+    let mut known = std::collections::HashMap::new();
+    for c in fx.json["cases"].as_array().unwrap() {
+        if c["req"]["kind"] == "query" && c["req"]["payload"] == true {
+            for h in c["want"]["hits"].as_array().unwrap() {
+                known.insert(
+                    h[0].as_u64().unwrap() as u32,
+                    h[4].as_str().unwrap().to_string(),
+                );
+            }
+        }
+    }
+    let ix = block_on(Index::open(
+        Arc::new(DirBlobStore::new(root().join("sq4"))),
+        OpenOptions::default(),
+    ))
+    .unwrap();
+    let mut seen = 0;
+    for c in fx.ordered.get("cases").unwrap().as_array().unwrap() {
+        let req = c.get("req").unwrap();
+        if req.get("kind").and_then(JsonValue::as_str) != Some("query") {
+            continue;
+        }
+        let o = QueryOptions {
+            top_k: Some(10),
+            nprobe: Some(3),
+            rerank: Some(0),
+            return_payload: true,
+            ..Default::default()
+        };
+        let r = block_on(ix.query(&floats(req.get("vector").unwrap()), &o)).unwrap();
+        for h in r.hits {
+            let p = String::from_utf8(h.payload.expect("a payload")).unwrap();
+            if let Some(k) = known.get(&h.id) {
+                assert_eq!(&p, k, "id {}", h.id);
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 10, "only {seen} hits had a known payload");
+}

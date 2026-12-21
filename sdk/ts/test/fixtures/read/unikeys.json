@@ -1,0 +1,110 @@
+{
+ "name": "unikeys",
+ "gen": "uk",
+ "rev": 2,
+ "pinned": [],
+ "cases": [
+  {
+   "req": {
+    "kind": "get",
+    "keys": [
+     "k/a",
+     "k/Ｚ",
+     "k/😀",
+     "k/é",
+     "k/none"
+    ],
+    "text": true
+   },
+   "want": [
+    [
+     "k/a",
+     0,
+     "",
+     "alpha wide",
+     0
+    ],
+    [
+     "k/Ｚ",
+     1,
+     "",
+     "zulu wide",
+     0
+    ],
+    [
+     "k/😀",
+     3,
+     "",
+     "smile wide",
+     0
+    ],
+    [
+     "k/é",
+     5,
+     "",
+     "accent",
+     0
+    ],
+    null
+   ]
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "wide",
+    "topK": 5
+   },
+   "want": {
+    "tokens": [
+     "wide"
+    ],
+    "found": 1,
+    "numDocs": 6,
+    "hits": [
+     [
+      0,
+      0.27725887298583984
+     ],
+     [
+      1,
+      0.27725887298583984
+     ],
+     [
+      3,
+      0.27725887298583984
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "k/",
+    "limit": 2
+   },
+   "want": {
+    "entries": [
+     [
+      "k/a",
+      0
+     ],
+     [
+      "k/b",
+      2
+     ]
+    ],
+    "more": true,
+    "next": "k/b"
+   }
+  }
+ ],
+ "reads": {
+  "keyword": {
+   "text": "wide",
+   "topK": 5,
+   "open": 3,
+   "query": 2
+  },
+  "dense": null
+ }
+}

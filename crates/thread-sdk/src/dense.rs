@@ -170,11 +170,15 @@ struct Cand {
     attrs: u32,
     payload_off: u32,
     payload_len: u32,
+    /// The payload, when the scan read the whole slab (a format-1 slab without a slabs table).
+    payload: Option<Vec<u8>>,
 }
 
 /// What phase 2 and the payloads need of a scanned slab.
 struct SlabInfo {
     key: String,
+    /// Whether phase 2 can re-score its entries (a version 2 or 3 slab, rerank on).
+    rerankable: bool,
     centroid: Vec<f32>,
     rerank_off: u64,
     rec_len: u64,
@@ -377,6 +381,8 @@ pub(crate) async fn execute_query(
         Box::pin(try_join_all(futs))
     };
 
+    // Without a slabs table (format 1), a slab is read whole: its payloads are in hand.
+    let whole = rev.slabs.is_none();
     let scan_cell =
         |st: &mut Phase1, cell: u32, prefix: &[u8], key: String, slab_rev: u64| -> Result<()> {
             let view = SlabView::parse(prefix)?;
@@ -404,18 +410,21 @@ pub(crate) async fn execute_query(
                 st.versions.push(h.version);
             }
             let rerankable = do_rerank && h.version >= 2;
-            if rerankable {
-                if h.rerank_record_len != 4 + dim {
-                    return Err(Error::corrupt(format!(
-                        "slab {cell}: rerank record length {} != {}",
-                        h.rerank_record_len,
-                        4 + dim
-                    )));
-                }
+            if rerankable && h.rerank_record_len != 4 + dim {
+                return Err(Error::corrupt(format!(
+                    "slab {cell}: rerank record length {} != {}",
+                    h.rerank_record_len,
+                    4 + dim
+                )));
+            }
+            // The layout is kept for phase 2 and for payloads. (The TypeScript SDK keeps it for phase 2 only, so a
+            // query for payloads with rerank 0 fails there.)
+            if rerankable || o.return_payload {
                 st.slab_info.insert(
                     cell,
                     SlabInfo {
                         key,
+                        rerankable,
                         centroid: view.centroid(),
                         rerank_off: h.rerank_off as u64,
                         rec_len: h.rerank_record_len as u64,
@@ -443,6 +452,8 @@ pub(crate) async fn execute_query(
                         attrs: e.attrs,
                         payload_off: e.payload_off,
                         payload_len: e.payload_len,
+                        payload: (whole && o.return_payload)
+                            .then(|| view.payload(hit.idx as usize).to_vec()),
                     },
                 );
                 st.updates_since_floor += 1;
@@ -527,9 +538,14 @@ pub(crate) async fn execute_query(
         let futs: Vec<BoxFuture<'_, Result<Vec<(u32, f32)>>>> = by_cell
             .into_iter()
             .map(|(cell, mut ws)| {
-                let si = &slab_info[&cell];
+                let si = slab_info.get(&cell).filter(|s| s.rerankable);
                 let q = &q;
                 Box::pin(async move {
+                    let si = si.ok_or_else(|| {
+                        Error::corrupt(format!(
+                            "slab {cell} has no rerank tier but a rerank was planned"
+                        ))
+                    })?;
                     ws.sort_by_key(|w| w.1);
                     let idxs: Vec<u32> = ws.iter().map(|w| w.1).collect();
                     let runs = coalesce_runs(&idxs, si.rec_len, MULTI_COALESCE);
@@ -616,6 +632,10 @@ async fn fetch_payloads(
             continue;
         }
         let c = &cand[&h.id];
+        if let Some(p) = &c.payload {
+            h.payload = Some(p.clone());
+            continue;
+        }
         if c.payload_len == 0 {
             h.payload = Some(Vec::new());
             continue;

@@ -720,11 +720,6 @@ pub struct KeyPage {
     pub next: Option<String>,
 }
 
-/// Keys compared as JavaScript compares strings (UTF-16 code units), so pages sort as the TypeScript SDK's do.
-fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
-}
-
 /// The lexical index of one revision: its segments, tokenizer and tombstones.
 pub(crate) struct LexIndex {
     config: LexConfig,
@@ -1199,7 +1194,7 @@ impl LexIndex {
         for (j, (entries, more)) in pages.into_iter().enumerate().rev() {
             if more {
                 if let Some((last, _)) = entries.last() {
-                    if cursor.as_deref().is_none_or(|c| js_cmp(last, c).is_lt()) {
+                    if cursor.as_deref().is_none_or(|c| last.as_str() < c) {
                         cursor = Some(last.clone());
                     }
                 }
@@ -1214,11 +1209,13 @@ impl LexIndex {
                 }
             }
         }
-        live.sort_by(|a, b| js_cmp(&a.0, &b.0));
+        // UTF-8 byte order, the order of the key sections and of the `after` cursor in the core. (The TypeScript SDK
+        // sorts in UTF-16 order, which differs for keys beyond U+FFFF, and can then skip keys between pages.)
+        live.sort_by(|a, b| a.0.cmp(&b.0));
         let mut more = false;
         let mut next = None;
         if let Some(c) = cursor {
-            live.retain(|(k, _)| js_cmp(k, &c).is_le());
+            live.retain(|(k, _)| *k <= c);
             more = true;
             next = Some(c);
         }

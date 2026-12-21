@@ -500,7 +500,10 @@ impl Index {
             Some(v) => {
                 let mut o = req.dense.clone();
                 o.top_k = Some(depth);
-                o.filter = filter.clone();
+                // The request's filter, when it has one, replaces a compiled filter in the dense options.
+                if req.filter.is_some() {
+                    o.filter = filter.clone();
+                }
                 Box::pin(async move {
                     let mut r = self.query(v, &o).await?;
                     if let Some(ids) = &req.ids {

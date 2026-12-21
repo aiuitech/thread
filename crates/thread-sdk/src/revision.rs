@@ -70,8 +70,13 @@ pub async fn resolve_target(
     };
     let c = parse_current(&cur)?;
     match gen {
-        None => Ok(c),
-        Some(g) if g == c.gen => match rev {
+        // A revision without a generation is a revision of the current generation.
+        Some(g) if g != c.gen => Ok(CurrentPointer {
+            gen: g.to_string(),
+            rev: head_revision(store, g).await?,
+            manifest: None,
+        }),
+        _ => match rev {
             Some(r) if r != c.rev => Ok(CurrentPointer {
                 gen: c.gen,
                 rev: r,
@@ -79,11 +84,6 @@ pub async fn resolve_target(
             }),
             _ => Ok(c),
         },
-        Some(g) => Ok(CurrentPointer {
-            gen: g.to_string(),
-            rev: head_revision(store, g).await?,
-            manifest: None,
-        }),
     }
 }
 
