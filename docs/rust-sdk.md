@@ -1,10 +1,11 @@
-# Rust SDK (read path)
+# Rust SDK
 
-The crate `thread-sdk` (`crates/thread-sdk`) reads a thread index from Rust. It opens an index over a blob store
-and gives keyword, vector and hybrid search, documents by id, records by key and key listings. It gives the same
-hits, in the same order, as the TypeScript SDK on the same index.
+The crate `thread-sdk` (`crates/thread-sdk`) reads and writes a thread index from Rust. It opens an index over a
+blob store and gives keyword, vector and hybrid search, documents by id, records by key and key listings. It gives
+the same hits, in the same order, as the TypeScript SDK on the same index.
 
-It reads only. Write, compact and build with the TypeScript SDK (or the Python SDK for what it supports).
+It writes too: it creates generations, upserts, deletes and compacts segments, with the bytes the TypeScript
+writer gives for the same inputs. It does not yet compact the dense side or collect garbage (see the last section).
 
 ## Add it
 
@@ -135,6 +136,106 @@ same number of requests as the TypeScript SDK, or fewer:
 | `sq4` (4-bit scan, scoped deletes) | 10 | 5 | 6 |
 | `unikeys` (keys beyond U+FFFF) | 3 | 2 | — |
 
+## Write
+
+A `Writer` writes one generation. Each call commits one manifest revision, or none when there is nothing to do.
+
+```rust
+use std::sync::Arc;
+use thread_sdk::{block_on, create_lexical_generation, CreateLexicalOptions, JsonValue, MemoryBlobStore,
+    UpsertInput, Writer, WriterOptions};
+
+let store = Arc::new(MemoryBlobStore::new());
+let opts = WriterOptions::default();
+let lex = JsonValue::parse(r#"{"text": true}"#).unwrap();
+block_on(create_lexical_generation(store.as_ref(),
+    &CreateLexicalOptions { gen: "g1".into(), lex, ..Default::default() }, &opts)).unwrap();
+let w = Writer::new(store.clone(), "g1", opts);
+block_on(w.upsert(UpsertInput {
+    keys: Some(vec!["notes/a.md".into()]),
+    texts: Some(vec![Some("the deploy failed".into())]),
+    ..Default::default()
+})).unwrap();
+```
+
+| Call | What it does |
+|---|---|
+| `create_lexical_generation` | A keyword-only generation (rev 0) |
+| `create_generation` | A dense generation: format 2 (4-bit scan tier), one empty cell or one per given mean, a lexical configuration (default `{}`), an attribute schema, the compaction policy of a profile |
+| `Writer::upsert` | Documents by id or by key: vectors (a `None` row for a document without one), texts, metas, attribute words, payloads; `replace`, `scope` (`Both`, `Dense`, `Lexical`), `chunk` with an `embed` callback |
+| `Writer::delete_keys`, `delete_ids` | One tombstone set |
+| `Writer::compact_segments` | Merges the segments into one base segment, or with `max_input_bytes` the first run that fits |
+| `Writer::configure_attrs`, `configure_lexical` | A revision that changes `manifest.attrs` or `manifest.lex` |
+| `Writer::live_count` | The keys that resolve in the head revision |
+
+The crate does not embed texts. Give the vectors, or an `embed` callback for chunked upserts.
+
+### Objects are never replaced
+
+A write puts every new object first, each with a create-only put (`PutOptions::if_absent`). A segment, a delta
+segment or a tombstone set whose key is taken goes to a unique sibling (`{stem}.{nonce}{ext}`). Then one commit step
+makes the revision visible: the create-only put of `manifest.{rev}.json` and the compare-and-swap of
+`idx/current.json`. A store that refuses every other write to an existing key is enough. When another writer took
+the revision, the writer builds the revision again on the new head (up to 12 attempts) and lists the manifests to
+find it, so it needs `list` then.
+
+### The commit step
+
+The commit step is a `Committer`:
+
+```rust
+pub trait Committer: Send + Sync {
+    fn commit<'a>(&'a self, store: &'a dyn BlobStore, commit: &'a Commit) -> BoxFuture<'a, Result<CommitOutcome>>;
+}
+
+pub struct Commit {
+    pub gen: String,
+    pub rev: u64,                         // the new revision
+    pub parent_rev: Option<u64>,          // None for rev 0 of a new generation
+    pub manifest_key: String,             // put only if absent
+    pub manifest: Vec<u8>,
+    pub current: Option<Vec<u8>>,         // the new idx/current.json (None: leave it)
+    pub seen_current: Option<SeenCurrent>, // the etag and revision the writer read before it built the revision
+    pub switch_generation: bool,          // true for a new generation
+    pub live_count: Option<u64>,          // the live keys after this revision, when tracked
+}
+
+pub struct CommitOutcome { pub committed: bool, pub current_updated: bool, pub cas_conflicts: u32 }
+```
+
+`StoreCommitter`, the default, does the two conditional puts on the writer's store. It moves `idx/current.json`
+only forward within the generation and leaves a pointer that names another generation alone. Give another
+committer in `WriterOptions::committer` to send the commit to a party that alone may write those two keys.
+`committed: false` means that the manifest key exists: the writer then builds the revision again.
+
+### The live count
+
+The live count is the number of keys that resolve: keys whose newest copy no tombstone set hides. A manifest does
+not hold it. `Writer::track_live_count(seed)` makes the writer keep it: every commit carries it in
+`Commit::live_count`, and every result reports it. The count lives beside the index, with the party that keeps
+it, for example the committer that records it with each commit. Give that record as `seed`
+(`LiveCount { gen, rev, count }`). When it is for the head, the writer starts from it. Otherwise it lists every key
+of the head once.
+
+| Write | The new count |
+|---|---|
+| Keyed upsert (`keys` without `ids`) | + new keys − stale chunk keys |
+| Upsert with `scope: Dense`, compaction, configure | unchanged |
+| `delete_keys` | − the keys found |
+| Upsert with `ids`, `delete_ids` | counted again: the live keys of the head minus those of the hidden ids, plus the keys written |
+
+The first rows assume one key per id, which keyed writes keep.
+
+### Determinism
+
+`WriterOptions::clock` gives the time of `createdAt` and `updatedAt`, and `WriterOptions::nonce` the suffix of a
+unique sibling key. With a fixed clock, the writer writes the bytes of the TypeScript writer for the same calls.
+`crates/thread-sdk/tests/write_parity.rs` checks it on the keyword-only fixtures (every object, with chunks,
+deletes, a partial compaction and an attribute schema) and on the first revisions of the dense fixture (the
+generation, its slab and means, two upserts with vectors, attributes and payloads). The delta segment picks each
+vector's cell by the largest dot product. The wasm build adds dot products in another order than a native build, so
+a vector that is almost as near to two cells can go to another cell. The test vectors do not have such a tie.
+
 ## How the results are checked
 
 `sdk/ts/test/read-fixtures.test.ts` builds four small indexes with the TypeScript SDK and records its answers to
@@ -162,7 +263,12 @@ cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 
 ## Not yet in the Rust SDK
 
-- Writes of every kind: upsert, delete, compaction, building, garbage collection.
+- The dense compaction (`compact`: folding deltas into slabs, purging tombstoned ids, splitting cells), its lock,
+  and the build of a generation from a corpus (`bulkBuild`, k-means). Compact a dense generation with the
+  TypeScript SDK.
+- Garbage collection, `setCurrent`, `dropGeneration` and the rebuild into a new generation.
+- `commitMergedSegment` (a segment merged by another process).
+- The embedder of `manifest.embedding`: give vectors, or an `embed` callback.
 - Embedding: give the vector. A text-only `search` runs the keyword list only.
 - A background refresh. Call `refresh()` when you want a newer revision.
 - Packs (`PackedBlobStore`), warm packs, the block cache and the Cache API layer, and speculative reads.

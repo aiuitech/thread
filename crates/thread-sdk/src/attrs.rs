@@ -3,6 +3,8 @@
 //! (`thread_core::filter`). The same expressions compile to the same words as in the TypeScript and Python SDKs
 //! (`sdk/ts/test/fixtures/filters.json`).
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -22,6 +24,17 @@ pub enum FieldType {
     Number,
     Enum,
     Bool,
+}
+
+impl FieldType {
+    /// The type's name in a schema: `number`, `enum` or `bool`.
+    pub fn name(self) -> &'static str {
+        match self {
+            FieldType::Number => "number",
+            FieldType::Enum => "enum",
+            FieldType::Bool => "bool",
+        }
+    }
 }
 
 /// One field of an attribute schema: `bits` bits of the word from bit `offset`.
@@ -184,6 +197,203 @@ fn encode(f: &AttrField, v: &JsonValue) -> Option<u64> {
             let x = n - f.min as f64;
             (x >= 0.0 && x <= u32mask(f.bits) as f64).then_some(x as u64)
         }
+    }
+}
+
+fn field_num(f: &JsonValue, k: &str) -> f64 {
+    f.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0)
+}
+
+/// A schema (`{fields: [...]}`) from a field spec map, as the TypeScript `defineAttrs` builds it: `"bool"` or
+/// `{bool: true}` (one bit), `{values: [...]}` (an enum, value 0 is "none"), `{bits, min?}` (an integer). Fields are
+/// packed from the lowest free bit. With `prev`, its fields keep their layout and new ones follow them; a field
+/// named again must keep its layout (an enum may append values that fit its bits).
+pub fn define_attrs(spec: &JsonValue, prev: Option<&JsonValue>) -> Result<JsonValue> {
+    let mut fields: Vec<JsonValue> = prev
+        .and_then(|p| p.get("fields"))
+        .and_then(JsonValue::as_array)
+        .map(<[JsonValue]>::to_vec)
+        .unwrap_or_default();
+    let mut offset = fields
+        .iter()
+        .map(|f| field_num(f, "offset") + field_num(f, "bits"))
+        .fold(0.0, f64::max) as u32;
+    let entries = spec
+        .entries()
+        .ok_or_else(|| Error::invalid("attrs: a field spec map must be an object"))?;
+    for (name, s) in entries {
+        let mut chars = name.chars();
+        let ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ok {
+            return Err(Error::invalid(format!(
+                "attrs: bad field name {}",
+                JsonValue::string(name).to_json()
+            )));
+        }
+        let base = |t: &str, bits: u32| {
+            JsonValue::object([
+                ("name", JsonValue::string(name)),
+                ("type", JsonValue::string(t)),
+                ("offset", JsonValue::Number(offset as f64)),
+                ("bits", JsonValue::Number(bits as f64)),
+            ])
+        };
+        let is_bool = s.as_str() == Some("bool") || s.get("bool").is_some();
+        let f = if is_bool {
+            base("bool", 1)
+        } else if let Some(values) = s.get("values") {
+            let vs = values.as_array().unwrap_or(&[]);
+            let distinct: HashSet<&str> = vs.iter().filter_map(JsonValue::as_str).collect();
+            if vs.is_empty() || distinct.len() != vs.len() {
+                return Err(Error::invalid(format!(
+                    "attrs: field {name}: values must be distinct strings"
+                )));
+            }
+            let mut bits = 0;
+            while (1u64 << bits) < vs.len() as u64 + 1 {
+                bits += 1;
+            }
+            let mut f = base("enum", bits.max(1));
+            f.set("values", JsonValue::Array(vs.to_vec()));
+            f
+        } else if matches!(s, JsonValue::Object(_)) {
+            let bits = s
+                .get("bits")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(f64::NAN);
+            if !is_int(bits) || !(1.0..=32.0).contains(&bits) {
+                return Err(Error::invalid(format!(
+                    "attrs: field {name}: bits must be 1..32"
+                )));
+            }
+            let min = s.get("min").filter(|m| !matches!(m, JsonValue::Null));
+            if let Some(m) = min {
+                if !m.as_f64().is_some_and(is_int) {
+                    return Err(Error::invalid(format!(
+                        "attrs: field {name}: min must be an integer"
+                    )));
+                }
+            }
+            let mut f = base("number", bits as u32);
+            if let Some(m) = min.filter(|m| m.as_f64() != Some(0.0)) {
+                f.set("min", m.clone());
+            }
+            f
+        } else {
+            return Err(Error::invalid(format!("attrs: field {name}: bad spec")));
+        };
+        if let Some(at) = fields
+            .iter()
+            .position(|p| p.get("name").and_then(JsonValue::as_str) == Some(name))
+        {
+            // An existing field keeps its layout.
+            let p = &fields[at];
+            let pt = p.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            let ft = f.get("type").and_then(JsonValue::as_str).unwrap_or("");
+            let same = pt == ft
+                && (pt != "number"
+                    || (field_num(p, "bits") == field_num(&f, "bits")
+                        && field_num(p, "min") == field_num(&f, "min")));
+            let pv = p.get("values").and_then(JsonValue::as_array).unwrap_or(&[]);
+            let fv = f.get("values").and_then(JsonValue::as_array).unwrap_or(&[]);
+            let enum_ok = pt != "enum"
+                || (pv.iter().enumerate().all(|(i, v)| fv.get(i) == Some(v))
+                    && fv.len() as u64 <= u32mask(field_num(p, "bits") as u32));
+            if !same || !enum_ok {
+                return Err(Error::invalid(format!(
+                    "attrs: field {name} exists with another layout (a schema only adds fields, or enum values that fit the field's {} bits)",
+                    field_num(p, "bits")
+                )));
+            }
+            if let Some(v) = f.get("values") {
+                let v = v.clone();
+                fields[at].set("values", v);
+            }
+            continue;
+        }
+        offset += field_num(&f, "bits") as u32;
+        fields.push(f);
+    }
+    if offset > 32 {
+        return Err(Error::invalid(format!(
+            "attrs: the fields need {offset} bits, the word has 32"
+        )));
+    }
+    Ok(JsonValue::object([("fields", JsonValue::Array(fields))]))
+}
+
+/// Whether `next` keeps every field of `prev` as it is (an enum may append values): the rule for changing a schema.
+pub fn schema_extends(prev: &JsonValue, next: &JsonValue) -> bool {
+    let fields = |s: &JsonValue| {
+        s.get("fields")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::to_vec)
+            .unwrap_or_default()
+    };
+    let nf = fields(next);
+    for p in fields(prev) {
+        let name = p.get("name");
+        let Some(n) = nf.iter().find(|f| f.get("name") == name) else {
+            return false;
+        };
+        for k in ["type", "offset", "bits"] {
+            if n.get(k) != p.get(k) {
+                return false;
+            }
+        }
+        if field_num(n, "min") != field_num(&p, "min") {
+            return false;
+        }
+        if p.get("type").and_then(JsonValue::as_str) == Some("enum") {
+            let pv = p.get("values").and_then(JsonValue::as_array).unwrap_or(&[]);
+            let nv = n.get("values").and_then(JsonValue::as_array).unwrap_or(&[]);
+            if pv.iter().enumerate().any(|(i, v)| nv.get(i) != Some(v)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The attribute word of one document: a raw u32 (a number), or an object of field values under `schema`, as the
+/// TypeScript `packAttrs` packs it (null values are skipped).
+pub fn pack_attrs(schema: Option<&AttrSchema>, values: &JsonValue) -> Result<u32> {
+    match values {
+        JsonValue::Number(n) => {
+            if !is_int(*n) || *n < 0.0 || *n > u32::MAX as f64 {
+                return Err(Error::invalid("attrs: a raw word must be a u32"));
+            }
+            Ok(*n as u32)
+        }
+        JsonValue::Object(_) => {
+            let mut word: u64 = 0;
+            for (name, v) in values.entries().unwrap_or_default() {
+                if matches!(v, JsonValue::Null) {
+                    continue;
+                }
+                let f = field_of(schema, name)?;
+                let x = encode(&f, v).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "attrs: {name}: {} is not a valid {}{}",
+                        v.to_json(),
+                        f.kind.name(),
+                        if f.kind == FieldType::Number {
+                            format!(" ({} bits from {})", f.bits, f.min)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                })?;
+                word |= x << f.offset;
+            }
+            Ok(word as u32)
+        }
+        _ => Err(Error::invalid(
+            "attrs: expected an object of field values or a u32",
+        )),
     }
 }
 

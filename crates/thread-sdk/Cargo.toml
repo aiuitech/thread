@@ -3,11 +3,11 @@ name = "thread-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Read path of a thread index in Rust: open over a blob store, keyword, dense and hybrid search, get and list."
+description = "A thread index in Rust: open over a blob store, keyword, dense and hybrid search, get and list; create, upsert, delete and compact segments."
 
 [dependencies]
 serde = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thread-core = { path = "../thread-core" }
 
 [dev-dependencies]

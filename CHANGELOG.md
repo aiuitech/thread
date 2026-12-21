@@ -14,6 +14,11 @@ from source, runs every check and publishes.
 - **Rust SDK, store writes.** `BlobStore` gets `put` (create-only and compare-and-swap through `PutOptions`) and
   `delete`, with default bodies that refuse, so a read-only store keeps compiling. The folder and memory stores
   write, and the counting store counts writes.
+- **Rust SDK, write path.** `create_lexical_generation`, `create_generation` (dense, format 2), and a `Writer` with
+  `upsert` (ids or keys, vectors, texts, metas, attributes, payloads, scopes, chunks), `delete_keys`, `delete_ids`,
+  `compact_segments`, `configure_attrs` and `configure_lexical`. Every object is put create-only; the commit (the
+  manifest and the compare-and-swap of `idx/current.json`) is a `Committer` a caller can replace. A writer can
+  track the number of live keys. With a fixed clock it writes the bytes of the TypeScript writer.
 
 ## 0.2.14 (2026-12-14)
 

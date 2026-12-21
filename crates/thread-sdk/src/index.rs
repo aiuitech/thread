@@ -169,6 +169,28 @@ impl Index {
         Index::load(store, target, opts.gen, pinned, transient, None).await
     }
 
+    /// Opens the revision of a manifest the caller has read already (the writer's head), pinned.
+    pub(crate) async fn open_manifest(
+        store: Arc<dyn BlobStore>,
+        manifest: Manifest,
+    ) -> Result<Index> {
+        let gen = manifest.gen.clone();
+        let target = CurrentPointer {
+            gen: gen.clone(),
+            rev: manifest.rev,
+            manifest: Some(manifest),
+        };
+        Index::load(
+            store,
+            target,
+            Some(gen),
+            true,
+            DEFAULT_TRANSIENT_BYTES,
+            None,
+        )
+        .await
+    }
+
     async fn load(
         store: Arc<dyn BlobStore>,
         target: CurrentPointer,

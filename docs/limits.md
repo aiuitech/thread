@@ -17,7 +17,7 @@ still change between minor versions. [The changelog](../CHANGELOG.md) records ev
 | Writes through the S3 API | The conditional requests are documented by R2 and AWS S3 but not yet verified by thread against a live endpoint. Prefer the R2 binding or a file store for writers. |
 | Compaction of vectors | TypeScript SDK and the reference Worker. Not in the Python SDK. |
 | Bulk build (`thread.bulkBuild`) | Experimental. TypeScript only. |
-| Rust SDK (`crates/thread-sdk`) | Reads indexes. Its stores write objects (`put`, `delete`), but it does not yet write an index. Gives the hits of the TypeScript SDK on shared test indexes. Not yet on crates.io. See [Rust SDK](rust-sdk.md). |
+| Rust SDK (`crates/thread-sdk`) | Reads indexes. Creates generations, upserts, deletes and compacts segments; no dense compaction and no garbage collection yet. Gives the hits of the TypeScript SDK on shared test indexes. Not yet on crates.io. See [Rust SDK](rust-sdk.md). |
 
 ## Hard limits
 
