@@ -6,6 +6,10 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+- **Bounded segment compaction.** `compactSegments({ maxInputBytes })` (TypeScript, Python and Rust) applies in its
+  merge only the tombstone sets up to the newest `addedRev` of its run, and leaves the newer ones to the readers.
+  Before, a newer set that hid the newest copy of a key in the run dropped that copy, and an older copy of the key
+  in a segment before the run resolved again. This needs two ids with the same key (upserts with `ids`).
 - **Rust SDK, read path** (`crates/thread-sdk`). Opens an index over a `BlobStore` trait (folder, memory, prefix
   and counting stores; no HTTP client, no async runtime) and gives keyword, vector and hybrid search, documents, get
   by key and key listings. Shared fixtures that the TypeScript SDK writes (`sdk/ts/test/fixtures/read`) check that

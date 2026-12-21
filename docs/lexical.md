@@ -259,9 +259,11 @@ slot or a laptop with the CLI, `thread seg merge`), not in a query isolate, for 
 
 `compactSegments({ maxInputBytes })` / `compact_segments(max_input_bytes=)` bounds one call for a memory-limited
 writer (a Durable Object): it merges the first contiguous run of at least two segments whose bytes, plus 4 bytes per
-tombstoned id (every set is read), fit the budget, and leaves the segments before and after it in place. The merged
-segment takes the run's newest `addedRev`, so tombstone sets newer than the run still hide it and the copies in later
-segments still win. No pair fits: nothing is written (`merged` 0). Peak memory is about three times the budget (the
+tombstoned id of every set, fit the budget, and leaves the segments before and after it in place. The merged
+segment takes the run's newest `addedRev`. The merge applies only the sets up to that rev; readers apply the newer
+ones to the merged segment, and the copies in later segments still win. (A newer set applied in the merge would drop
+the newest copy of a key in the run, and an older copy of that key before the run would resolve again.) A retry after
+a lost commit keeps the merge while its run and those sets are the same. No pair fits: nothing is written (`merged` 0). Peak memory is about three times the budget (the
 parts, their concatenation, its copy in wasm memory) plus the merged output; repeated calls with the same budget fold
 small segments together until no two adjacent ones fit.
 

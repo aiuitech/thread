@@ -70,6 +70,24 @@ describe("lexical-only generation", () => {
 		cold.close();
 	});
 
+	it("leaves the sets newer than a bounded run to the readers, so an older copy of a key stays hidden", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "moved", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		const long = Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
+		await ix.upsert({ ids: [1], keys: ["k"], texts: [long] });
+		await ix.upsert({ ids: [2], keys: ["k"], texts: ["second copy of k"] });
+		await ix.upsert({ ids: [3], keys: ["x"], texts: ["the document x"] });
+		const segs = ix.segments;
+		const budget = segs[1].bytes + segs[2].bytes + 4 * 4 + 64;
+		await ix.upsert({ ids: [2], keys: ["j"], texts: [long] });
+		const ids = async () => [...(await ix.resolveKeys(["k", "x", "j"])).ids.entries()].sort();
+		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
+		expect((await ix.compactSegments({ maxInputBytes: budget })).merged).toBe(2);
+		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
+		ix.close();
+	});
+
 	it("creates, upserts texts, searches by text with corpus-wide scores across segments, resolves docs", async () => {
 		const store = new MemoryBlobStore();
 		const created = await createLexicalGeneration({ store, gen: "lx", lex: { text: true, bucketTerms: 4, bucketDocs: 2 } });

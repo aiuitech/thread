@@ -955,7 +955,13 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
         newest = max([0, *(t["rev"] for t in sets)])
         if not (len(segs) > 1 or (len(segs) == 1 and newest > segs[0]["addedRev"])):
             return None
-        for_keys = "|".join(s["key"] for s in segs)
+        added = rev + 1 if max_input_bytes is None else max(s["addedRev"] for s in segs)
+        # The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge keeps
+        # the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it would
+        # drop the newest copy of a key in the run, and an older copy of the key before the run would resolve again.
+        # The merge is kept for a retry while its run and its sets are the same.
+        applied = [t for t in sets if t["rev"] <= added]
+        for_keys = "|".join(s["key"] for s in [*segs, *([] if max_input_bytes is None else applied)])
         built = st["built"]
         if built is None or built["for_keys"] != for_keys:
             parts = []
@@ -965,12 +971,12 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
                 parts.append(p)
             st["read_bytes"] = sum(len(p) for p in parts)
             tomb_sets = []
-            for t in sets:
+            for t in applied:
                 tb = store.get(t["key"])
                 if tb is None:
                     raise ThreadError(f"missing {t['key']}", 404)
                 tomb_sets.append((t["rev"], u32_array(tb, t["key"])))
-            tomb = build_tomb_state(tomb_sets, [t.get("scope") for t in sets]) if tomb_sets else None
+            tomb = build_tomb_state(tomb_sets, [t.get("scope") for t in applied]) if tomb_sets else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
             out = _native.merge_segments(parts, tombs, dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths,
                                          lex.bucket_terms, lex.docs, lex.text, lex.bucket_docs, False, lex.bucket_keys)
@@ -980,8 +986,6 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
             built = st["built"] = {"for_keys": for_keys, "key": key, "bytes": len(out), "count": count,
                                    "keys": meta.get("keys") is not None}
         st.update(merged=len(segs), key=built["key"], bytes=built["bytes"], count=built["count"])
-        # A partial merge keeps the newest addedRev of its run: tombstone sets newer than that still hide its ids.
-        added = rev + 1 if max_input_bytes is None else max(s["addedRev"] for s in segs)
         ref = {"seq": 0, "key": built["key"], "addedRev": added, "count": built["count"], "bytes": built["bytes"],
                "lex": True, "docs": lex.docs, "text": lex.docs and lex.text, "base": True}
         if built["keys"]:

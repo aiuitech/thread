@@ -306,6 +306,41 @@ fn a_bounded_compaction_that_races_an_upsert_keeps_the_newest_copy_of_a_key() {
     );
 }
 
+/// The same as above without a race: B gives id 2 the key j before the bounded compaction starts. The merge of S2 and
+/// S3 must leave B's set to the readers, so k -> 2 stays and still hides k -> 1 of S1.
+#[test]
+fn a_bounded_compaction_leaves_newer_sets_to_the_readers() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    let by_id = |id: u32, key: &str, text: &str| UpsertInput {
+        ids: Some(vec![id]),
+        keys: Some(vec![key.to_string()]),
+        texts: Some(vec![Some(text.to_string())]),
+        ..UpsertInput::default()
+    };
+    let long = (0..400)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    block_on(w.upsert(by_id(1, "k", &long))).unwrap();
+    block_on(w.upsert(by_id(2, "k", "second copy of k"))).unwrap();
+    block_on(w.upsert(by_id(3, "x", "the document x"))).unwrap();
+    let segs = open(store.clone()).manifest().segments.clone();
+    let max = segs[1].bytes + segs[2].bytes + 4 * 4 + 64;
+    block_on(w.upsert(by_id(2, "j", &long))).unwrap();
+    assert_eq!(
+        resolves(&open(store.clone()), &["k", "x", "j"]),
+        [None, Some(3), Some(2)]
+    );
+    let r = block_on(w.compact_segments(Some(max))).unwrap();
+    assert_eq!(r.merged, 2, "{r:?}");
+    let ix = open(store.clone());
+    assert_eq!(resolves(&ix, &["k", "x", "j"]), [None, Some(3), Some(2)]);
+    let hits = block_on(ix.lexical_search("second", 10, &LexSearchOptions::default())).unwrap();
+    assert!(hits.hits.is_empty(), "{:?}", hits.hits);
+}
+
 /// A rollback (a new head with the content of an older revision, as the reference Worker's `/build/rollback`) can
 /// commit while a bounded compaction runs. The run keeps its segment keys, but the head no longer lists the delete
 /// that the merge applied: the retry must build the merge again, or the restored document is lost.

@@ -2362,8 +2362,7 @@ impl Writer {
             return Err(Error::invalid("maxInputBytes must be positive and finite"));
         }
         let gen = self.gen.clone();
-        // forKeys, the keys of the sets the merge applied, key, bytes, count, keys, read
-        let mut built: Option<(String, Vec<String>, String, u64, u64, bool, u64)> = None;
+        let mut built: Option<(String, String, u64, u64, bool, u64)> = None; // forKeys, key, bytes, count, keys, read
         let mut conflicts = 0;
         let mut use_list = false;
         for attempt in 1..=COMMIT_ATTEMPTS {
@@ -2430,27 +2429,28 @@ impl Writer {
                     .unwrap_or("")
                     .to_string()
             };
-            // A full merge gets addedRev = the new rev, so it is newer than every set: a set that a lost race added
-            // must be applied in the merge too (the TypeScript SDK reuses the merge of its first head), or it would
-            // bring the set's deleted documents back. A bounded merge keeps the newest addedRev of its run, so readers
-            // apply every newer set to it: the merge of an earlier head stays right, and a set that a lost race added
-            // must stay outside it. Applied in the merge, it would drop the newest copy of a key in the run, and an
-            // older copy before the run would resolve again. A set the merge applied that the new head no longer
-            // lists (a rollback) makes the merge wrong in both modes: it is built again.
-            let mut cache_keys: Vec<&JsonValue> = segs.iter().collect();
-            if max_input_bytes.is_none() {
-                cache_keys.extend(&sets);
-            }
-            let for_keys = cache_keys
-                .into_iter()
+            let added_rev = if max_input_bytes.is_none() {
+                (rev + 1) as f64
+            } else {
+                segs.iter()
+                    .map(|s| f(s, "addedRev"))
+                    .fold(f64::MIN, f64::max)
+            };
+            // The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A full merge
+            // gets addedRev = the new rev, so it applies every set of the head, also one that a lost race added (the
+            // TypeScript SDK reuses the merge of its first head, which can bring a deleted document back). A bounded
+            // merge keeps the newest addedRev of its run, so it applies only the sets up to that rev. A newer set
+            // applied in it would drop the newest copy of a key in the run, and an older copy of the key before the
+            // run would resolve again. The merge is kept for a retry while its run and its sets are the same.
+            let applied: Vec<&JsonValue> =
+                sets.iter().filter(|t| f(t, "rev") <= added_rev).collect();
+            let for_keys = segs
+                .iter()
+                .chain(applied.iter().copied())
                 .map(seg_key)
                 .collect::<Vec<_>>()
                 .join("|");
-            let head_sets: Vec<String> = sets.iter().map(seg_key).collect();
-            let reusable = built
-                .as_ref()
-                .is_some_and(|b| b.0 == for_keys && b.1.iter().all(|k| head_sets.contains(k)));
-            if !reusable {
+            if built.as_ref().is_none_or(|b| b.0 != for_keys) {
                 let store = self.store.as_ref();
                 let mut parts = Vec::with_capacity(segs.len());
                 for s in &segs {
@@ -2463,8 +2463,8 @@ impl Writer {
                     );
                 }
                 let read: u64 = parts.iter().map(|p| p.len() as u64).sum();
-                let mut tsets = Vec::with_capacity(sets.len());
-                for t in &sets {
+                let mut tsets = Vec::with_capacity(applied.len());
+                for t in &applied {
                     let k = seg_key(t);
                     let b = store
                         .get(&k, None)
@@ -2518,24 +2518,9 @@ impl Writer {
                 let key = self
                     .put_unique(&key_segment_base(&gen, rev + 1), &out)
                     .await?;
-                built = Some((
-                    for_keys,
-                    head_sets,
-                    key,
-                    out.len() as u64,
-                    count,
-                    has_keys,
-                    read,
-                ));
+                built = Some((for_keys, key, out.len() as u64, count, has_keys, read));
             }
-            let (_, _, key, bytes, count, has_keys, read) = built.clone().expect("built");
-            let added_rev = if max_input_bytes.is_none() {
-                (rev + 1) as f64
-            } else {
-                segs.iter()
-                    .map(|s| f(s, "addedRev"))
-                    .fold(f64::MIN, f64::max)
-            };
+            let (_, key, bytes, count, has_keys, read) = built.clone().expect("built");
             let mut reference = JsonValue::object([
                 ("seq", num(0)),
                 ("key", JsonValue::string(&key)),

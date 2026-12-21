@@ -856,7 +856,13 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 		const newest = Math.max(0, ...sets.map((t) => t.rev));
 		const needed = segs.length > 1 || (segs.length === 1 && newest > segs[0].addedRev);
 		if (!needed) return null;
-		const forKeys = segs.map((s) => s.key).join("|");
+		const addedRev = opts.maxInputBytes === undefined ? rev + 1 : Math.max(...segs.map((s) => s.addedRev));
+		// The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge
+		// keeps the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it
+		// would drop the newest copy of a key in the run, and an older copy of the key before the run would resolve
+		// again. The merge is kept for a retry while its run and its sets are the same.
+		const applied = sets.filter((t) => t.rev <= addedRev);
+		const forKeys = [...segs, ...(opts.maxInputBytes === undefined ? [] : applied)].map((s) => s.key).join("|");
 		if (!built || built.forKeys !== forKeys) {
 			const parts = await Promise.all(
 				segs.map(async (s) => {
@@ -866,7 +872,7 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 				}),
 			);
 			readBytes = parts.reduce((a, b) => a + b.byteLength, 0);
-			const tombSets = await Promise.all(sets.map(async (t) => ({ rev: t.rev, ids: new Uint32Array((await store.get(t.key))!.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) })));
+			const tombSets = await Promise.all(applied.map(async (t) => ({ rev: t.rev, ids: new Uint32Array((await store.get(t.key))!.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) })));
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
 			const concat = new Uint8Array(readBytes);
 			let o = 0;
@@ -890,7 +896,7 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 		key = built.key;
 		bytes = built.bytes;
 		count = built.count;
-		const ref: SegmentRef = { seq: 0, key: built.key, addedRev: opts.maxInputBytes === undefined ? rev + 1 : Math.max(...segs.map((s) => s.addedRev)), count, bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(built.keys ? { keys: true } : {}), base: true };
+		const ref: SegmentRef = { seq: 0, key: built.key, addedRev, count, bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(built.keys ? { keys: true } : {}), base: true };
 		const segments = [...all.slice(0, start), ref, ...all.slice(start + segs.length)];
 		// Sets that only the lexical side held (scoped "lexical", or any set of a generation without a dense index)
 		// go once no segment predates them; the dense compaction drops the others.
