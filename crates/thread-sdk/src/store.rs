@@ -379,11 +379,7 @@ impl DirBlobStore {
 
     /// The file of `key`; refuses keys that would leave the root.
     pub fn path(&self, key: &str) -> StoreResult<PathBuf> {
-        if key.is_empty()
-            || key.starts_with('/')
-            || key.contains('\\')
-            || key.split('/').next() == Some(STAGING_DIR)
-        {
+        if key.is_empty() || key.starts_with('/') || key.contains('\\') || is_staging_name(key) {
             return Err(StoreError::BadKey(key.to_string()));
         }
         let mut p = self.root.clone();
@@ -431,20 +427,22 @@ impl DirBlobStore {
         }))
     }
 
-    /// Writes `data` to a new file in the staging directory (created exclusively) and returns its path and the
-    /// head the object will have.
-    fn stage(&self, key: &str, data: &[u8]) -> StoreResult<(PathBuf, ObjectHead)> {
+    /// Writes `data` to a new file next to `path`, created exclusively (an existing file is never opened), and
+    /// returns its path and the head the object will have. The name is reserved: see [`is_staging_name`].
+    fn stage(&self, key: &str, path: &Path, data: &[u8]) -> StoreResult<(PathBuf, ObjectHead)> {
         use std::io::Write;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
-        let dir = self.root.join(STAGING_DIR);
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| StoreError::BadKey(key.to_string()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("object");
         for _ in 0..64 {
-            let tmp = dir.join(format!(
-                "{}.{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".{name}{STAGING_MARK}{}-{n}", std::process::id()));
             let mut f = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -503,24 +501,27 @@ impl DirBlobStore {
         if opts.if_absent && std::fs::symlink_metadata(&path).is_ok() {
             return Ok(None);
         }
-        let (tmp, head) = self.stage(key, data)?;
-        let r = (|| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            if opts.if_absent {
-                // A hard link fails when the target exists: a create-only put that other processes respect too.
-                match std::fs::hard_link(&tmp, &path) {
-                    Ok(()) => Ok(true),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                    Err(e) => Err(e),
-                }
-            } else {
-                std::fs::rename(&tmp, &path).map(|_| true)
-            }
-        })();
-        let _ = std::fs::remove_file(&tmp);
-        Ok(r.map_err(io)?.then_some(head))
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let (tmp, head) = self.stage(key, &path, data)?;
+        if opts.if_absent {
+            // A hard link fails when the target exists: a create-only put that other processes respect too. The
+            // staging file is ours (created exclusively), so it is removed either way.
+            let r = std::fs::hard_link(&tmp, &path);
+            let _ = std::fs::remove_file(&tmp);
+            return match r {
+                Ok(()) => Ok(Some(head)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(io(e)),
+            };
+        }
+        // The staging name is longer than the target's, so the rename never targets the staging file itself.
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        Ok(Some(head))
     }
 
     fn read(
@@ -614,13 +615,10 @@ impl BlobStore for DirBlobStore {
                         .file_type()
                         .map_err(|e| StoreError::Io(e.to_string()))?;
                     if ft.is_dir() {
-                        if k == STAGING_DIR {
-                            continue;
-                        }
                         if prefix.starts_with(&format!("{k}/")) || k.starts_with(prefix) {
                             stack.push((entry.path(), k));
                         }
-                    } else if k.starts_with(prefix) {
+                    } else if k.starts_with(prefix) && !is_staging_name(&k) {
                         out.push(k);
                     }
                 }
@@ -641,7 +639,17 @@ impl BlobStore for DirBlobStore {
             let path = self.path(key)?;
             let _guard = DIR_WRITES.lock().unwrap_or_else(|e| e.into_inner());
             match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // Empty parent directories go too, so their names can become objects again.
+                    let mut dir = path.parent();
+                    while let Some(d) = dir.filter(|d| *d != self.root.as_path()) {
+                        if std::fs::remove_dir(d).is_err() {
+                            break;
+                        }
+                        dir = d.parent();
+                    }
+                    Ok(())
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(StoreError::Io(format!("{key}: {e}"))),
             }
@@ -649,9 +657,25 @@ impl BlobStore for DirBlobStore {
     }
 }
 
-/// The directory under the root where puts stage their files. It is not a key: `path` refuses keys under it and
-/// listings leave it out.
-const STAGING_DIR: &str = ".thread-staging";
+/// Marks the staging file of a put: `.{name}.thread-put-{pid}-{n}`, next to the object. Such names are reserved:
+/// `path` refuses them and listings leave them out.
+const STAGING_MARK: &str = ".thread-put-";
+
+/// Whether the last segment of `key` is a staging name: `.` + name + [`STAGING_MARK`] + digits `-` digits.
+fn is_staging_name(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let lower = name.to_ascii_lowercase();
+    let Some(at) = lower.rfind(STAGING_MARK) else {
+        return false;
+    };
+    let tail = &lower[at + STAGING_MARK.len()..];
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    name.starts_with('.')
+        && at > 1
+        && tail
+            .split_once('-')
+            .is_some_and(|(a, b)| digits(a) && digits(b))
+}
 
 fn hash_etag(data: &[u8]) -> String {
     format!("h{:016x}-{:x}", fnv64(data), data.len())

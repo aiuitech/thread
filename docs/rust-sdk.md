@@ -107,8 +107,9 @@ needs `delete`.
 | `PrefixedBlobStore::new(store, "tenants/a")` | One index of several in one bucket |
 | `CountingBlobStore::new(store)` | Counts the reads, the writes and their bytes (`counts()`) |
 
-`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a file in `.thread-staging/`
-under its root first, so a reader never sees half an object; that directory is not a key. Its create-only put is a
+`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a new file next to it first
+(`.{name}.thread-put-{pid}-{n}`, created exclusively), so a reader never sees half an object. Names of that form,
+in any letter case, are not keys, and listings leave them out. Its create-only put is a
 hard link, which fails when the file exists, also for another process. It checks a compare-and-swap before it
 writes anything, and it is safe within one process only. A put with both conditions never writes. The etag of a file up to 1 MiB is a hash of
 its bytes, and of a larger file its modification time and size.

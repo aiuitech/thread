@@ -260,11 +260,26 @@ fn directory_store_writes_leave_other_keys_alone() {
         listed,
         vec![".x.0.tmp".to_string(), "w/.draft.tmp".to_string()]
     );
-    // The staging directory is not a key.
-    assert!(matches!(
-        put(".thread-staging/x", PutOptions::default()),
-        Err(StoreError::BadKey(_))
-    ));
+    // Staging names are not keys (in any letter case); a name merely like them is.
+    for bad in ["w/.x.thread-put-1-0", ".X.THREAD-PUT-12-3"] {
+        assert!(
+            matches!(put(bad, PutOptions::default()), Err(StoreError::BadKey(_))),
+            "{bad}"
+        );
+    }
+    assert!(put(".thread-staging", PutOptions::default())
+        .unwrap()
+        .is_some());
+    assert!(put("w/.x.thread-put-1", PutOptions::default())
+        .unwrap()
+        .is_some());
+    // A put never leaves its staging file behind.
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("w"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, vec![".draft.tmp", ".x.thread-put-1"]);
     // Both conditions together never hold, and nothing is written.
     let both = PutOptions {
         if_absent: true,
@@ -279,5 +294,9 @@ fn directory_store_writes_leave_other_keys_alone() {
         .is_none());
     assert_eq!(block_on(s.head("a")).unwrap(), None);
     assert!(put("a", PutOptions::if_absent()).unwrap().is_some());
+    // After a delete, an emptied directory's name can become an object.
+    assert!(put("d/e/f", PutOptions::default()).unwrap().is_some());
+    block_on(s.delete("d/e/f")).unwrap();
+    assert!(put("d", PutOptions::if_absent()).unwrap().is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }
