@@ -133,3 +133,108 @@ fn a_short_range_is_an_error() {
     let err = block_on(ix.query(&v, &o)).unwrap_err();
     assert_eq!(err.kind, thread_sdk::ErrorKind::Corrupt, "{err:?}");
 }
+
+/// Writes: a plain put replaces, a create-only put refuses an existing key, a compare-and-swap needs the etag of
+/// the object, and a delete removes (a missing object is not an error).
+fn check_writes(store: &dyn BlobStore) {
+    use thread_sdk::PutOptions;
+    let put =
+        |k: &'static str, d: &'static [u8], o: PutOptions| block_on(store.put(k, d, o)).unwrap();
+    let h1 = put(
+        "w/a.json",
+        b"{\"v\":1}",
+        PutOptions::if_absent().with_content_type("application/json"),
+    )
+    .expect("created");
+    assert_eq!(h1.size, 7);
+    assert_eq!(
+        block_on(store.head("w/a.json")).unwrap().unwrap().etag,
+        h1.etag
+    );
+    assert!(
+        put("w/a.json", b"{\"v\":2}", PutOptions::if_absent()).is_none(),
+        "create-only refuses an existing key"
+    );
+    assert_eq!(
+        block_on(store.get("w/a.json", None)).unwrap().unwrap(),
+        b"{\"v\":1}"
+    );
+    assert!(
+        put("w/a.json", b"{\"v\":3}", PutOptions::if_match("nope")).is_none(),
+        "a wrong etag"
+    );
+    assert!(
+        put("w/none.json", b"x", PutOptions::if_match(h1.etag.clone())).is_none(),
+        "a missing object"
+    );
+    let h2 = put(
+        "w/a.json",
+        b"{\"v\":4}",
+        PutOptions::if_match(h1.etag.clone()),
+    )
+    .expect("swapped");
+    assert_ne!(h2.etag, h1.etag);
+    assert!(
+        put(
+            "w/a.json",
+            b"{\"v\":5}",
+            PutOptions::if_match(h1.etag.clone())
+        )
+        .is_none(),
+        "a stale etag"
+    );
+    assert_eq!(
+        block_on(store.get("w/a.json", None)).unwrap().unwrap(),
+        b"{\"v\":4}"
+    );
+    put("w/a.json", b"{\"v\":6}", PutOptions::default()).expect("a plain put replaces");
+    assert_eq!(
+        block_on(store.get("w/a.json", None)).unwrap().unwrap(),
+        b"{\"v\":6}"
+    );
+    put("w/deep/b.bin", b"bb", PutOptions::default()).expect("a new key");
+    let mut listed = block_on(store.list("w/").expect("lists")).unwrap();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec!["w/a.json".to_string(), "w/deep/b.bin".to_string()]
+    );
+    block_on(store.delete("w/a.json")).unwrap();
+    block_on(store.delete("w/a.json")).unwrap();
+    assert_eq!(block_on(store.get("w/a.json", None)).unwrap(), None);
+}
+
+#[test]
+fn writes_to_memory_directory_and_prefixed_stores() {
+    check_writes(&MemoryBlobStore::new());
+    let dir = std::env::temp_dir().join(format!("thread-sdk-writes-{}", std::process::id()));
+    check_writes(&DirBlobStore::new(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mem = MemoryBlobStore::new();
+    let counted = CountingBlobStore::new(PrefixedBlobStore::new(mem.clone(), "t/1"));
+    check_writes(&counted);
+    assert!(
+        mem.keys().iter().all(|k| k.starts_with("t/1/")),
+        "{:?}",
+        mem.keys()
+    );
+    let c = counted.counts();
+    assert_eq!(
+        (c.puts, c.conditional_puts, c.refused_puts, c.deletes),
+        (8, 6, 4, 2)
+    );
+    assert_eq!(c.bytes_written, 7 + 7 + 7 + 2);
+}
+
+/// The read-only default of the trait refuses writes.
+#[test]
+fn a_store_without_writes_refuses() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/ts/test/fixtures/read/sq4");
+    let s = ShortRanges(DirBlobStore::new(dir));
+    assert_eq!(
+        block_on(s.put("x", b"y", Default::default())),
+        Err(StoreError::ReadOnly)
+    );
+    assert_eq!(block_on(s.delete("x")), Err(StoreError::ReadOnly));
+}

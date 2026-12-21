@@ -82,17 +82,35 @@ pub trait BlobStore: Send + Sync {
     fn get_ranges<'a>(&'a self, key: &'a str, ranges: &'a [ByteRange]) -> Option<BoxFuture<'a, StoreResult<Option<Vec<Vec<u8>>>>>> { None }
     /// The keys with a prefix. None: the store cannot list (the default).
     fn list<'a>(&'a self, prefix: &'a str) -> Option<BoxFuture<'a, StoreResult<Vec<String>>>> { None }
+    /// Writes when the conditions hold. Ok(None): a condition failed and nothing was written.
+    /// The default refuses (StoreError::ReadOnly).
+    fn put<'a>(&'a self, key: &'a str, data: &'a [u8], opts: PutOptions) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>>;
+    /// Deletes; a missing object is not an error. The default refuses (StoreError::ReadOnly).
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>>;
+}
+
+pub struct PutOptions {
+    pub if_absent: bool,              // a create-only put
+    pub if_match: Option<String>,     // a compare-and-swap against this etag
+    pub content_type: Option<String>,
 }
 ```
 
-A range that ends past the object is an error. A missing object is not an error.
+A range that ends past the object is an error. A missing object is not an error. A reader needs only `get` and
+`head`. A writer needs `put` with both conditions, and `list` after it loses a race. Only garbage collection
+needs `delete`.
 
 | Store | Use |
 |---|---|
 | `DirBlobStore::new(dir)` | An index in a folder (the layout `FileBlobStore` of the TypeScript SDK writes) |
 | `MemoryBlobStore::new()` | Tests |
 | `PrefixedBlobStore::new(store, "tenants/a")` | One index of several in one bucket |
-| `CountingBlobStore::new(store)` | Counts the requests and bytes (`counts()`) |
+| `CountingBlobStore::new(store)` | Counts the reads, the writes and their bytes (`counts()`) |
+
+`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a temporary file first, so a
+reader never sees half an object. Its create-only put is a hard link, which fails when the file exists, also for
+another process. Its compare-and-swap is safe within one process only. The etag of a file up to 1 MiB is a hash of
+its bytes, and of a larger file its modification time and size.
 
 The crate has no HTTP client. To read from R2 or S3, implement `BlobStore` over the client your program already
 has. Give `get_ranges` if the store can read several ranges in one request: a cold vector query then needs fewer

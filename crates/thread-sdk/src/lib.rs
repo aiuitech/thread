@@ -47,5 +47,5 @@ pub use lex::{
 pub use revision::{head_revision, load_rev_state, resolve_target, RevState};
 pub use store::{
     BlobStore, BoxFuture, ByteRange, CountingBlobStore, DirBlobStore, MemoryBlobStore, ObjectHead,
-    PrefixedBlobStore, ReadCounts, StoreError, StoreResult,
+    PrefixedBlobStore, PutOptions, ReadCounts, StoreError, StoreResult,
 };

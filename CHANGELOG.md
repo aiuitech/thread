@@ -11,6 +11,9 @@ from source, runs every check and publishes.
   by key and key listings. Shared fixtures that the TypeScript SDK writes (`sdk/ts/test/fixtures/read`) check that
   both SDKs return the same hits and that a cold Rust query makes no more store requests. See
   [docs/rust-sdk.md](docs/rust-sdk.md).
+- **Rust SDK, store writes.** `BlobStore` gets `put` (create-only and compare-and-swap through `PutOptions`) and
+  `delete`, with default bodies that refuse, so a read-only store keeps compiling. The folder and memory stores
+  write, and the counting store counts writes.
 
 ## 0.2.14 (2026-12-14)
 

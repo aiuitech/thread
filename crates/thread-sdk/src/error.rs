@@ -1,4 +1,4 @@
-//! The error of every reader call.
+//! The error of every reader and writer call.
 
 use std::fmt;
 
@@ -15,6 +15,8 @@ pub enum ErrorKind {
     Corrupt,
     /// The store failed (502).
     Store,
+    /// A write lost to another one (409): the generation exists, or the commit lost the race too many times.
+    Conflict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,13 +41,17 @@ impl Error {
     pub fn corrupt(message: impl Into<String>) -> Error {
         Error::new(ErrorKind::Corrupt, message)
     }
-    /// 404, 400, 500 or 502.
+    pub fn conflict(message: impl Into<String>) -> Error {
+        Error::new(ErrorKind::Conflict, message)
+    }
+    /// 404, 400, 500, 502 or 409.
     pub fn status(&self) -> u16 {
         match self.kind {
             ErrorKind::NotFound => 404,
             ErrorKind::Invalid => 400,
             ErrorKind::Corrupt => 500,
             ErrorKind::Store => 502,
+            ErrorKind::Conflict => 409,
         }
     }
 }
@@ -64,6 +70,7 @@ impl From<StoreError> for Error {
             StoreError::OutOfRange { .. } => ErrorKind::Corrupt,
             StoreError::BadKey(_) => ErrorKind::Invalid,
             StoreError::Io(_) => ErrorKind::Store,
+            StoreError::ReadOnly => ErrorKind::Invalid,
         };
         Error::new(kind, e.to_string())
     }

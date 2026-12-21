@@ -41,6 +41,7 @@ pub struct ObjectHead {
 
 /// Why a store request failed. A missing object is not an error: the read methods return `Ok(None)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StoreError {
     /// A range ends past the object.
     OutOfRange {
@@ -52,6 +53,8 @@ pub enum StoreError {
     BadKey(String),
     /// The store failed (I/O, network).
     Io(String),
+    /// The store does not write (no `put` or `delete`).
+    ReadOnly,
 }
 
 impl fmt::Display for StoreError {
@@ -64,6 +67,7 @@ impl fmt::Display for StoreError {
             ),
             StoreError::BadKey(k) => write!(f, "bad object key {k:?}"),
             StoreError::Io(e) => write!(f, "store: {e}"),
+            StoreError::ReadOnly => write!(f, "this store is read-only"),
         }
     }
 }
@@ -72,6 +76,38 @@ impl std::error::Error for StoreError {}
 
 /// The result of a store request.
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Conditions and metadata of a [`BlobStore::put`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutOptions {
+    /// Write only if no object has the key (a create-only put).
+    pub if_absent: bool,
+    /// Write only if the object exists and has this etag (a compare-and-swap).
+    pub if_match: Option<String>,
+    /// The MIME type to store with the object, when the store keeps one.
+    pub content_type: Option<String>,
+}
+
+impl PutOptions {
+    /// A create-only put.
+    pub fn if_absent() -> PutOptions {
+        PutOptions {
+            if_absent: true,
+            ..PutOptions::default()
+        }
+    }
+    /// A compare-and-swap against `etag`.
+    pub fn if_match(etag: impl Into<String>) -> PutOptions {
+        PutOptions {
+            if_match: Some(etag.into()),
+            ..PutOptions::default()
+        }
+    }
+    pub fn with_content_type(mut self, t: &str) -> PutOptions {
+        self.content_type = Some(t.to_string());
+        self
+    }
+}
 
 /// Objects by key, read whole or by range.
 ///
@@ -82,6 +118,10 @@ pub type StoreResult<T> = Result<T, StoreError>;
 ///   GET). Without it, the reader issues one `get` per range, concurrently.
 /// - [`list`](BlobStore::list): the keys under a prefix. Only an open of a generation without
 ///   `idx/current.json` needs it.
+///
+/// Writes are optional too: [`put`](BlobStore::put) and [`delete`](BlobStore::delete) fail with
+/// [`StoreError::ReadOnly`] unless the store has them. The writer needs `put` with both conditions
+/// ([`PutOptions`]); `delete` only garbage collection needs.
 ///
 /// A range that ends past the object is an error ([`StoreError::OutOfRange`]); a missing object is `Ok(None)`.
 /// New methods are added with a default body, so a store written against this version keeps compiling.
@@ -112,6 +152,26 @@ pub trait BlobStore: Send + Sync {
         let _ = prefix;
         None
     }
+
+    /// Writes `data` under `key` when the conditions of `opts` hold. `Ok(Some(head))`: written, with the new
+    /// object's size and etag. `Ok(None)`: a condition failed (the key exists for `if_absent`; it is missing or has
+    /// another etag for `if_match`), and nothing was written. The default refuses ([`StoreError::ReadOnly`]).
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        let _ = (key, data, opts);
+        Box::pin(async { Err(StoreError::ReadOnly) })
+    }
+
+    /// Deletes the object under `key`; a missing object is not an error. The default refuses
+    /// ([`StoreError::ReadOnly`]).
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        let _ = key;
+        Box::pin(async { Err(StoreError::ReadOnly) })
+    }
 }
 
 impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
@@ -135,6 +195,17 @@ impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
     fn list<'a>(&'a self, prefix: &'a str) -> Option<BoxFuture<'a, StoreResult<Vec<String>>>> {
         (**self).list(prefix)
     }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        (**self).put(key, data, opts)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        (**self).delete(key)
+    }
 }
 
 fn slice_range(key: &str, data: &[u8], range: Option<ByteRange>) -> StoreResult<Vec<u8>> {
@@ -157,6 +228,19 @@ fn slice_range(key: &str, data: &[u8], range: Option<ByteRange>) -> StoreResult<
 fn etag_of(data: &[u8], version: u64) -> String {
     format!("{version:x}-{:x}", data.len())
 }
+
+/// FNV-1a 64 of `data` (the etag of a small file: the same bytes give the same etag).
+fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Files up to this size get an etag from their content; larger ones from their modification time and size.
+const DIR_HASH_ETAG_MAX: u64 = 1 << 20;
+
+/// Serializes the conditional writes of the [`DirBlobStore`]s of this process.
+static DIR_WRITES: Mutex<()> = Mutex::new(());
 
 // ---- memory ----
 
@@ -243,6 +327,35 @@ impl BlobStore for MemoryBlobStore {
             .collect();
         Some(Box::pin(async move { Ok(keys) }))
     }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        let mut objects = self.objects.lock().unwrap();
+        let cur = objects.get(key);
+        let ok = match (&opts.if_match, cur) {
+            _ if opts.if_absent && cur.is_some() => false,
+            (Some(etag), Some((d, v))) => etag_of(d, *v) == *etag,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let r = ok.then(|| {
+            let v = self.version.fetch_add(1, Ordering::Relaxed) + 1;
+            objects.insert(key.to_string(), (Arc::new(data.to_vec()), v));
+            ObjectHead {
+                size: data.len() as u64,
+                etag: etag_of(data, v),
+            }
+        });
+        drop(objects);
+        Box::pin(async move { Ok(r) })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        self.remove(key);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 // ---- directory ----
@@ -284,6 +397,91 @@ impl DirBlobStore {
             p.push(part);
         }
         Ok(p)
+    }
+
+    fn head_now(&self, key: &str) -> StoreResult<Option<ObjectHead>> {
+        let path = self.path(key)?;
+        let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {
+                let etag = if m.len() <= DIR_HASH_ETAG_MAX {
+                    let b = std::fs::read(&path).map_err(io)?;
+                    format!("h{:016x}-{:x}", fnv64(&b), b.len())
+                } else {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    format!("t{mtime:x}-{:x}", m.len())
+                };
+                Ok(Some(ObjectHead {
+                    size: m.len(),
+                    etag,
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    /// Writes `data` to a temporary file next to `path` and returns the temporary path.
+    fn stage(&self, key: &str, path: &Path, data: &[u8]) -> StoreResult<PathBuf> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
+        let dir = path
+            .parent()
+            .ok_or_else(|| StoreError::BadKey(key.to_string()))?;
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("object");
+        let tmp = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp, data).map_err(io)?;
+        Ok(tmp)
+    }
+
+    fn put_now(
+        &self,
+        key: &str,
+        data: &[u8],
+        opts: &PutOptions,
+    ) -> StoreResult<Option<ObjectHead>> {
+        let path = self.path(key)?;
+        let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
+        let tmp = self.stage(key, &path, data)?;
+        let _guard = DIR_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let done = if opts.if_absent {
+            // A hard link fails when the target exists: a create-only put that other processes respect too.
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(io(e));
+                }
+            }
+        } else {
+            let ok = match &opts.if_match {
+                Some(etag) => self.head_now(key)?.is_some_and(|h| h.etag == *etag),
+                None => true,
+            };
+            if ok {
+                std::fs::rename(&tmp, &path).map_err(io)?;
+            }
+            ok
+        };
+        let _ = std::fs::remove_file(&tmp);
+        if !done {
+            return Ok(None);
+        }
+        self.head_now(key)
     }
 
     fn read(
@@ -338,25 +536,7 @@ impl BlobStore for DirBlobStore {
         })
     }
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
-        Box::pin(async move {
-            let path = self.path(key)?;
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    Ok(Some(ObjectHead {
-                        size: m.len(),
-                        etag: format!("{mtime:x}-{:x}", m.len()),
-                    }))
-                }
-                Ok(_) => Ok(None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(StoreError::Io(format!("{key}: {e}"))),
-            }
-        })
+        Box::pin(async move { self.head_now(key) })
     }
     fn get_ranges<'a>(
         &'a self,
@@ -398,7 +578,7 @@ impl BlobStore for DirBlobStore {
                         if prefix.starts_with(&format!("{k}/")) || k.starts_with(prefix) {
                             stack.push((entry.path(), k));
                         }
-                    } else if k.starts_with(prefix) {
+                    } else if k.starts_with(prefix) && !is_staged(&k) {
                         out.push(k);
                     }
                 }
@@ -406,6 +586,30 @@ impl BlobStore for DirBlobStore {
             Ok(out)
         }))
     }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        Box::pin(async move { self.put_now(key, data, &opts) })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let path = self.path(key)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StoreError::Io(format!("{key}: {e}"))),
+            }
+        })
+    }
+}
+
+/// A temporary file of a put in progress (`.{name}.{pid}.{n}.tmp`), which listings leave out.
+fn is_staged(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    name.starts_with('.') && name.ends_with(".tmp")
 }
 
 // ---- prefix ----
@@ -492,11 +696,28 @@ impl<S: BlobStore> BlobStore for PrefixedBlobStore<S> {
                 .collect())
         }))
     }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        Box::pin(async move {
+            let k = format!("{}{key}", self.prefix);
+            self.inner.put(&k, data, opts).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let k = format!("{}{key}", self.prefix);
+            self.inner.delete(&k).await
+        })
+    }
 }
 
 // ---- counting ----
 
-/// Counts of the requests a [`CountingBlobStore`] passed on.
+/// Counts of the requests a [`CountingBlobStore`] passed on (reads and writes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadCounts {
     /// Every request: `get`, `get_ranges`, `head` and `list` (a miss counts too).
@@ -507,6 +728,13 @@ pub struct ReadCounts {
     pub lists: u64,
     /// Bytes returned.
     pub bytes: u64,
+    /// Writes: every `put`, those with a condition (`if_absent` or `if_match`), those refused by their
+    /// condition, the bytes written, and `delete`s.
+    pub puts: u64,
+    pub conditional_puts: u64,
+    pub refused_puts: u64,
+    pub bytes_written: u64,
+    pub deletes: u64,
 }
 
 /// Another store that counts the requests it passes on (how many reads a cold query costs).
@@ -593,5 +821,34 @@ impl<S: BlobStore> BlobStore for CountingBlobStore<S> {
             self.add(|c| c.lists += 1);
             r
         }))
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        Box::pin(async move {
+            let conditional = opts.if_absent || opts.if_match.is_some();
+            let r = self.inner.put(key, data, opts).await;
+            let refused = matches!(r, Ok(None));
+            let written = matches!(r, Ok(Some(_)));
+            self.add(|c| {
+                c.puts += 1;
+                c.conditional_puts += conditional as u64;
+                c.refused_puts += refused as u64;
+                if written {
+                    c.bytes_written += data.len() as u64;
+                }
+            });
+            r
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let r = self.inner.delete(key).await;
+            self.add(|c| c.deletes += 1);
+            r
+        })
     }
 }
