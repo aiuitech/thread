@@ -379,7 +379,11 @@ impl DirBlobStore {
 
     /// The file of `key`; refuses keys that would leave the root.
     pub fn path(&self, key: &str) -> StoreResult<PathBuf> {
-        if key.is_empty() || key.starts_with('/') || key.contains('\\') {
+        if key.is_empty()
+            || key.starts_with('/')
+            || key.contains('\\')
+            || key.split('/').next() == Some(STAGING_DIR)
+        {
             return Err(StoreError::BadKey(key.to_string()));
         }
         let mut p = self.root.clone();
@@ -400,51 +404,81 @@ impl DirBlobStore {
     }
 
     fn head_now(&self, key: &str) -> StoreResult<Option<ObjectHead>> {
+        use std::io::Read;
         let path = self.path(key)?;
         let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
-        match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => {
-                let etag = if m.len() <= DIR_HASH_ETAG_MAX {
-                    let b = std::fs::read(&path).map_err(io)?;
-                    format!("h{:016x}-{:x}", fnv64(&b), b.len())
-                } else {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    format!("t{mtime:x}-{:x}", m.len())
-                };
-                Ok(Some(ObjectHead {
-                    size: m.len(),
-                    etag,
-                }))
-            }
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io(e)),
+        // One handle for the size and the etag, so both describe the same version of the file.
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(e)),
+        };
+        let m = f.metadata().map_err(io)?;
+        if !m.is_file() {
+            return Ok(None);
         }
+        if m.len() <= DIR_HASH_ETAG_MAX {
+            let mut b = Vec::with_capacity(m.len() as usize);
+            f.read_to_end(&mut b).map_err(io)?;
+            return Ok(Some(ObjectHead {
+                size: b.len() as u64,
+                etag: hash_etag(&b),
+            }));
+        }
+        Ok(Some(ObjectHead {
+            size: m.len(),
+            etag: time_etag(&m),
+        }))
     }
 
-    /// Writes `data` to a temporary file next to `path` and returns the temporary path.
-    fn stage(&self, key: &str, path: &Path, data: &[u8]) -> StoreResult<PathBuf> {
+    /// Writes `data` to a new file in the staging directory (created exclusively) and returns its path and the
+    /// head the object will have.
+    fn stage(&self, key: &str, data: &[u8]) -> StoreResult<(PathBuf, ObjectHead)> {
+        use std::io::Write;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
-        let dir = path
-            .parent()
-            .ok_or_else(|| StoreError::BadKey(key.to_string()))?;
-        std::fs::create_dir_all(dir).map_err(io)?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("object");
-        let tmp = dir.join(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&tmp, data).map_err(io)?;
-        Ok(tmp)
+        let dir = self.root.join(STAGING_DIR);
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        for _ in 0..64 {
+            let tmp = dir.join(format!(
+                "{}.{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut f = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(e)),
+            };
+            let r = f
+                .write_all(data)
+                .and_then(|_| f.sync_all())
+                .and_then(|_| f.metadata());
+            let m = match r {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(io(e));
+                }
+            };
+            let etag = if m.len() <= DIR_HASH_ETAG_MAX {
+                hash_etag(data)
+            } else {
+                time_etag(&m)
+            };
+            return Ok((
+                tmp,
+                ObjectHead {
+                    size: data.len() as u64,
+                    etag,
+                },
+            ));
+        }
+        Err(StoreError::Io(format!("{key}: no free staging name")))
     }
 
     fn put_now(
@@ -455,33 +489,38 @@ impl DirBlobStore {
     ) -> StoreResult<Option<ObjectHead>> {
         let path = self.path(key)?;
         let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
-        let tmp = self.stage(key, &path, data)?;
-        let _guard = DIR_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        let done = if opts.if_absent {
-            // A hard link fails when the target exists: a create-only put that other processes respect too.
-            match std::fs::hard_link(&tmp, &path) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(io(e));
-                }
-            }
-        } else {
-            let ok = match &opts.if_match {
-                Some(etag) => self.head_now(key)?.is_some_and(|h| h.etag == *etag),
-                None => true,
-            };
-            if ok {
-                std::fs::rename(&tmp, &path).map_err(io)?;
-            }
-            ok
-        };
-        let _ = std::fs::remove_file(&tmp);
-        if !done {
+        if opts.if_absent && opts.if_match.is_some() {
+            // Both conditions cannot hold: an object that has an etag exists.
             return Ok(None);
         }
-        self.head_now(key)
+        let _guard = DIR_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        // The conditions are checked before anything is written or any directory is made.
+        if let Some(etag) = &opts.if_match {
+            if !self.head_now(key)?.is_some_and(|h| h.etag == *etag) {
+                return Ok(None);
+            }
+        }
+        if opts.if_absent && std::fs::symlink_metadata(&path).is_ok() {
+            return Ok(None);
+        }
+        let (tmp, head) = self.stage(key, data)?;
+        let r = (|| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            if opts.if_absent {
+                // A hard link fails when the target exists: a create-only put that other processes respect too.
+                match std::fs::hard_link(&tmp, &path) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => Err(e),
+                }
+            } else {
+                std::fs::rename(&tmp, &path).map(|_| true)
+            }
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        Ok(r.map_err(io)?.then_some(head))
     }
 
     fn read(
@@ -575,10 +614,13 @@ impl BlobStore for DirBlobStore {
                         .file_type()
                         .map_err(|e| StoreError::Io(e.to_string()))?;
                     if ft.is_dir() {
+                        if k == STAGING_DIR {
+                            continue;
+                        }
                         if prefix.starts_with(&format!("{k}/")) || k.starts_with(prefix) {
                             stack.push((entry.path(), k));
                         }
-                    } else if k.starts_with(prefix) && !is_staged(&k) {
+                    } else if k.starts_with(prefix) {
                         out.push(k);
                     }
                 }
@@ -597,6 +639,7 @@ impl BlobStore for DirBlobStore {
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             let path = self.path(key)?;
+            let _guard = DIR_WRITES.lock().unwrap_or_else(|e| e.into_inner());
             match std::fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -606,10 +649,21 @@ impl BlobStore for DirBlobStore {
     }
 }
 
-/// A temporary file of a put in progress (`.{name}.{pid}.{n}.tmp`), which listings leave out.
-fn is_staged(key: &str) -> bool {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    name.starts_with('.') && name.ends_with(".tmp")
+/// The directory under the root where puts stage their files. It is not a key: `path` refuses keys under it and
+/// listings leave it out.
+const STAGING_DIR: &str = ".thread-staging";
+
+fn hash_etag(data: &[u8]) -> String {
+    format!("h{:016x}-{:x}", fnv64(data), data.len())
+}
+
+fn time_etag(m: &std::fs::Metadata) -> String {
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("t{mtime:x}-{:x}", m.len())
 }
 
 // ---- prefix ----

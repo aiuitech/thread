@@ -107,9 +107,10 @@ needs `delete`.
 | `PrefixedBlobStore::new(store, "tenants/a")` | One index of several in one bucket |
 | `CountingBlobStore::new(store)` | Counts the reads, the writes and their bytes (`counts()`) |
 
-`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a temporary file first, so a
-reader never sees half an object. Its create-only put is a hard link, which fails when the file exists, also for
-another process. Its compare-and-swap is safe within one process only. The etag of a file up to 1 MiB is a hash of
+`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a file in `.thread-staging/`
+under its root first, so a reader never sees half an object; that directory is not a key. Its create-only put is a
+hard link, which fails when the file exists, also for another process. It checks a compare-and-swap before it
+writes anything, and it is safe within one process only. A put with both conditions never writes. The etag of a file up to 1 MiB is a hash of
 its bytes, and of a larger file its modification time and size.
 
 The crate has no HTTP client. To read from R2 or S3, implement `BlobStore` over the client your program already

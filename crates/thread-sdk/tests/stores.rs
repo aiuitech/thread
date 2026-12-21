@@ -238,3 +238,46 @@ fn a_store_without_writes_refuses() {
     );
     assert_eq!(block_on(s.delete("x")), Err(StoreError::ReadOnly));
 }
+
+/// The folder store's staging stays out of the key space, and a refused put leaves no trace.
+#[test]
+fn directory_store_writes_leave_other_keys_alone() {
+    use thread_sdk::PutOptions;
+    let dir = std::env::temp_dir().join(format!("thread-sdk-staging-{}", std::process::id()));
+    let s = DirBlobStore::new(&dir);
+    let put = |k: &'static str, o: PutOptions| block_on(s.put(k, b"data", o));
+    // Objects whose names look like temporary files are ordinary objects.
+    for k in [".x.0.tmp", "w/.draft.tmp"] {
+        assert!(put(k, PutOptions::default()).unwrap().is_some());
+    }
+    assert!(put("w/x", PutOptions::if_match("missing"))
+        .unwrap()
+        .is_none());
+    assert_eq!(block_on(s.get(".x.0.tmp", None)).unwrap().unwrap(), b"data");
+    let mut listed = block_on(s.list("").unwrap()).unwrap();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![".x.0.tmp".to_string(), "w/.draft.tmp".to_string()]
+    );
+    // The staging directory is not a key.
+    assert!(matches!(
+        put(".thread-staging/x", PutOptions::default()),
+        Err(StoreError::BadKey(_))
+    ));
+    // Both conditions together never hold, and nothing is written.
+    let both = PutOptions {
+        if_absent: true,
+        if_match: Some("e".into()),
+        content_type: None,
+    };
+    assert!(put("both", both).unwrap().is_none());
+    assert_eq!(block_on(s.head("both")).unwrap(), None);
+    // A refused compare-and-swap makes no directory: a create-only put of that name still works.
+    assert!(put("a/b", PutOptions::if_match("missing"))
+        .unwrap()
+        .is_none());
+    assert_eq!(block_on(s.head("a")).unwrap(), None);
+    assert!(put("a", PutOptions::if_absent()).unwrap().is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
