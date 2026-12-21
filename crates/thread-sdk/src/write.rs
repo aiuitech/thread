@@ -772,7 +772,7 @@ pub struct CreateGenerationOptions {
     pub dim: Option<u32>,
     /// `manifest.embedding`, the embedding configuration: an object with `provider` (`workers-ai`, `openai` or
     /// `custom`), `model` and `dim`, and optionally `queryPrefix`, `docPrefix`, `baseUrl`, `options` and `maxBatch`.
-    /// It is checked, and only these fields are stored (credentials never reach the index).
+    /// It is checked, and other fields are dropped. `options` is stored as given: keep credentials out of it.
     pub embedding: Option<JsonValue>,
     /// `manifest.lex`: absent = `{}`; `Some(Null)` = no lexical configuration.
     pub lex: Option<JsonValue>,
@@ -905,8 +905,8 @@ fn schema_from(spec: &JsonValue, prev: Option<&JsonValue>) -> Result<(JsonValue,
     Ok((schema, is_schema))
 }
 
-/// Checks an `embedding` block and returns it with unknown fields dropped (credentials never reach the index), as
-/// the TypeScript `validateEmbeddingConfig` does.
+/// Checks an `embedding` block and returns it with unknown fields dropped (an `apiKey` beside them does not reach the
+/// index; `options` is kept as given), as the TypeScript `validateEmbeddingConfig` does.
 fn embedding_config(c: &JsonValue, dim: Option<u32>) -> Result<JsonValue> {
     if !matches!(c, JsonValue::Object(_)) {
         return Err(Error::invalid(
@@ -2362,7 +2362,8 @@ impl Writer {
             return Err(Error::invalid("maxInputBytes must be positive and finite"));
         }
         let gen = self.gen.clone();
-        let mut built: Option<(String, String, u64, u64, bool, u64)> = None; // forKeys, key, bytes, count, keys, read
+        // forKeys, the keys of the sets the merge applied, key, bytes, count, keys, read
+        let mut built: Option<(String, Vec<String>, String, u64, u64, bool, u64)> = None;
         let mut conflicts = 0;
         let mut use_list = false;
         for attempt in 1..=COMMIT_ATTEMPTS {
@@ -2434,7 +2435,8 @@ impl Writer {
             // bring the set's deleted documents back. A bounded merge keeps the newest addedRev of its run, so readers
             // apply every newer set to it: the merge of an earlier head stays right, and a set that a lost race added
             // must stay outside it. Applied in the merge, it would drop the newest copy of a key in the run, and an
-            // older copy before the run would resolve again.
+            // older copy before the run would resolve again. A set the merge applied that the new head no longer
+            // lists (a rollback) makes the merge wrong in both modes: it is built again.
             let mut cache_keys: Vec<&JsonValue> = segs.iter().collect();
             if max_input_bytes.is_none() {
                 cache_keys.extend(&sets);
@@ -2444,7 +2446,11 @@ impl Writer {
                 .map(seg_key)
                 .collect::<Vec<_>>()
                 .join("|");
-            if built.as_ref().is_none_or(|b| b.0 != for_keys) {
+            let head_sets: Vec<String> = sets.iter().map(seg_key).collect();
+            let reusable = built
+                .as_ref()
+                .is_some_and(|b| b.0 == for_keys && b.1.iter().all(|k| head_sets.contains(k)));
+            if !reusable {
                 let store = self.store.as_ref();
                 let mut parts = Vec::with_capacity(segs.len());
                 for s in &segs {
@@ -2512,9 +2518,17 @@ impl Writer {
                 let key = self
                     .put_unique(&key_segment_base(&gen, rev + 1), &out)
                     .await?;
-                built = Some((for_keys, key, out.len() as u64, count, has_keys, read));
+                built = Some((
+                    for_keys,
+                    head_sets,
+                    key,
+                    out.len() as u64,
+                    count,
+                    has_keys,
+                    read,
+                ));
             }
-            let (_, key, bytes, count, has_keys, read) = built.clone().expect("built");
+            let (_, _, key, bytes, count, has_keys, read) = built.clone().expect("built");
             let added_rev = if max_input_bytes.is_none() {
                 (rev + 1) as f64
             } else {

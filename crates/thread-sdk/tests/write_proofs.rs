@@ -306,6 +306,63 @@ fn a_bounded_compaction_that_races_an_upsert_keeps_the_newest_copy_of_a_key() {
     );
 }
 
+/// A rollback (a new head with the content of an older revision, as the reference Worker's `/build/rollback`) can
+/// commit while a bounded compaction runs. The run keeps its segment keys, but the head no longer lists the delete
+/// that the merge applied: the retry must build the merge again, or the restored document is lost.
+#[test]
+fn a_bounded_compaction_that_races_a_rollback_keeps_the_restored_document() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    block_on(w.upsert(keyed(&["a"], &["alpha galaxy"]))).unwrap();
+    block_on(w.upsert(keyed(&["b"], &["bravo galaxy"]))).unwrap();
+    block_on(w.delete_keys(&["a".into()])).unwrap();
+    let r_store = store.clone();
+    let racing = Racing::new(move || {
+        let s: &dyn BlobStore = r_store.as_ref();
+        let old = block_on(s.get("idx/g/manifest.2.json", None))
+            .unwrap()
+            .unwrap();
+        let mut m = JsonValue::parse(std::str::from_utf8(&old).unwrap()).unwrap();
+        m.set("rev", JsonValue::Number(4.0));
+        m.set("parentRev", JsonValue::Number(3.0));
+        m.set("change", json(r#"{"op":"rollback","toRev":2,"fromRev":3}"#));
+        let body = m.to_json();
+        let etag = block_on(s.head("idx/current.json")).unwrap().unwrap().etag;
+        let c = Commit {
+            gen: "g".into(),
+            rev: 4,
+            parent_rev: Some(3),
+            manifest_key: "idx/g/manifest.4.json".into(),
+            manifest: body.clone().into_bytes(),
+            current: Some(thread_sdk::current_body("g", 4, Some(&body)).into_bytes()),
+            seen_current: Some(thread_sdk::SeenCurrent {
+                etag,
+                gen: "g".into(),
+                rev: 3,
+            }),
+            switch_generation: false,
+            live_count: None,
+        };
+        let out = block_on(StoreCommitter.commit(s, &c)).unwrap();
+        assert!(out.committed && out.current_updated, "{out:?}");
+    });
+    let c = Writer::new(
+        store.clone(),
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let r = block_on(c.compact_segments(Some(1 << 20))).unwrap();
+    assert_eq!((r.merged, r.conflicts, r.rev), (2, 1, 5), "{r:?}");
+    let ix = open(store.clone());
+    assert_eq!(resolves(&ix, &["a", "b"]), [Some(0), Some(1)]);
+    let hits = block_on(ix.lexical_search("galaxy", 10, &LexSearchOptions::default())).unwrap();
+    assert_eq!(hits.hits.len(), 2, "{:?}", hits.hits);
+}
+
 // ---- the live count ----
 
 /// The tracked count equals an exact count after every kind of write.
