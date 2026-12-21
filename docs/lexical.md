@@ -123,8 +123,8 @@ bucket entry: key len varint, key (UTF-8), id varint
 ```
 
 The `terms` directory with an id in place of a posting range. Keys are unique within a section (non-empty, at most
-4096 bytes); across segments the newest live entry of a key wins, so a re-put of a key under the same id replaces its
-document and a deleted id hides its key, through the one tombstone rule. A lookup is one bucket read per key
+4096 bytes). Across segments the newest entry decides. If a tombstone hides its id, the key is absent.
+A full merge also discards any older mappings for that key. A lookup is one bucket read per key
 (coalesced) after the directory; a prefix listing is a binary search to the first bucket and a forward scan over
 contiguous buckets (one range). The design, the id counter (`manifest.nextId`) and the key-value use case:
 [keys.md](keys.md).
@@ -263,7 +263,12 @@ tombstoned id of every set, fit the budget, and leaves the segments before and a
 segment takes the run's newest `addedRev`. The merge applies only the sets up to that rev; readers apply the newer
 ones to the merged segment, and the copies in later segments still win. (A newer set applied in the merge would drop
 the newest copy of a key in the run, and an older copy of that key before the run would resolve again.) A retry after
-a lost commit keeps the merge while its run and those sets are the same. No pair fits: nothing is written (`merged` 0). Peak memory is about three times the budget (the
+a lost commit keeps the merge while the lexical configuration, the run and the applied sets are the same.
+A full merge applies every set, so a concurrent delete or rollback that changes the sets forces a rebuild.
+Both modes check all sets on each attempt, including newer ones that only readers apply. A missing set stops
+the write with status 404. A set with the wrong byte length stops it with status 500.
+
+No pair fits: nothing is written (`merged` 0). Peak memory is about three times the budget (the
 parts, their concatenation, its copy in wasm memory) plus the merged output; repeated calls with the same budget fold
 small segments together until no two adjacent ones fit.
 

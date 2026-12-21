@@ -24,7 +24,11 @@ Every vector in an index, and every query, must come from the same model with th
 models cannot be compared. So the model is written in the index itself, and every reader and writer uses it. A
 wrong model in one service cannot damage your results without anyone noticing.
 
-Your credentials are not in the index. You give them when you open it.
+Give credentials when you open the index. Keep secrets out of the embedding configuration. The index stores
+`options` and `baseUrl` in the manifest. The SDKs reject these field names anywhere in `options`, including
+inside arrays (ignoring case, hyphens and underscores): `apiKey`, `xApiKey`, `authorization`, `token`, `accessToken`,
+`authToken`, `bearerToken`, `password`, `secret` and `clientSecret`. This check cannot detect secrets in values or
+under other names.
 
 ## Choose a provider
 

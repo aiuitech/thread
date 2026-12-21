@@ -403,3 +403,50 @@ def test_compact_segments_bounded_input_keeps_newer_replacements():
         assert cold.compact_segments(max_input_bytes=1).merged == 0
         with pytest.raises(ThreadError):
             cold.compact_segments(max_input_bytes=0)
+
+
+class RacingStore(MemoryBlobStore):
+    """Give the other writer the next manifest slot, after the first writer encoded its objects."""
+    before_commit = None
+
+    def put(self, key, data, **kwargs):
+        if self.before_commit and "/manifest." in key:
+            other, self.before_commit = self.before_commit, None
+            other()
+        return super().put(key, data, **kwargs)
+
+
+def test_upsert_rebuilds_postings_after_tokenizer_change():
+    store = RacingStore()
+    create_lexical_generation(store, "race", {"tokenizer": {"stopwords": "en"}})
+    with open_index(store, cache=False) as ix, open_index(store, cache=False) as other:
+        store.before_commit = lambda: other.configure_lexical({"tokenizer": {"stopwords": None}})
+        assert ix.upsert(ids=[1], texts=["the cat"]).conflicts == 1
+        assert [h.id for h in ix.lexical_search("the", 5).hits] == [1]
+
+
+@pytest.mark.parametrize("mode", ["delete", "missing", "truncated", "empty"])
+def test_compaction_checks_the_winning_delete_on_retry(mode):
+    store = RacingStore()
+    create_lexical_generation(store, "race", {"text": True})
+    with open_index(store, cache=False) as ix:
+        ix.upsert(keys=["a"], texts=["galaxy"])
+        ix.upsert(keys=["b"], texts=["galaxy"])
+
+        def delete():
+            with open_index(store, cache=False) as other:
+                key = other.delete_keys(["a"]).key
+            if mode == "missing":
+                del store.objects[key]
+            elif mode in ("truncated", "empty"):
+                store.put(key, bytes(3 if mode == "truncated" else 0))
+
+        store.before_commit = delete
+        if mode == "delete":
+            assert ix.compact_segments().conflicts == 1
+            assert ix.resolve_keys(["a"]) == {}
+            assert [h.id for h in ix.lexical_search("galaxy", 5).hits] == [1]
+        else:
+            with pytest.raises(ThreadError) as e:
+                ix.compact_segments(max_input_bytes=1 << 20)
+            assert e.value.status == (404 if mode == "missing" else 500)

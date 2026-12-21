@@ -74,7 +74,12 @@ describe("end to end (wasm in node, MemoryBlobStore)", () => {
 		expect(res.stats.rerank).toBe(0);
 		expect(res.stats.slabBytes).toBeGreaterThan(res.stats.scanBytes - 1);
 		expect(await recall(index, b, 20, 10, { nprobe: 8 })).toBeGreaterThanOrEqual(0.95);
+		await index.delete([3]);
 		index.close();
+		const reopened = await thread.open({ store: b.store, cache: false });
+		expect(reopened.revision.manifest.files).toBeUndefined();
+		expect((await reopened.query(b.vectors.subarray(48, 64), { nprobe: 8 })).hits[0].id).not.toBe(3);
+		reopened.close();
 	});
 
 	it("upsert / delete: delta segments, tombstones, replace semantics, refresh on another handle", async () => {

@@ -44,7 +44,54 @@ function referenceBm25(docs: { id: number; tokens: string[] }[], query: string[]
 	return out.sort((a, b) => b.score - a.score || a.id - b.id);
 }
 
+// Give the other writer the next manifest slot, after the first writer encoded its objects.
+function race(store: MemoryBlobStore, other: () => Promise<unknown>) {
+	const put = store.put.bind(store);
+	store.put = async (key, data, opts) => {
+		if (key.includes("/manifest.")) {
+			store.put = put;
+			await other();
+		}
+		return put(key, data, opts);
+	};
+}
+
 describe("lexical-only generation", () => {
+	it("rebuilds postings after losing the first upsert to a tokenizer change", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "race", lex: { tokenizer: { stopwords: "en" } } });
+		const ix = await thread.open({ store, cache: false });
+		const other = await thread.open({ store, cache: false });
+		race(store, () => other.configureLexical({ tokenizer: { stopwords: null } }));
+		expect((await ix.upsert({ ids: [1], texts: ["the cat"] })).conflicts).toBe(1);
+		expect((await ix.lexicalSearch("the", 5)).hits.map(h => h.id)).toEqual([1]);
+		ix.close();
+		other.close();
+	});
+
+	it.each(["delete", "missing", "truncated", "empty"])("checks the winning delete on a compaction retry (%s)", async mode => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "race", lex: { text: true } });
+		const ix = await thread.open({ store, cache: false });
+		await ix.upsert({ keys: ["a"], texts: ["galaxy"] });
+		await ix.upsert({ keys: ["b"], texts: ["galaxy"] });
+		const other = await thread.open({ store, cache: false });
+		race(store, async () => {
+			const { key } = await other.deleteKeys(["a"]);
+			if (mode === "missing") await store.delete(key);
+			if (mode === "truncated" || mode === "empty") await store.put(key, new Uint8Array(mode === "empty" ? 0 : 3));
+		});
+		if (mode === "delete") {
+			expect((await ix.compactSegments()).conflicts).toBe(1);
+			expect((await ix.resolveKeys(["a"])).ids.size).toBe(0);
+			expect((await ix.lexicalSearch("galaxy", 5)).hits.map(h => h.id)).toEqual([1]);
+		} else {
+			await expect(ix.compactSegments({ maxInputBytes: 1 << 20 })).rejects.toMatchObject({ status: mode === "missing" ? 404 : 500 });
+		}
+		ix.close();
+		other.close();
+	});
+
 	it("bounds compaction input and preserves newer replacements after a cold reopen", async () => {
 		const store = new MemoryBlobStore();
 		await createLexicalGeneration({ store, gen: "bounded", lex: { docs: true, text: true } });
@@ -84,6 +131,8 @@ describe("lexical-only generation", () => {
 		const ids = async () => [...(await ix.resolveKeys(["k", "x", "j"])).ids.entries()].sort();
 		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
 		expect((await ix.compactSegments({ maxInputBytes: budget })).merged).toBe(2);
+		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
+		await ix.compactSegments();
 		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
 		ix.close();
 	});

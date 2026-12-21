@@ -21,6 +21,7 @@
       "dim": 16,
       "resolved": { "provider": "custom", "model": "my-model", "dim": 16 }
     },
+    { "name": "nested credential", "config": { "provider": "custom", "model": "m", "dim": 4, "options": { "headers": [{ "API_Key": "example" }] } }, "dim": null, "error": true },
     { "name": "dim mismatch", "config": { "provider": "openai", "model": "text-embedding-3-small", "dim": 1536 }, "dim": 768, "error": true },
     { "name": "unknown provider", "config": { "provider": "cohere", "model": "embed-v3", "dim": 1024 }, "dim": null, "error": true },
     { "name": "no model", "config": { "provider": "openai", "dim": 1536 }, "dim": null, "error": true },

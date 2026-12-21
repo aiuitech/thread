@@ -932,7 +932,25 @@ fn rust_written_fixtures_are_what_the_writer_writes() {
 
 // ---- review cases ----
 
-/// The embedding block keeps only its known fields: credentials never reach the manifest or `idx/current.json`.
+#[test]
+fn embedding_options_reject_nested_credentials_before_writing() {
+    let (mem, store) = strict();
+    let result = block_on(create_generation(
+        store.as_ref(),
+        &CreateGenerationOptions {
+            gen: "e".into(),
+            embedding: Some(json(
+                r#"{"provider":"custom","model":"m","dim":4,"options":{"headers":[{"API_Key":"example"}]}}"#,
+            )),
+            ..CreateGenerationOptions::default()
+        },
+        &fixed_options(),
+    ));
+    assert!(matches!(result, Err(e) if e.message.contains("embedding.options")));
+    assert!(mem.keys().is_empty());
+}
+
+/// The embedding block keeps only its known top-level fields.
 #[test]
 fn an_embedding_block_drops_unknown_fields() {
     let (mem, store) = strict();
@@ -1108,5 +1126,30 @@ fn a_compaction_refuses_a_truncated_tombstone_set() {
     let d = block_on(w.delete_keys(&["a".into()])).unwrap();
     mem.insert(d.key.clone(), vec![0u8; 3]);
     let e = block_on(w.compact_segments(Some(1 << 20))).unwrap_err();
+    assert!(e.message.contains("not a list of u32 ids"), "{e}");
+}
+
+#[test]
+fn a_bounded_retry_checks_a_new_set_even_when_it_reuses_the_merge() {
+    let (mem, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    block_on(w.upsert(keyed(&["a"], &["one"]))).unwrap();
+    block_on(w.upsert(keyed(&["b"], &["two"]))).unwrap();
+    let other = store.clone();
+    let racing = Racing::new(move || {
+        let d = Writer::new(other, "g", fixed_options());
+        let r = block_on(d.delete_keys(&["a".into()])).unwrap();
+        mem.insert(r.key, vec![0; 3]);
+    });
+    let c = Writer::new(
+        store,
+        "g",
+        WriterOptions {
+            committer: Some(racing),
+            ..fixed_options()
+        },
+    );
+    let e = block_on(c.compact_segments(Some(1 << 20))).unwrap_err();
     assert!(e.message.contains("not a list of u32 ids"), "{e}");
 }

@@ -89,6 +89,10 @@ def test_v1_legacy_generation():
         assert res.stats["rerank"] == 0
         assert res.stats["slab_bytes"] >= res.stats["scan_bytes"]
         assert recall(index, b, 20, 10, nprobe=8) >= 0.95
+        index.delete([3])
+    with open_index(b.store, cache=False) as reopened:
+        assert "files" not in reopened.manifest
+        assert reopened.query(row(b.vectors, 3, 16), nprobe=8).hits[0].id != 3
 
 
 def test_vector_input_types():

@@ -276,14 +276,6 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 - `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
   cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
   beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
-- `compact_segments` without `max_input_bytes` builds its merge again when the sets of the head changed after a
-  lost commit (a delete or a rollback committed in between). The TypeScript SDK keeps the merge of its first
-  attempt, which can bring back a document deleted in between, or lose one that a rollback restored. With
-  `max_input_bytes` both SDKs do the same: the merge applies only the sets up to the newest `addedRev` of its run
-  ([Text index](lexical.md)), and a retry keeps it while the run and those sets are the same.
-- An upsert builds its segment again when a commit that it lost to changed the lexical configuration.
-- A write to a format-1 generation of the first layout (no `files`, no slabs table) keeps `files` absent, so the
-  revision stays readable. The TypeScript writer adds `files`.
 - `create_lexical_generation` with a `Null` lexical configuration writes `{}`.
 - `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query
   when a slab hit has a payload that is not empty (it reads a slab's payload layout only for the rerank phase).

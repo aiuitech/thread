@@ -133,7 +133,9 @@ await index.compactSegments();     // the same for the text side, from time to t
 [Run it in production](production.md#run-compaction) explains where to run this.
 
 **3. Write from one place.** Two writers at the same time are safe on a bucket: the store accepts one revision
-and the other writer tries again. (A folder on disk that Node and Python both write to is the exception: see
+and the other writer tries again. If the winning writer changed the lexical configuration, an upsert rebuilds
+its postings with the new configuration. Writes to a first-layout format-1 index without a slabs table keep
+the file names implicit, so readers can still open it. (A folder on disk that Node and Python both write to is the exception: see
 [Write from one place](production.md#write-from-one-place).) But each retry costs time. One writer for each index (a queue consumer, a Durable Object, a
 cron job) is simpler and faster. In a Worker, also keep writes out of the isolates that serve queries: a write
 uses memory that the isolate does not give back.

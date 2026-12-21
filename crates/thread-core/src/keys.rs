@@ -22,12 +22,12 @@
 //! bucket entry: key len varint, key (UTF-8), id varint
 //! ```
 //!
-//! Keys are unique within a section. Across the segments of an index the newest live entry of a
+//! Keys are unique within a section. Across the segments of an index the newest entry of a
 //! key wins (a replaced key is written again in a newer segment under the same id; a deleted id
 //! hides its key through the tombstone rule), exactly like `docs` entries.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Error;
 use crate::source::{ByteSource, Plan, Range, SourceError};
@@ -521,16 +521,20 @@ impl<S: ByteSource> Keys<S> {
 }
 
 /// Rebuilds one `keys` section from several segments given **oldest first**: for a key present in
-/// several, the newest copy wins; entries whose id is in a segment's `skip` set are left out of
-/// that segment.
+/// several, the newest copy decides. If its id is hidden, the key is absent.
 pub fn merge<S: ByteSource>(
     inputs: &[(&Keys<S>, Option<&Tombstones>)],
     bucket_keys: u32,
 ) -> Result<KeysBuilder, Error> {
     let mut b = KeysBuilder::new().bucket_keys(bucket_keys);
+    let mut hidden = BTreeSet::new();
     for (k, skip) in inputs.iter().rev() {
         for (key, id) in k.entries()? {
-            if b.contains(&key) || skip.is_some_and(|t| t.contains(id)) {
+            if b.contains(&key) || hidden.contains(&key) {
+                continue;
+            }
+            if skip.is_some_and(|t| t.contains(id)) {
+                hidden.insert(key);
                 continue;
             }
             b.add(&key, id)?;
@@ -711,9 +715,11 @@ mod tests {
         a.add("k1", 1).unwrap();
         a.add("k2", 2).unwrap();
         a.add("k3", 3).unwrap();
+        a.add("moved", 6).unwrap();
         let mut b = KeysBuilder::new();
         b.add("k2", 2).unwrap(); // re-put under the same id
         b.add("k4", 4).unwrap();
+        b.add("moved", 7).unwrap(); // hiding 7 must not restore 6
         b.add("k5", 55).unwrap(); // a key moved to another id
         let mut c = KeysBuilder::new();
         c.add("k5", 5).unwrap();
@@ -728,7 +734,7 @@ mod tests {
             Keys::open(cb.as_slice()).unwrap(),
         );
         let dead_a = Tombstones::from_ids(&[3]);
-        let dead_b = Tombstones::from_ids(&[55]);
+        let dead_b = Tombstones::from_ids(&[55, 7]);
         let m = merge(
             &[(&ka, Some(&dead_a)), (&kb, Some(&dead_b)), (&kc, None)],
             2,

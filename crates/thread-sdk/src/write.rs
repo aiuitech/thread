@@ -772,7 +772,7 @@ pub struct CreateGenerationOptions {
     pub dim: Option<u32>,
     /// `manifest.embedding`, the embedding configuration: an object with `provider` (`workers-ai`, `openai` or
     /// `custom`), `model` and `dim`, and optionally `queryPrefix`, `docPrefix`, `baseUrl`, `options` and `maxBatch`.
-    /// It is checked, and other fields are dropped. `options` is stored as given: keep credentials out of it.
+    /// It is checked, and other fields are dropped. Common credential names in `options` are rejected. Keep all secrets out of it.
     pub embedding: Option<JsonValue>,
     /// `manifest.lex`: absent = `{}`; `Some(Null)` = no lexical configuration.
     pub lex: Option<JsonValue>,
@@ -905,8 +905,30 @@ fn schema_from(spec: &JsonValue, prev: Option<&JsonValue>) -> Result<(JsonValue,
     Ok((schema, is_schema))
 }
 
+fn has_credential_option(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Object(fields) => fields.iter().any(|(key, value)| {
+            matches!(
+                key.replace(['-', '_'], "").to_ascii_lowercase().as_str(),
+                "apikey"
+                    | "xapikey"
+                    | "authorization"
+                    | "token"
+                    | "accesstoken"
+                    | "authtoken"
+                    | "bearertoken"
+                    | "password"
+                    | "secret"
+                    | "clientsecret"
+            ) || has_credential_option(value)
+        }),
+        JsonValue::Array(items) => items.iter().any(has_credential_option),
+        _ => false,
+    }
+}
+
 /// Checks an `embedding` block and returns it with unknown fields dropped (an `apiKey` beside them does not reach the
-/// index; `options` is kept as given), as the TypeScript `validateEmbeddingConfig` does.
+/// index; `options` is checked for common credential names), as the TypeScript `validateEmbeddingConfig` does.
 fn embedding_config(c: &JsonValue, dim: Option<u32>) -> Result<JsonValue> {
     if !matches!(c, JsonValue::Object(_)) {
         return Err(Error::invalid(
@@ -955,6 +977,11 @@ fn embedding_config(c: &JsonValue, dim: Option<u32>) -> Result<JsonValue> {
     }
     match c.get("options") {
         None => {}
+        Some(options) if has_credential_option(options) => {
+            return Err(Error::invalid(
+                "embedding.options must not contain credentials",
+            ));
+        }
         Some(JsonValue::Object(o)) => {
             if !o.is_empty() {
                 out.set("options", JsonValue::Object(o.clone()));
@@ -2437,21 +2464,57 @@ impl Writer {
                     .fold(f64::MIN, f64::max)
             };
             // The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A full merge
-            // gets addedRev = the new rev, so it applies every set of the head, also one that a lost race added (the
-            // TypeScript SDK reuses the merge of its first head, which can bring a deleted document back). A bounded
+            // gets addedRev = the new rev, so it applies every set, including one a lost race added. A bounded
             // merge keeps the newest addedRev of its run, so it applies only the sets up to that rev. A newer set
             // applied in it would drop the newest copy of a key in the run, and an older copy of the key before the
-            // run would resolve again. The merge is kept for a retry while its run and its sets are the same.
+            // run would resolve again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
             let applied: Vec<&JsonValue> =
                 sets.iter().filter(|t| f(t, "rev") <= added_rev).collect();
-            let for_keys = segs
-                .iter()
+            let for_keys = head
+                .json
+                .get("lex")
+                .into_iter()
+                .chain(segs.iter())
                 .chain(applied.iter().copied())
-                .map(seg_key)
+                .map(JsonValue::to_json)
                 .collect::<Vec<_>>()
                 .join("|");
+            let store = self.store.as_ref();
+            // Every set is read and checked (the new revision lists them all); the merge applies `applied`.
+            let mut tsets = Vec::with_capacity(applied.len());
+            for t in &sets {
+                let k = seg_key(t);
+                let b = store
+                    .get(&k, None)
+                    .await?
+                    .ok_or_else(|| Error::not_found(format!("missing {k}")))?;
+                if b.len() % 4 != 0 {
+                    return Err(Error::corrupt(format!(
+                        "{k}: {} bytes is not a list of u32 ids",
+                        b.len()
+                    )));
+                }
+                if (b.len() / 4) as f64 != f(t, "count") {
+                    return Err(Error::corrupt(format!("{k}: wrong number of u32 ids")));
+                }
+                if f(t, "rev") > added_rev {
+                    continue;
+                }
+                let scope = match t.get("scope").and_then(JsonValue::as_str) {
+                    Some("dense") => TombScope::Dense,
+                    Some("lexical") => TombScope::Lexical,
+                    _ => TombScope::Both,
+                };
+                tsets.push(TombSet {
+                    rev: f(t, "rev") as u64,
+                    ids: b
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                    scope,
+                });
+            }
             if built.as_ref().is_none_or(|b| b.0 != for_keys) {
-                let store = self.store.as_ref();
                 let mut parts = Vec::with_capacity(segs.len());
                 for s in &segs {
                     let k = seg_key(s);
@@ -2463,37 +2526,6 @@ impl Writer {
                     );
                 }
                 let read: u64 = parts.iter().map(|p| p.len() as u64).sum();
-                // Every set is read and checked (the new revision lists them all); the merge applies `applied`.
-                let mut tsets = Vec::with_capacity(applied.len());
-                for t in &sets {
-                    let k = seg_key(t);
-                    let b = store
-                        .get(&k, None)
-                        .await?
-                        .ok_or_else(|| Error::not_found(format!("missing {k}")))?;
-                    if b.len() % 4 != 0 {
-                        return Err(Error::corrupt(format!(
-                            "{k}: {} bytes is not a list of u32 ids",
-                            b.len()
-                        )));
-                    }
-                    if f(t, "rev") > added_rev {
-                        continue;
-                    }
-                    let scope = match t.get("scope").and_then(JsonValue::as_str) {
-                        Some("dense") => TombScope::Dense,
-                        Some("lexical") => TombScope::Lexical,
-                        _ => TombScope::Both,
-                    };
-                    tsets.push(TombSet {
-                        rev: f(t, "rev") as u64,
-                        ids: b
-                            .chunks_exact(4)
-                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect(),
-                        scope,
-                    });
-                }
                 let tomb = TombState::new(tsets);
                 let skips: Vec<Option<Tombstones>> = segs
                     .iter()

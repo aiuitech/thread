@@ -43,6 +43,19 @@ HttpPost = Callable[[str, dict[str, str], bytes], tuple[int, bytes]]
 Rows = list[array]
 
 
+_CREDENTIAL_NAMES = {"apikey", "xapikey", "authorization", "token", "accesstoken",
+                     "authtoken", "bearertoken", "password", "secret", "clientsecret"}
+
+
+def _has_credential_option(value: Any) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_has_credential_option(item) for item in value)
+    return isinstance(value, dict) and any(
+        str(k).replace("-", "").replace("_", "").lower() in _CREDENTIAL_NAMES or _has_credential_option(v)
+        for k, v in value.items()
+    )
+
+
 def validate_embedding_config(c: Any, dim: int | None = None) -> dict[str, Any]:
     """Checks an `embedding` block and returns it with unknown fields dropped. `dim` (the generation's) must match
     `config["dim"]` when given."""
@@ -67,6 +80,8 @@ def validate_embedding_config(c: Any, dim: int | None = None) -> dict[str, Any]:
     options = c.get("options")
     if options is not None and not isinstance(options, dict):
         raise ThreadError("embedding.options must be an object", 400)
+    if _has_credential_option(options):
+        raise ThreadError("embedding.options must not contain credentials", 400)
     mb = c.get("maxBatch")
     if mb is not None and (isinstance(mb, bool) or not isinstance(mb, int) or mb < 1):
         raise ThreadError("embedding.maxBatch must be an integer >= 1", 400)

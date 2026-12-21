@@ -13,6 +13,7 @@ import type * as W from "./wasm/thread.js";
 import { defineAttrs, packAttrs, schemaExtends, validateSchema, type AttrFieldSpec, type AttrSchema, type AttrValues } from "./attrs.js";
 import { chunkIndexOf, chunkKey, chunkText, resolveChunkOptions, type ChunkOptions } from "./chunk.js";
 import type { EmbedKind } from "./embed.js";
+import { getRequired } from "./revision.js";
 import { buildTombState, currentBody, hasDense, idUnion, keys, manifestFiles, parseCurrent, parseManifest, resolveLexConfig, tombForSegment, ThreadError, type CurrentPointer, type IndexFiles, type LexConfig, type Manifest, type ResolvedLexConfig, type SegmentRef, type TombRef, type TombScope, FEATURE_SCOPED_TOMBSTONES } from "./wire.js";
 export { CREATE_DEFAULTS, createGeneration, type CreateGenerationOptions, type CreateGenerationResult, type SlabWasm } from "./create.js";
 
@@ -292,6 +293,10 @@ export async function commitRev(ctx: WriterContext, make: (head: { rev: number; 
 		if (next === null) return { rev: head, manifest: base, manifestKey: keys.manifest(gen, head), manifestBytes: mb.byteLength, conflicts, casConflicts: 0, currentUpdated: false };
 		const rev = head + 1;
 		const manifest: Manifest = { ...next, gen, rev, parentRev: head, updatedAt: new Date().toISOString() };
+		// The first dense layout has implicit file names and no slabs table.
+		if (!base.files && (base.format ?? 1) === 1 && hasDense(base) && manifest.files?.slabs === keys.slabsTable(gen, 0) && !(await store.head(manifest.files.slabs))) {
+			delete manifest.files;
+		}
 		const body = JSON.stringify(manifest);
 		const key = keys.manifest(gen, rev);
 		if (await putIfAbsent(store, key, body, "application/json")) {
@@ -676,9 +681,13 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 			input = rest;
 		}
 		const st: { batch: Batch | null; delta: EncodedDelta | null; seg: EncodedSegment | null; seq: number; tombKey: string | null; tombBytes: number; idsKey: string; idsRev: number; allocated: number; stale: Uint32Array; staleRev: number; attrsRev: number } = { batch: null, delta: null, seg: null, seq: 0, tombKey: null, tombBytes: 0, idsKey: "", idsRev: -1, allocated: 0, stale: new Uint32Array(0), staleRev: -1, attrsRev: -1 };
+		let segmentConfig: string | undefined;
 		const c = await commitRev(ctx, async ({ rev, manifest, files }) => {
 			const lex = resolveLexConfig(manifest);
 			const batch = (st.batch ??= prepareBatch(input, hasDense(manifest) ? manifest.dim : 0, lex, manifest.attrs ? validateSchema(manifest.attrs) : null));
+			const config = JSON.stringify(manifest.lex);
+			if (segmentConfig !== config) st.seg = null;
+			segmentConfig = config;
 			const wantSeg = scope !== "dense" && lex !== null && (batch.texts !== null || batch.metas !== null || batch.keys !== null);
 			if (scope === "lexical" && !lex) throw new ThreadError(`scope "lexical" needs a lexical configuration`, 400);
 			const next = inherit(manifest);
@@ -734,8 +743,8 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 				st.delta = null;
 				st.seg = null;
 			}
-			// The delta and the segment are reused across retries (unless the means/codebook or the ids changed
-			// under us); the tombstone set is keyed by the rev, so it is rewritten for every attempt.
+			// Reuse the delta and segment while their inputs (ids, routing and lexical configuration) match.
+			// The tombstone set is keyed by the revision, so each attempt writes it again.
 			const tombIds = replace ? (st.stale.length ? Uint32Array.from(new Set([...batch.ids, ...st.stale])) : batch.ids) : st.stale;
 			const tombScope: TombScope | undefined = scope === "both" ? undefined : scope;
 			const tb = tombIds.length ? tombBytes(w, tombIds) : null;
@@ -860,9 +869,15 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 		// The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge
 		// keeps the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it
 		// would drop the newest copy of a key in the run, and an older copy of the key before the run would resolve
-		// again. The merge is kept for a retry while its run and its sets are the same.
+		// again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
 		const applied = sets.filter((t) => t.rev <= addedRev);
-		const forKeys = [...segs, ...(opts.maxInputBytes === undefined ? [] : applied)].map((s) => s.key).join("|");
+		const forKeys = JSON.stringify([manifest.lex, segs, applied]);
+		// Even a reused bounded merge must check the newer sets that readers will need.
+		const allSets = await Promise.all(sets.map(async (t) => {
+			const b = await getRequired(store, t.key);
+			if (b.byteLength % 4 !== 0 || b.byteLength !== t.count * 4) throw new ThreadError(`${t.key}: expected ${t.count} u32 ids`);
+			return { rev: t.rev, ids: new Uint32Array(Uint8Array.from(b).buffer), ...(t.scope ? { scope: t.scope } : {}) };
+		}));
 		if (!built || built.forKeys !== forKeys) {
 			const parts = await Promise.all(
 				segs.map(async (s) => {
@@ -872,8 +887,6 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 				}),
 			);
 			readBytes = parts.reduce((a, b) => a + b.byteLength, 0);
-			// Every set is read (the new revision lists them all, so a broken one fails here); the merge applies `applied`.
-			const allSets = await Promise.all(sets.map(async (t) => ({ rev: t.rev, ids: new Uint32Array((await store.get(t.key))!.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) })));
 			const tombSets = allSets.filter((t) => t.rev <= addedRev);
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
 			const concat = new Uint8Array(readBytes);

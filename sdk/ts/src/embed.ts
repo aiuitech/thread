@@ -74,6 +74,13 @@ export interface EmbedOptions {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
+const credentialNames = new Set(["apikey", "xapikey", "authorization", "token", "accesstoken", "authtoken", "bearertoken", "password", "secret", "clientsecret"]);
+
+function hasCredentialOption(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(hasCredentialOption);
+	return isObj(value) && Object.entries(value).some(([k, v]) => credentialNames.has(k.replace(/[-_]/g, "").toLowerCase()) || hasCredentialOption(v));
+}
+
 /**
  * Checks an `embedding` block and returns it with unknown fields dropped. `dim` (the generation's) must match
  * `config.dim` when given.
@@ -88,6 +95,7 @@ export function validateEmbeddingConfig(c: unknown, dim?: number): EmbeddingConf
 	if (dim !== undefined && c.dim !== dim) throw new ThreadError(`embedding.dim ${String(c.dim)} does not match the generation's dim ${dim}`, 400);
 	for (const f of ["queryPrefix", "docPrefix", "baseUrl"] as const) if (c[f] !== undefined && typeof c[f] !== "string") throw new ThreadError(`embedding.${f} must be a string`, 400);
 	if (c.options !== undefined && !isObj(c.options)) throw new ThreadError("embedding.options must be an object", 400);
+	if (hasCredentialOption(c.options)) throw new ThreadError("embedding.options must not contain credentials", 400);
 	if (c.maxBatch !== undefined && (!Number.isInteger(c.maxBatch) || (c.maxBatch as number) < 1)) throw new ThreadError("embedding.maxBatch must be an integer >= 1", 400);
 	const out: EmbeddingConfig = { provider: provider as EmbeddingProvider, model: c.model, dim: c.dim as number };
 	if (c.queryPrefix) out.queryPrefix = c.queryPrefix as string;

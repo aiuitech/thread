@@ -262,6 +262,11 @@ def _commit_rev(ctx: WriterContext, make: Callable[[int, dict[str, Any], dict[st
             return _Commit(head, base, keys.manifest(gen, head), len(mb), conflicts, 0, False)
         rev = head + 1
         manifest = {**nxt, "gen": gen, "rev": rev, "parentRev": head, "updatedAt": _now_iso()}
+        # The first dense layout has implicit file names and no slabs table.
+        if (not base.get("files") and (base.get("format") or 1) == 1 and has_dense(base)
+                and manifest.get("files", {}).get("slabs") == keys.slabs_table(gen, 0)
+                and store.head(manifest["files"]["slabs"]) is None):
+            del manifest["files"]
         body = dumps(manifest)
         key = keys.manifest(gen, rev)
         if _put_if_absent(store, key, body, "application/json"):
@@ -686,6 +691,9 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
             st["batch"] = _prepare_batch(ids, vectors, attrs, payloads, texts, metas,
                                          manifest["dim"] if has_dense(manifest) else 0, lex, schema, keys_)
         batch: _Batch = st["batch"]
+        if st.get("segment_config") != manifest.get("lex"):
+            st["seg"] = None
+            st["segment_config"] = manifest.get("lex")
         want_seg = scope != "dense" and lex is not None and (batch.texts is not None or batch.metas is not None
                                                             or batch.keys is not None)
         if scope == "lexical" and lex is None:
@@ -745,8 +753,8 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
         ids_key = batch.ids.tobytes()
         if ids_key != st["ids_key"]:
             st["ids_key"], st["delta"], st["seg"] = ids_key, None, None
-        # The delta and the segment are reused across retries (unless the means/codebook or the ids changed under
-        # us); the tombstone set is keyed by the rev, so it is rewritten for every attempt.
+        # Reuse the delta and segment while their inputs (ids, routing and lexical configuration) match.
+        # The tombstone set is keyed by the revision, so each attempt writes it again.
         stale: array = st["stale"]
         tomb_ids = (array("I", sorted(set(batch.ids) | set(stale))) if len(stale) else batch.ids) if replace else stale
         tb = _tomb_bytes(tomb_ids) if len(tomb_ids) else None
@@ -959,10 +967,21 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
         # The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge keeps
         # the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it would
         # drop the newest copy of a key in the run, and an older copy of the key before the run would resolve again.
-        # The merge is kept for a retry while its run and its sets are the same.
+        # The merge is kept for a retry while the run, applied sets and lexical configuration match.
         applied = [t for t in sets if t["rev"] <= added]
-        for_keys = "|".join(s["key"] for s in [*segs, *([] if max_input_bytes is None else applied)])
+        for_keys = (manifest.get("lex"), segs, applied)
         built = st["built"]
+        # A reused bounded merge must still check the newer sets that readers will need.
+        tomb_sets = []
+        for t in sets:
+            tb = store.get(t["key"])
+            if tb is None:
+                raise ThreadError(f"missing {t['key']}", 404)
+            ids = u32_array(tb, t["key"])
+            if len(ids) != t["count"]:
+                raise ThreadError(f"{t['key']}: expected {t['count']} u32 ids", 500)
+            if t["rev"] <= added:
+                tomb_sets.append((t["rev"], ids))
         if built is None or built["for_keys"] != for_keys:
             parts = []
             for s, p in zip(segs, ctx.io.map(lambda s: store.get(s["key"]), segs)):
@@ -970,16 +989,6 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
                     raise ThreadError(f"missing segment {s['key']}", 404)
                 parts.append(p)
             st["read_bytes"] = sum(len(p) for p in parts)
-            # Every set is read (the new revision lists them all, so a broken one fails here); the merge applies
-            # `applied`.
-            tomb_sets = []
-            for t in sets:
-                tb = store.get(t["key"])
-                if tb is None:
-                    raise ThreadError(f"missing {t['key']}", 404)
-                ids = u32_array(tb, t["key"])
-                if t["rev"] <= added:
-                    tomb_sets.append((t["rev"], ids))
             tomb = build_tomb_state(tomb_sets, [t.get("scope") for t in applied]) if tomb_sets else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
             out = _native.merge_segments(parts, tombs, dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths,
