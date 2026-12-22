@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/thread-core", "crates/thread-wasm", "crates/thread-cli", "crates/thread-py", "crates/thread-sdk"]
 
 [workspace.package]
-version = "0.2.14"
+version = "0.2.15"
 edition = "2021"
 license = "MIT"
 

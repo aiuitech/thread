@@ -6,6 +6,12 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+## 0.2.15 (2026-12-21)
+
+- **A write that meets a competing revision is built again** (TypeScript, Python and Rust). When the commit finds a
+  newer revision, the writer checks what the write was built from, and builds it again when those inputs changed.
+- **Embedding options refuse common credential names** (TypeScript, Python and Rust), so a key does not get into a
+  public manifest.
 - **Bounded segment compaction.** `compactSegments({ maxInputBytes })` (TypeScript, Python and Rust) applies in its
   merge only the tombstone sets up to the newest `addedRev` of its run, and leaves the newer ones to the readers.
   Before, a newer set that hid the newest copy of a key in the run dropped that copy, and an older copy of the key
