@@ -109,6 +109,19 @@ describe("bulk build of a dense generation", () => {
 		ix.close();
 	});
 
+	it("checks the embedding block before it stages anything, and stores its known fields only", async () => {
+		const store = new MemoryBlobStore();
+		const embedding = { provider: "openai", model: "m", dim: 16 } as const;
+		const start = (e: unknown, dim?: number) => thread.bulkBuild({ store, gen: "e1", embedding: e as never, ...(dim ? { dim } : {}), maxBytes: 32 * MiB });
+		await expect(start({ ...embedding, options: { apiKey: "secret" } })).rejects.toMatchObject({ status: 400 });
+		await expect(start({ ...embedding, model: "" })).rejects.toMatchObject({ status: 400 });
+		await expect(start(embedding, 32)).rejects.toMatchObject({ status: 400 });
+		expect(await store.head("build/e1/state.json")).toBeNull();
+		const b = await start({ ...embedding, options: { dimensions: 16 }, apiKey: "secret" });
+		expect(b.state.create.embedding).toEqual({ ...embedding, options: { dimensions: 16 } });
+		expect(new TextDecoder().decode((await store.get("build/e1/state.json"))!)).not.toContain("secret");
+	});
+
 	it("refuses what it could not finish within the budget, before staging it", async () => {
 		const dim = 1024;
 		const store = new MemoryBlobStore();

@@ -11,6 +11,13 @@ from source, runs every check and publishes.
   segment before the run maps the key to another live id. Before, the merge left the key out and the older id resolved
   again. This needs two ids with the same key (upserts with `ids`). `commitMergedSegment` makes the same check when it
   gets `hiddenKeys`; the wasm and the Python extension have `merge_hidden_keys` to compute them.
+- **`bulkBuild` checks its `embedding` block when it starts** (TypeScript), not after it embedded and clustered the
+  documents. It stores only the known fields of the block in the state of the build.
+- **An index whose stored `options` use a reserved credential name still reads** (TypeScript and Python).
+  `readEmbeddingConfig` / `read_embedding_config` check the block of an existing manifest and leave those fields out,
+  and the example Worker uses it. The embedders do not send those fields to the provider: give the credential to `open`.
+- **The credential name check folds case the same way in the three SDKs**: Unicode lower case. Before, the Rust SDK
+  folded ASCII only, and accepted a name with a Kelvin sign.
 
 ## 0.2.15 (2026-12-21)
 

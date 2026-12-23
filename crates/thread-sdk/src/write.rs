@@ -960,11 +960,13 @@ fn schema_from(spec: &JsonValue, prev: Option<&JsonValue>) -> Result<(JsonValue,
     Ok((schema, is_schema))
 }
 
+/// Whether a field of `embedding.options` has a common credential name, without its hyphens and underscores and in
+/// Unicode lower case (the TypeScript and Python SDKs fold the same way).
 fn has_credential_option(value: &JsonValue) -> bool {
     match value {
         JsonValue::Object(fields) => fields.iter().any(|(key, value)| {
             matches!(
-                key.replace(['-', '_'], "").to_ascii_lowercase().as_str(),
+                key.replace(['-', '_'], "").to_lowercase().as_str(),
                 "apikey"
                     | "xapikey"
                     | "authorization"

@@ -20,7 +20,7 @@
  * replaces what an earlier attempt wrote). One step at a time: a second concurrent step fails with 409.
  */
 import { compactionLimits, type CompactionLimits, type CompactResult } from "./compact.js";
-import type { EmbeddingConfig } from "./embed.js";
+import { validateEmbeddingConfig, type EmbeddingConfig } from "./embed.js";
 import type { Thread, ThreadIndex } from "./index.js";
 import type { BlobStore } from "./store.js";
 import type { AttrFieldSpec, AttrSchema, AttrValues } from "./attrs.js";
@@ -192,9 +192,10 @@ export async function openBulkBuild(thread: Thread, opts: BulkBuildOptions): Pro
 	const cur = await readState(store, gen);
 	if (cur) return new BulkBuild(thread, store, cur.state, cur.etag, opts.owner);
 	if (await store.head(keys.manifest(gen, 0))) throw new ThreadError(`generation ${gen} already exists`, 409);
-	const dim = opts.embedding?.dim ?? opts.dim;
+	// The check createGeneration makes in the `create` phase, before the documents are embedded and clustered.
+	const embedding = opts.embedding !== undefined ? validateEmbeddingConfig(opts.embedding, opts.dim) : undefined;
+	const dim = embedding?.dim ?? opts.dim;
 	if (dim === undefined || !Number.isInteger(dim) || dim < 2 || dim % 2 !== 0) throw new ThreadError("a bulk build needs an even vector size (embedding.dim or dim)", 400);
-	if (opts.embedding && opts.dim !== undefined && opts.dim !== opts.embedding.dim) throw new ThreadError(`dim ${opts.dim} != embedding.dim ${opts.embedding.dim}`, 400);
 	const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
 	if (!(maxBytes > 0)) throw new ThreadError("maxBytes must be positive", 400);
 	const now = new Date().toISOString();
@@ -210,7 +211,7 @@ export async function openBulkBuild(thread: Thread, opts: BulkBuildOptions): Pro
 		...(opts.cellEntries !== undefined ? { cellEntries: opts.cellEntries } : {}),
 		...(opts.sampleSize !== undefined ? { sampleSize: opts.sampleSize } : {}),
 		iterations: opts.iterations ?? 10,
-		create: { ...(opts.embedding ? { embedding: opts.embedding } : {}), ...(opts.lex !== undefined ? { lex: opts.lex } : {}), ...(opts.attrs ? { attrs: opts.attrs } : {}), ...(opts.profile ? { profile: opts.profile } : {}), ...(opts.compaction ? { compaction: opts.compaction } : {}), ...(opts.defaults ? { defaults: opts.defaults } : {}), ...(opts.notes !== undefined ? { notes: opts.notes } : {}) },
+		create: { ...(embedding ? { embedding } : {}), ...(opts.lex !== undefined ? { lex: opts.lex } : {}), ...(opts.attrs ? { attrs: opts.attrs } : {}), ...(opts.profile ? { profile: opts.profile } : {}), ...(opts.compaction ? { compaction: opts.compaction } : {}), ...(opts.defaults ? { defaults: opts.defaults } : {}), ...(opts.notes !== undefined ? { notes: opts.notes } : {}) },
 		seed: opts.seed ?? 7,
 		createdAt: now,
 		updatedAt: now,

@@ -7,13 +7,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CREATE_DEFAULTS, EMBED_BATCH_DEFAULTS, EMBEDDING_PROVIDERS, MemoryBlobStore, ThreadError, createGeneration, embeddingBatches, embeddingInputs, keys, normalizeRows, resolveEmbedder, splitRows, validateEmbeddingConfig, type BlobStore, type EmbedKind, type EmbeddingConfig } from "../src/index.js";
+import { CREATE_DEFAULTS, EMBED_BATCH_DEFAULTS, EMBEDDING_PROVIDERS, MemoryBlobStore, ThreadError, createGeneration, embeddingBatches, embeddingInputs, keys, normalizeRows, readEmbeddingConfig, resolveEmbedder, splitRows, validateEmbeddingConfig, type BlobStore, type EmbedKind, type EmbeddingConfig } from "../src/index.js";
 import { bruteForce, dot, rng, thread, unitRows } from "./helpers.js";
 
 const fx = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures/embedding.json"), "utf8")) as {
 	providers: string[];
 	batch_defaults: Record<string, number>;
 	configs: { name: string; config: unknown; dim: number | null; resolved?: EmbeddingConfig; error?: boolean }[];
+	read: { name: string; config: EmbeddingConfig; resolved: EmbeddingConfig }[];
 	inputs: { config: EmbeddingConfig; kind: EmbedKind; texts: string[]; inputs: string[] }[];
 	batches: { config: EmbeddingConfig; n: number; batches: number[] }[];
 	create_defaults: { nprobe: number; rerank: number; pc: number };
@@ -62,6 +63,21 @@ describe("embedding config (fixture)", () => {
 			const dim = c.dim ?? undefined;
 			if (c.error) expect(() => validateEmbeddingConfig(c.config, dim)).toThrow(ThreadError);
 			else expect(validateEmbeddingConfig(c.config, dim)).toEqual(c.resolved);
+		});
+	}
+	for (const c of fx.read) {
+		it(`reads ${c.name}, and sends no reserved name`, async () => {
+			expect(() => validateEmbeddingConfig(c.config)).toThrow(/credentials/);
+			expect(readEmbeddingConfig(c.config, 4)).toEqual(c.resolved);
+			expect(() => readEmbeddingConfig(c.config, 5)).toThrow(/does not match/);
+			// The manifest's block as it is stored, which is what an open index gives the embedder.
+			const bodies: Record<string, unknown>[] = [];
+			const f = (async (_: string, init: { body: string }) => {
+				bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+				return new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }), { status: 200 });
+			}) as unknown as typeof fetch;
+			await resolveEmbedder(c.config, { apiKey: "k", fetch: f })(["a"], "query");
+			expect(bodies).toEqual([{ ...(c.resolved.options ?? {}), model: "m", input: ["a"] }]);
 		});
 	}
 	it("prefixes inputs by kind", () => {

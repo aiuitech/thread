@@ -36,7 +36,8 @@ from .store import (
 )
 from .warm import WarmPrefixStore, build_warm_pack, parse_warm_pack, seed_warm_pack, write_warm_pack
 from .embed import (EMBED_BATCH_DEFAULTS, EMBEDDING_PROVIDERS, embedding_batches, embedding_inputs, normalize_rows,
-                    resolve_embedder, split_rows, validate_embedding_config)
+                    read_embedding_config, resolve_embedder, split_rows,
+                    validate_embedding_config)
 from .wire import COMPACTION_PROFILES, CREATE_DEFAULTS, ResolvedLexConfig, ThreadError, keys
 from .write import (
     MAX_UPSERT,
@@ -65,6 +66,7 @@ __all__ = [
     "resolve_embedder",
     "split_rows",
     "validate_embedding_config",
+    "read_embedding_config",
     "ThreadIndex",
     "ThreadError",
     "MissingRanges",

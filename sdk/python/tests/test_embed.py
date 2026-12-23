@@ -13,7 +13,8 @@ import pytest
 
 from thread_sdk import (COMPACTION_PROFILES, CREATE_DEFAULTS, EMBED_BATCH_DEFAULTS, EMBEDDING_PROVIDERS, MemoryBlobStore,
                         ThreadError, create_generation, embedding_batches, embedding_inputs, keys, normalize_rows,
-                        open_index, resolve_embedder, split_rows, validate_embedding_config)
+                        open_index, read_embedding_config, resolve_embedder, split_rows,
+                        validate_embedding_config)
 
 from helpers import brute_force, dot, rng, unit_rows
 
@@ -66,6 +67,24 @@ def test_config(case):
             validate_embedding_config(case["config"], case["dim"])
     else:
         assert validate_embedding_config(case["config"], case["dim"]) == case["resolved"]
+
+
+@pytest.mark.parametrize("case", FX["read"], ids=[c["name"] for c in FX["read"]])
+def test_read_config_of_an_old_manifest(case):
+    with pytest.raises(ThreadError, match="credentials"):
+        validate_embedding_config(case["config"])
+    assert read_embedding_config(case["config"], 4) == case["resolved"]
+    with pytest.raises(ThreadError, match="does not match"):
+        read_embedding_config(case["config"], 5)
+    bodies = []
+
+    def post(url, headers, body):
+        bodies.append(json.loads(body))
+        return 200, json.dumps({"data": [{"index": 0, "embedding": [1, 0, 0, 0]}]}).encode()
+
+    # The manifest's block as it is stored, which is what an open index gives the embedder.
+    resolve_embedder(case["config"], api_key="k", post=post)(["a"], "query")
+    assert bodies == [{**case["resolved"].get("options", {}), "model": "m", "input": ["a"]}]
 
 
 def test_inputs_and_batches():

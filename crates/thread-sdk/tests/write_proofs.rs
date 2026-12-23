@@ -1025,6 +1025,38 @@ fn embedding_options_reject_nested_credentials_before_writing() {
     assert!(mem.keys().is_empty());
 }
 
+/// The `embedding` blocks that the TypeScript and Python SDKs share: which are refused, and the fields kept.
+#[test]
+fn embedding_blocks_match_the_shared_fixture() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/ts/test/fixtures/embedding.json");
+    let fx = json(&std::fs::read_to_string(p).unwrap());
+    let cases = fx.get("configs").and_then(JsonValue::as_array).unwrap();
+    assert!(cases.len() > 10);
+    for c in cases {
+        let name = c.get("name").and_then(JsonValue::as_str).unwrap();
+        let (_, store) = strict();
+        let result = block_on(create_generation(
+            store.as_ref(),
+            &CreateGenerationOptions {
+                gen: "e".into(),
+                dim: c.get("dim").and_then(JsonValue::as_f64).map(|d| d as u32),
+                embedding: c.get("config").cloned(),
+                ..CreateGenerationOptions::default()
+            },
+            &fixed_options(),
+        ));
+        match c.get("resolved") {
+            Some(want) => assert_eq!(
+                result.unwrap().manifest.get("embedding").unwrap().to_json(),
+                want.to_json(),
+                "{name}"
+            ),
+            None => assert!(result.is_err(), "{name}"),
+        }
+    }
+}
+
 /// The embedding block keeps only its known top-level fields.
 #[test]
 fn an_embedding_block_drops_unknown_fields() {

@@ -32,7 +32,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import wasmModule from "../../../crates/thread-wasm/pkg/thread_bg.wasm";
 import stageBundle from "virtual:thread-stage-bundle";
 import app from "./index.ts";
-import { normalizeRows, resolveEmbedder, validateEmbeddingConfig, type EmbedKind, type EmbeddingConfig } from "../../../sdk/ts/src/embed.ts";
+import { normalizeRows, readEmbeddingConfig, resolveEmbedder, type EmbedKind, type EmbeddingConfig } from "../../../sdk/ts/src/embed.ts";
 import { ThreadError } from "../../../sdk/ts/src/wire.ts";
 
 interface Env {
@@ -257,7 +257,8 @@ async function embeddingOf(env: Env, ctx: ExecutionContext, gen: string | null):
 	const resp = await app.fetch(new Request(url, { headers: { authorization: `Bearer ${env.BUILD_TOKEN}` } }), { ...env, SLOTS: loopback(ctx).SlotRpc({ props: {} }) } as any, ctx);
 	const j = (await resp.json()) as { gen?: string; manifest?: { dim?: number; embedding?: unknown }; error?: string };
 	if (!resp.ok || !j.gen || !j.manifest) throw new HttpError(resp.status === 200 ? 500 : resp.status, j.error ?? "no manifest");
-	const embedding = j.manifest.embedding ? validateEmbeddingConfig(j.manifest.embedding, j.manifest.dim) : null;
+	// An existing manifest, not a new one: POST /create refuses credential names in the options, a read leaves them out.
+	const embedding = j.manifest.embedding ? readEmbeddingConfig(j.manifest.embedding, j.manifest.dim) : null;
 	const out = { at: Date.now(), gen: j.gen, dim: j.manifest.dim ?? 0, embedding };
 	embeddingCache.set(key, out);
 	return out;

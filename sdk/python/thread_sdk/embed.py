@@ -22,6 +22,7 @@ __all__ = [
     "EMBED_BATCH_DEFAULTS",
     "EmbedKind",
     "validate_embedding_config",
+    "read_embedding_config",
     "embedding_inputs",
     "embedding_batch_size",
     "embedding_batches",
@@ -47,18 +48,40 @@ _CREDENTIAL_NAMES = {"apikey", "xapikey", "authorization", "token", "accesstoken
                      "authtoken", "bearertoken", "password", "secret", "clientsecret"}
 
 
+def _is_credential_name(k: Any) -> bool:
+    """Whether an option's name is a common credential name, without its hyphens and underscores and in Unicode lower
+    case (the TypeScript and Rust SDKs fold the same way)."""
+    return str(k).replace("-", "").replace("_", "").lower() in _CREDENTIAL_NAMES
+
+
 def _has_credential_option(value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         return any(_has_credential_option(item) for item in value)
-    return isinstance(value, dict) and any(
-        str(k).replace("-", "").replace("_", "").lower() in _CREDENTIAL_NAMES or _has_credential_option(v)
-        for k, v in value.items()
-    )
+    return isinstance(value, dict) and any(_is_credential_name(k) or _has_credential_option(v) for k, v in value.items())
+
+
+def _without_credentials(value: Any) -> Any:
+    """`value` without the fields that have a credential name, at any depth."""
+    if isinstance(value, (list, tuple)):
+        return [_without_credentials(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {k: _without_credentials(v) for k, v in value.items() if not _is_credential_name(k)}
+
+
+def read_embedding_config(c: Any, dim: int | None = None) -> dict[str, Any]:
+    """Checks the `embedding` block of an existing manifest and returns it with unknown fields dropped. An index made
+    before `validate_embedding_config` refused credential names in `options` still reads: those fields are left out of
+    the result. Use `validate_embedding_config` for a block that will be stored."""
+    if isinstance(c, dict) and isinstance(c.get("options"), dict):
+        c = {**c, "options": _without_credentials(c["options"])}
+    return validate_embedding_config(c, dim)
 
 
 def validate_embedding_config(c: Any, dim: int | None = None) -> dict[str, Any]:
-    """Checks an `embedding` block and returns it with unknown fields dropped. `dim` (the generation's) must match
-    `config["dim"]` when given."""
+    """Checks an `embedding` block for a new generation and returns it with unknown fields dropped. `dim` (the
+    generation's) must match `config["dim"]` when given. Credential names in `options` are refused, because the
+    manifest stores them; `read_embedding_config` reads the block of an existing manifest."""
     if not isinstance(c, dict):
         raise ThreadError("embedding must be an object {provider, model, dim, ...}", 400)
     provider = c.get("provider")
@@ -196,6 +219,8 @@ def resolve_embedder(c: dict[str, Any], *, embedder: Callable[[list[str], str], 
     size = embedding_batch_size(c)
     dim = int(c["dim"])
     model = str(c["model"])
+    # A manifest from before the create-time check can hold credential names: they are not sent.
+    options = _without_credentials(c.get("options") or {})
     send = post or _urllib_post
 
     def http(url: str, hdrs: dict[str, str], payload: dict[str, Any], what: str) -> Any:
@@ -221,7 +246,7 @@ def resolve_embedder(c: dict[str, Any], *, embedder: Callable[[list[str], str], 
         what = f"Workers AI {model}"
 
         def call(inputs: list[str], kind: str) -> Rows:
-            j = http(url, {"authorization": f"Bearer {api_token}"}, {**(c.get("options") or {}), "text": inputs}, what)
+            j = http(url, {"authorization": f"Bearer {api_token}"}, {**options, "text": inputs}, what)
             return _rows_of((j.get("result") or {}).get("data") if isinstance(j, dict) else None, len(inputs), dim, what)
     elif c["provider"] == "openai":
         base = str(c.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
@@ -229,7 +254,7 @@ def resolve_embedder(c: dict[str, Any], *, embedder: Callable[[list[str], str], 
         auth = {"authorization": f"Bearer {api_key}"} if api_key else {}
 
         def call(inputs: list[str], kind: str) -> Rows:
-            j = http(f"{base}/embeddings", auth, {**(c.get("options") or {}), "model": model, "input": inputs}, what)
+            j = http(f"{base}/embeddings", auth, {**options, "model": model, "input": inputs}, what)
             return _rows_of(j.get("data") if isinstance(j, dict) else None, len(inputs), dim, what)
     else:
         raise ThreadError(f"embedding provider {c['provider']} needs an embedder: open_index(embed=lambda texts, kind: ...)", 400)

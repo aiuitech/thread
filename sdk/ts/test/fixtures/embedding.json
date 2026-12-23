@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared by sdk/ts/test/embed.test.ts and sdk/python/tests/test_embed.py: the manifest `embedding` block (validation and the fields kept), the prefixing rule (`inputs`) and the provider batching (`batches`).",
+  "_comment": "Shared by sdk/ts/test/embed.test.ts and sdk/python/tests/test_embed.py: the manifest `embedding` block (validation and the fields kept; `read`: the block of an existing manifest), the prefixing rule (`inputs`) and the provider batching (`batches`).",
   "providers": ["workers-ai", "openai", "custom"],
   "batch_defaults": { "workers-ai": 100, "openai": 2048, "custom": 256 },
   "configs": [
@@ -22,6 +22,13 @@
       "resolved": { "provider": "custom", "model": "my-model", "dim": 16 }
     },
     { "name": "nested credential", "config": { "provider": "custom", "model": "m", "dim": 4, "options": { "headers": [{ "API_Key": "example" }] } }, "dim": null, "error": true },
+    { "name": "credential name with a Kelvin sign", "config": { "provider": "custom", "model": "m", "dim": 4, "options": { "to\u212Aen": "example" } }, "dim": null, "error": true },
+    {
+      "name": "names that only look like a credential name in another case folding are kept",
+      "config": { "provider": "custom", "model": "m", "dim": 4, "options": { "pa\u017F\u017Fword": 1, "tokens": 2 } },
+      "dim": 4,
+      "resolved": { "provider": "custom", "model": "m", "dim": 4, "options": { "pa\u017F\u017Fword": 1, "tokens": 2 } }
+    },
     { "name": "dim mismatch", "config": { "provider": "openai", "model": "text-embedding-3-small", "dim": 1536 }, "dim": 768, "error": true },
     { "name": "unknown provider", "config": { "provider": "cohere", "model": "embed-v3", "dim": 1024 }, "dim": null, "error": true },
     { "name": "no model", "config": { "provider": "openai", "dim": 1536 }, "dim": null, "error": true },
@@ -31,6 +38,18 @@
     { "name": "bad options", "config": { "provider": "openai", "model": "m", "dim": 8, "options": [1] }, "dim": null, "error": true },
     { "name": "bad maxBatch", "config": { "provider": "openai", "model": "m", "dim": 8, "maxBatch": 0 }, "dim": null, "error": true },
     { "name": "not an object", "config": "openai", "dim": null, "error": true }
+  ],
+  "read": [
+    {
+      "name": "an old manifest with reserved names in its options",
+      "config": { "provider": "openai", "model": "m", "dim": 4, "options": { "dimensions": 4, "Api-Key": "example", "extra": [{ "to\u212Aen": "example", "keep": 1 }] } },
+      "resolved": { "provider": "openai", "model": "m", "dim": 4, "options": { "dimensions": 4, "extra": [{ "keep": 1 }] } }
+    },
+    {
+      "name": "an old manifest whose only option has a reserved name",
+      "config": { "provider": "openai", "model": "m", "dim": 4, "options": { "token": "example" } },
+      "resolved": { "provider": "openai", "model": "m", "dim": 4 }
+    }
   ],
   "inputs": [
     { "config": { "provider": "custom", "model": "m", "dim": 4, "queryPrefix": "query: ", "docPrefix": "passage: " }, "kind": "query", "texts": ["a b", ""], "inputs": ["query: a b", "query: "] },

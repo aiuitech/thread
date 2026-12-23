@@ -76,14 +76,37 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 
 const credentialNames = new Set(["apikey", "xapikey", "authorization", "token", "accesstoken", "authtoken", "bearertoken", "password", "secret", "clientsecret"]);
 
+/** Whether an option's name is a common credential name, without its hyphens and underscores and in Unicode lower case (the Python and Rust SDKs fold the same way). */
+const isCredentialName = (k: string): boolean => credentialNames.has(k.replace(/[-_]/g, "").toLowerCase());
+
 function hasCredentialOption(value: unknown): boolean {
 	if (Array.isArray(value)) return value.some(hasCredentialOption);
-	return isObj(value) && Object.entries(value).some(([k, v]) => credentialNames.has(k.replace(/[-_]/g, "").toLowerCase()) || hasCredentialOption(v));
+	return isObj(value) && Object.entries(value).some(([k, v]) => isCredentialName(k) || hasCredentialOption(v));
+}
+
+/** `value` without the fields that have a credential name, at any depth. */
+function withoutCredentials(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(withoutCredentials);
+	if (!isObj(value)) return value;
+	return Object.fromEntries(Object.entries(value).filter(([k]) => !isCredentialName(k)).map(([k, v]) => [k, withoutCredentials(v)]));
+}
+
+/** The option fields a provider request carries. A manifest from before the create-time check can hold credential names: they are not sent. */
+const requestOptions = (c: EmbeddingConfig): Record<string, unknown> => withoutCredentials(c.options ?? {}) as Record<string, unknown>;
+
+/**
+ * Checks the `embedding` block of an existing manifest and returns it with unknown fields dropped. An index made
+ * before `validateEmbeddingConfig` refused credential names in `options` still reads: those fields are left out of
+ * the result. Use `validateEmbeddingConfig` for a block that will be stored.
+ */
+export function readEmbeddingConfig(c: unknown, dim?: number): EmbeddingConfig {
+	return validateEmbeddingConfig(isObj(c) && isObj(c.options) ? { ...c, options: withoutCredentials(c.options) } : c, dim);
 }
 
 /**
- * Checks an `embedding` block and returns it with unknown fields dropped. `dim` (the generation's) must match
- * `config.dim` when given.
+ * Checks an `embedding` block for a new generation and returns it with unknown fields dropped. `dim` (the
+ * generation's) must match `config.dim` when given. Credential names in `options` are refused, because the manifest
+ * stores them; `readEmbeddingConfig` reads the block of an existing manifest.
  */
 export function validateEmbeddingConfig(c: unknown, dim?: number): EmbeddingConfig {
 	if (!isObj(c)) throw new ThreadError("embedding must be an object {provider, model, dim, ...}", 400);
@@ -165,7 +188,7 @@ export function resolveEmbedder(c: EmbeddingConfig, opts: EmbedOptions = {}): (t
 		const ai = opts.ai;
 		if (ai) {
 			call = async (inputs) => {
-				const r = (await ai.run(c.model, { ...(c.options ?? {}), text: inputs })) as { data?: unknown } | null;
+				const r = (await ai.run(c.model, { ...requestOptions(c), text: inputs })) as { data?: unknown } | null;
 				return rowsOf(r?.data, inputs.length, c.dim, `Workers AI ${c.model}`);
 			};
 		} else {
@@ -174,7 +197,7 @@ export function resolveEmbedder(c: EmbeddingConfig, opts: EmbedOptions = {}): (t
 			const url = `${base}/accounts/${opts.accountId}/ai/run/${c.model}`;
 			const f = opts.fetch ?? fetch;
 			call = async (inputs) => {
-				const resp = await f(url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiToken}`, ...(opts.headers ?? {}) }, body: JSON.stringify({ ...(c.options ?? {}), text: inputs }) });
+				const resp = await f(url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiToken}`, ...(opts.headers ?? {}) }, body: JSON.stringify({ ...requestOptions(c), text: inputs }) });
 				if (!resp.ok) throw new ThreadError(`Workers AI ${c.model}: HTTP ${resp.status}: ${await readError(resp)}`, 502);
 				const j = (await resp.json()) as { result?: { data?: unknown }; errors?: unknown };
 				return rowsOf(j.result?.data, inputs.length, c.dim, `Workers AI ${c.model}`);
@@ -186,7 +209,7 @@ export function resolveEmbedder(c: EmbeddingConfig, opts: EmbedOptions = {}): (t
 		call = async (inputs) => {
 			const headers: Record<string, string> = { "content-type": "application/json", ...(opts.headers ?? {}) };
 			if (opts.apiKey) headers.authorization = `Bearer ${opts.apiKey}`;
-			const resp = await f(`${base}/embeddings`, { method: "POST", headers, body: JSON.stringify({ ...(c.options ?? {}), model: c.model, input: inputs }) });
+			const resp = await f(`${base}/embeddings`, { method: "POST", headers, body: JSON.stringify({ ...requestOptions(c), model: c.model, input: inputs }) });
 			if (!resp.ok) throw new ThreadError(`${c.model} at ${base}: HTTP ${resp.status}: ${await readError(resp)}`, 502);
 			const j = (await resp.json()) as { data?: unknown };
 			return rowsOf(j.data, inputs.length, c.dim, `${c.model} at ${base}`);
