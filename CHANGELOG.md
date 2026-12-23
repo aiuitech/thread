@@ -4,7 +4,7 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
-## Unreleased
+## 0.2.16 (2026-12-23)
 
 - **`listKeys` pages in UTF-8 byte order** (TypeScript), the order of the key sections and of `after`. Before, it
   sorted in UTF-16 order, and paging could skip a key when keys hold characters beyond U+FFFF.
