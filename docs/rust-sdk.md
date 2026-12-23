@@ -108,12 +108,16 @@ needs `delete`.
 | `PrefixedBlobStore::new(store, "tenants/a")` | One index of several in one bucket |
 | `CountingBlobStore::new(store)` | Counts the reads, the writes and their bytes (`counts()`) |
 
-`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a new file next to it first
-(`.{name}.thread-put-{pid}-{n}`, created exclusively), so a reader never sees half an object. Names of that form,
-in any letter case, are not keys, and listings leave them out. Its create-only put is a
-hard link, which fails when the file exists, also for another process. It checks a compare-and-swap before it
-writes anything, and it is safe within one process only. A put with both conditions never writes. The etag of a file up to 1 MiB is a hash of
-its bytes, and of a larger file its modification time and size.
+`MemoryBlobStore` and `DirBlobStore` write too. `DirBlobStore` writes each object to a new file in the same folder
+first, so a reader never sees half an object. On Unix the name of that file is `.thread-put\{pid}-{n}`. No key can
+have a backslash, so the file is never an object, and no key is reserved. On Windows the name is
+`.thread-put-{pid}-{n}`, and a key with a part that starts with `.thread-put-`, in any letter case, is refused.
+Listings leave these files out: a process that was killed can leave one. A delete removes the folders that it
+empties, and a put whose folder goes away makes it again. A key below an object (`a/b` when `a` is an object) reads
+as missing, and a put there is an error. Its create-only put is a hard link, which fails when the file exists, also
+for another process. It checks a compare-and-swap before it writes anything, and it is safe within one process
+only. A put with both conditions never writes. The etag of a file up to 1 MiB is a hash of its bytes, and of a
+larger file its modification time and size.
 
 The crate has no HTTP client. To read from R2 or S3, implement `BlobStore` over the client your program already
 has. Give `get_ranges` if the store can read several ranges in one request: a cold vector query then needs fewer
@@ -135,6 +139,7 @@ same number of requests as the TypeScript SDK, or fewer:
 | `lexical` (text only) | 8 | 6 | — |
 | `sq4` (4-bit scan, scoped deletes) | 10 | 5 | 6 |
 | `unikeys` (keys beyond U+FFFF) | 3 | 2 | — |
+| `v1` (format 1, payloads, no text) | 5 | — | 2 |
 
 ## Write
 
@@ -239,8 +244,8 @@ a vector that is almost as near to two cells can go to another cell. The test ve
 
 ## How the results are checked
 
-`sdk/ts/test/read-fixtures.test.ts` builds four small indexes with the TypeScript SDK and records its answers to
-147 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
+`sdk/ts/test/read-fixtures.test.ts` builds five small indexes with the TypeScript SDK and records its answers to
+157 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
 listings, compiled filters, and the same requests on an older revision. `crates/thread-sdk/tests/parity.rs` asks
 the same requests and compares.
 
@@ -273,12 +278,7 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 
 ## Differences from the TypeScript SDK
 
-- `list_keys` sorts keys in UTF-8 byte order, the order of the key sections in the segments and of the `after`
-  cursor. The TypeScript SDK sorts a page in UTF-16 order. The two orders differ only when keys hold characters
-  beyond U+FFFF, and there the TypeScript SDK can skip keys between pages.
 - `create_lexical_generation` with a `Null` lexical configuration writes `{}`.
-- `query` with `return_payload` and `rerank: Some(0)` returns the payloads. The TypeScript SDK fails on that query
-  when a slab hit has a payload that is not empty (it reads a slab's payload layout only for the rerank phase).
 
 ## Not yet in the Rust SDK
 

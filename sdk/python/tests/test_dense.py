@@ -7,6 +7,7 @@ import json
 import threading
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -464,3 +465,22 @@ def test_attribute_schema():
         assert [(f["name"], f["offset"], f["bits"]) for f in index.attr_schema["fields"]] == [("tenant", 0, 12), ("lang", 12, 2), ("public", 14, 1), ("year", 15, 7)]
         assert index.pack_attrs({"lang": "de", "year": 2001}) == (3 << 12) + (31 << 15)
         assert sorted(h.id for h in index.query(q, top_k=10, nprobe=8, filter={"tenant": 5}).hits) == [100, 101]
+
+
+@pytest.mark.parametrize("name", ["v1", "sq4"])
+def test_payloads_of_the_typescript_fixtures(name: str):
+    """Vector queries of the shared read fixtures give the recorded ids and payloads: `v1` is a format-1 index with a
+    slabs table (no rerank tier), and `sq4` has a query with `rerank=0`, so payloads come without a rerank phase."""
+    root = Path(__file__).parent.parent.parent / "ts" / "test" / "fixtures" / "read"
+    cases = json.loads((root / f"{name}.json").read_text())["cases"]
+    asked = 0
+    with open_index(root / name) as index:
+        for c in cases:
+            req, want = c["req"], c["want"]
+            if req["kind"] != "query" or not req.get("payload"):
+                continue
+            opts = {k: req[k] for k in ("nprobe", "rerank", "filter") if k in req}
+            r = index.query(req["vector"], top_k=req["topK"], return_payload=True, **opts)
+            assert [(h.id, bytes(h.payload).decode()) for h in r.hits] == [(h[0], h[4]) for h in want["hits"]], req
+            asked += 1
+    assert asked >= 5

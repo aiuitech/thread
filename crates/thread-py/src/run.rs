@@ -214,7 +214,8 @@ impl QueryRun {
                     4 + dim
                 ));
             }
-            let info = rerankable.then(|| SlabInfo {
+            // The layout is kept for phase 2 and for payloads.
+            let info = (rerankable || return_payload).then(|| SlabInfo {
                 centroid: view.centroid(),
                 rerank_off: h.rerank_off as u64,
                 rec_len: h.rerank_record_len as u64,
@@ -233,7 +234,7 @@ impl QueryRun {
                     _ => None,
                 };
                 let rec = match (full, &info) {
-                    (Some(f), Some(i)) => Some(slice(
+                    (Some(f), Some(i)) if rerankable => Some(slice(
                         f,
                         i.rerank_off + hit.idx as u64 * i.rec_len,
                         i.rec_len,

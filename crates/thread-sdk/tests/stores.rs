@@ -260,26 +260,18 @@ fn directory_store_writes_leave_other_keys_alone() {
         listed,
         vec![".x.0.tmp".to_string(), "w/.draft.tmp".to_string()]
     );
-    // Staging names are not keys (in any letter case); a name merely like them is.
-    for bad in ["w/.x.thread-put-1-0", ".X.THREAD-PUT-12-3"] {
-        assert!(
-            matches!(put(bad, PutOptions::default()), Err(StoreError::BadKey(_))),
-            "{bad}"
-        );
+    // No key is reserved for staging: names like the staging names of earlier versions are ordinary objects.
+    for k in ["w/.x.thread-put-1-0", ".thread-staging"] {
+        assert!(put(k, PutOptions::default()).unwrap().is_some(), "{k}");
+        assert_eq!(block_on(s.get(k, None)).unwrap().unwrap(), b"data");
     }
-    assert!(put(".thread-staging", PutOptions::default())
-        .unwrap()
-        .is_some());
-    assert!(put("w/.x.thread-put-1", PutOptions::default())
-        .unwrap()
-        .is_some());
     // A put never leaves its staging file behind.
     let mut files: Vec<String> = std::fs::read_dir(dir.join("w"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, vec![".draft.tmp", ".x.thread-put-1"]);
+    assert_eq!(files, vec![".draft.tmp", ".x.thread-put-1-0"]);
     // Both conditions together never hold, and nothing is written.
     let both = PutOptions {
         if_absent: true,
@@ -299,4 +291,176 @@ fn directory_store_writes_leave_other_keys_alone() {
     block_on(s.delete("d/e/f")).unwrap();
     assert!(put("d", PutOptions::if_absent()).unwrap().is_some());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A fresh folder for a test's store.
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("thread-sdk-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The staging name does not grow with the object's: a name of 255 bytes, the longest a file can have, is put.
+#[test]
+fn directory_store_puts_the_longest_name() {
+    let dir = temp_dir("longest");
+    let s = DirBlobStore::new(&dir);
+    let key = format!("w/{}", "n".repeat(255));
+    assert!(block_on(s.put(&key, b"data", Default::default()))
+        .unwrap()
+        .is_some());
+    assert_eq!(block_on(s.get(&key, None)).unwrap().unwrap(), b"data");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A staging file that a killed put left is not listed, and does not stop a put.
+#[cfg(unix)]
+#[test]
+fn a_staging_file_left_behind_is_not_an_object() {
+    let dir = temp_dir("left");
+    let s = DirBlobStore::new(&dir);
+    for n in 0..8 {
+        let name = format!(".thread-put\\{}-{n}", std::process::id());
+        std::fs::write(dir.join(name), b"half").unwrap();
+    }
+    block_on(s.put("x", b"data", Default::default())).unwrap();
+    assert_eq!(block_on(s.list("").unwrap()).unwrap(), vec!["x"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A delete in another process removes the directories it empties. A put into such a directory still succeeds.
+#[test]
+fn a_put_survives_the_removal_of_its_empty_directory() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = temp_dir("race");
+    let s = DirBlobStore::new(&dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    // The other process puts and deletes an object of its own in the same directory. It does not take the store's
+    // lock, which is of this process only.
+    let other = {
+        let (stop, d) = (stop.clone(), dir.join("d"));
+        std::thread::spawn(move || {
+            let mut removed = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let e = d.join("e");
+                let _ = std::fs::create_dir_all(&e);
+                let _ = std::fs::write(e.join("g"), b"other");
+                let _ = std::fs::remove_file(e.join("g"));
+                removed += usize::from(std::fs::remove_dir(&e).is_ok());
+                let _ = std::fs::remove_dir(&d);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            removed
+        })
+    };
+    let failed: Vec<_> = (0..200)
+        .filter_map(|_| {
+            let r = block_on(s.put("d/e/f", b"data", Default::default()));
+            block_on(s.delete("d/e/f")).unwrap();
+            r.err()
+        })
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    let removed = other.join().unwrap();
+    assert!(removed > 0, "the other process removed no directory");
+    assert!(
+        failed.is_empty(),
+        "{} puts failed: {:?}",
+        failed.len(),
+        failed.first()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A key below an object is a missing object, and a listing below it is empty, as in the memory store. The folder
+/// cannot hold both, so a put there is an error.
+#[test]
+fn a_key_below_an_object_is_missing() {
+    let dir = temp_dir("below");
+    let folder = DirBlobStore::new(&dir);
+    let mem = MemoryBlobStore::new();
+    for s in [&folder as &dyn BlobStore, &mem] {
+        block_on(s.put("a", b"data", Default::default())).unwrap();
+        assert_eq!(block_on(s.get("a/b", None)).unwrap(), None);
+        assert_eq!(block_on(s.head("a/b")).unwrap(), None);
+        assert_eq!(
+            block_on(s.list("a/").unwrap()).unwrap(),
+            Vec::<String>::new()
+        );
+        block_on(s.delete("a/b")).unwrap();
+        assert_eq!(block_on(s.get("a", None)).unwrap().unwrap(), b"data");
+    }
+    let put = block_on(folder.put("a/b/c", b"data", Default::default()));
+    assert!(matches!(put, Err(StoreError::Io(_))), "{put:?}");
+    assert_eq!(block_on(folder.list("").unwrap()).unwrap(), vec!["a"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A store whose multi-range reads answer wrong: a range too few, or each range one byte short.
+struct WrongRanges {
+    inner: DirBlobStore,
+    too_few: bool,
+}
+
+impl BlobStore for WrongRanges {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<ByteRange>,
+    ) -> thread_sdk::BoxFuture<'a, thread_sdk::StoreResult<Option<Vec<u8>>>> {
+        self.inner.get(key, range)
+    }
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> thread_sdk::BoxFuture<'a, thread_sdk::StoreResult<Option<thread_sdk::ObjectHead>>> {
+        self.inner.head(key)
+    }
+    fn get_ranges<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [ByteRange],
+    ) -> Option<thread_sdk::BoxFuture<'a, thread_sdk::StoreResult<Option<Vec<Vec<u8>>>>>> {
+        let read = self.inner.get_ranges(key, ranges)?;
+        Some(Box::pin(async move {
+            let mut got = read.await?;
+            if let Some(got) = got.as_mut() {
+                if self.too_few {
+                    got.pop();
+                } else {
+                    got.iter_mut().for_each(|b| {
+                        b.pop();
+                    });
+                }
+            }
+            Ok(got)
+        }))
+    }
+}
+
+/// Payload reads check what the store returns: a wrong answer is an error, not a truncated or missing payload.
+/// With rerank 0 the payloads are the only multi-range reads.
+#[test]
+fn wrong_payload_ranges_are_an_error() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/ts/test/fixtures/read/sq4");
+    let v = [0.3f32, -0.2, 0.5, 0.1, -0.4, 0.2, 0.6, -0.1];
+    let o = thread_sdk::QueryOptions {
+        top_k: Some(20),
+        rerank: Some(0),
+        return_payload: true,
+        ..Default::default()
+    };
+    for (too_few, says) in [(true, "ranges, expected"), (false, "bytes for the range")] {
+        let inner = DirBlobStore::new(&dir);
+        let ix = block_on(thread_sdk::Index::open(
+            Arc::new(WrongRanges { inner, too_few }),
+            thread_sdk::OpenOptions::default(),
+        ))
+        .unwrap();
+        let err = block_on(ix.query(&v, &o)).unwrap_err();
+        assert_eq!(err.kind, thread_sdk::ErrorKind::Corrupt, "{err:?}");
+        assert!(err.to_string().contains(says), "{err}");
+    }
 }

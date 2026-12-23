@@ -49,7 +49,7 @@ interface Fixture {
 	rev: number;
 	pinned: { gen: string; rev: number; cases: { req: Req; want: unknown }[] }[];
 	cases: { req: Req; want: unknown }[];
-	reads: { keyword: { text: string; topK: number; open: number; query: number }; dense: { vector: number[]; topK: number; open: number; query: number; speculative: number } | null };
+	reads: { keyword: { text: string; topK: number; open: number; query: number } | null; dense: { vector: number[]; topK: number; open: number; query: number; speculative: number } | null };
 }
 
 const fixtureFile = (name: string) => path.join(ROOT, `${name}.json`);
@@ -148,7 +148,8 @@ interface Built {
 	rev: number;
 	cases: Req[];
 	pinned: { rev: number; cases: Req[] }[];
-	keyword: { text: string; topK: number };
+	/** Null for an index with no keyword index. */
+	keyword: { text: string; topK: number } | null;
 	dense: { vector: number[]; topK: number } | null;
 }
 
@@ -317,6 +318,7 @@ async function buildSq4(store: BlobStore): Promise<Built> {
 	for (let i = 0; i < 6; i++) cases.push({ kind: "query", vector: Array.from(unitRows(1, DIM, qr)), topK: 10, nprobe: 1 + i, rerank: 20 });
 	for (const i of [0, 3, 4, 5, 6, 40, 125, 130, 151, 153, 155, 156]) cases.push({ kind: "query", vector: row(v, DIM, i), topK: 4, nprobe: 3, payload: true });
 	cases.push({ kind: "query", vector: row(v, DIM, 20), topK: 5, filter: { tag: { $in: [1, 2, 3] } }, nprobe: 1, payload: true });
+	cases.push({ kind: "query", vector: row(v, DIM, 40), topK: 8, nprobe: 3, rerank: 0, payload: true });
 	for (const t of ["galaxy", "renamed", "budget review", "alpha"]) cases.push({ kind: "lexical", text: t, topK: 8 });
 	cases.push({ kind: "search", text: "renamed galaxy", vector: row(v, DIM, 5), topK: 6, docs: "text" });
 	cases.push({ kind: "search", text: "budget", vector: row(v, DIM, 140), topK: 6, filter: { tag: { $lt: 8 } }, docs: true });
@@ -329,7 +331,7 @@ async function buildSq4(store: BlobStore): Promise<Built> {
 
 /**
  * `unikeys`: keys whose UTF-8 order and UTF-16 order differ (U+FF3A sorts before U+1F600 in UTF-8, after it in
- * UTF-16), in separate segments. The cases do not list across them: the two orders give different pages there.
+ * UTF-16), in separate segments. The listings page across them.
  */
 async function buildUnikeys(store: BlobStore): Promise<Built> {
 	await createLexicalGeneration({ store, gen: "uk", lex: { text: true, bucketKeys: 2 } });
@@ -340,12 +342,60 @@ async function buildUnikeys(store: BlobStore): Promise<Built> {
 	cases.push({ kind: "get", keys: ["k/a", "k/\uFF3A", "k/\u{1F600}", "k/\u00E9", "k/none"], text: true });
 	cases.push({ kind: "lexical", text: "wide", topK: 5 });
 	cases.push({ kind: "listKeys", prefix: "k/", limit: 2 });
+	cases.push({ kind: "listKeys", prefix: "k/", limit: 100 });
+	cases.push({ kind: "listKeys", prefix: "k/", limit: 1, after: "k/\u00E9" });
+	cases.push({ kind: "listKeys", prefix: "k/", limit: 1, after: "k/\uFF3A" });
 	const rev = index.rev;
 	index.close();
 	return { gen: "uk", rev, cases, pinned: [], keyword: { text: "wide", topK: 5 }, dense: null };
 }
 
-const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys };
+/**
+ * `v1`: a format-1 generation (int8 slabs, no rerank tier) with a slabs table and payloads. No SDK writes one today
+ * (compaction needs format 2), so the slabs of a format-2 index are written again as format 1.
+ */
+async function buildV1(store: BlobStore): Promise<Built> {
+	const DIM = 8;
+	const N = 60;
+	const from = new MemoryBlobStore();
+	await thread.createGeneration({ store: from, gen: "sq", dim: DIM, compaction: { maxCellEntries: 20 } });
+	const index = await thread.open({ store: from, cache: false, refreshInterval: 0 });
+	const r = rng(21);
+	const v = unitRows(N, DIM, r, unitRows(4, DIM, r), 0.35);
+	const ids = Array.from({ length: N }, (_, i) => i);
+	await index.upsert({ ids, vectors: v, attrs: ids.map((i) => i % 5), payloads: ids.map((i) => (i % 7 ? `v1 payload ${i}` : "")) });
+	for (let i = 0; i < 20; i++) if (!(await index.compact({ force: true })).more) break;
+	const m = index.manifest;
+	const k2 = m.k2;
+	if (m.deltas!.length || k2 < 2) throw new Error(`compaction left ${m.deltas!.length} deltas, k2 ${k2}`);
+	const rows = JSON.parse(new TextDecoder().decode((await from.get(m.files!.slabs!))!)) as number[][];
+	const fine = (await from.get(m.files!.fine!))!;
+	const means = new Float32Array(fine.slice().buffer);
+	const table: number[][] = [];
+	for (let cell = 0; cell < k2; cell++) {
+		const slab = (await from.get(keys.slab("sq", cell, rows[cell][4] ?? 0)))!;
+		const job = new w.SlabJob(DIM, cell, means.subarray(cell * DIM, (cell + 1) * DIM), 1);
+		job.add_records(w.slab_to_records(slab, new Uint8Array(0)));
+		const bytes = job.finish();
+		const info = w.slab_info(bytes);
+		table.push([info[5], info[6], info[1], bytes.byteLength]);
+		await store.put!(keys.slab("v1", cell), bytes);
+	}
+	await store.put!("idx/v1/coarse.f32", (await from.get(m.files!.coarse!))!);
+	await store.put!("idx/v1/fine.f32", fine);
+	await store.put!("idx/v1/slabs.json", JSON.stringify(table));
+	await store.put!(keys.manifest("v1", 0), JSON.stringify({ gen: "v1", k1: 1, k2, dim: DIM, m: 1, vectors: N, format: 1, defaults: { nprobe: 2, rerank: 0, pc: 0 } }));
+	await store.put!(keys.current(), JSON.stringify({ gen: "v1", rev: 0 }));
+	index.close();
+	const cases: Req[] = [];
+	for (const i of [0, 7, 13, 42]) cases.push({ kind: "query", vector: row(v, DIM, i), topK: 6, payload: true });
+	// A format-1 slab has no rerank tier: the rerank is passed over.
+	cases.push({ kind: "query", vector: row(v, DIM, 20), topK: 6, nprobe: k2, rerank: 20, payload: true });
+	cases.push({ kind: "query", vector: row(v, DIM, 33), topK: 6 });
+	return { gen: "v1", rev: 0, cases, pinned: [], keyword: null, dense: { vector: row(v, DIM, 5), topK: 5 } };
+}
+
+const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys, v1: buildV1 };
 
 async function writeFixture(name: string): Promise<void> {
 	const dir = fixtureDir(name);
@@ -378,7 +428,8 @@ async function writeFixture(name: string): Promise<void> {
 		pinned.push({ gen: built.gen, rev: p.rev, cases: await record(px, p.cases) });
 		px.close();
 	}
-	const keyword = { ...built.keyword, ...(await coldReads(dir, (x) => x.lexicalSearch(built.keyword.text, built.keyword.topK))) };
+	const kw = built.keyword;
+	const keyword = kw ? { ...kw, ...(await coldReads(dir, (x) => x.lexicalSearch(kw.text, kw.topK))) } : null;
 	const dense = built.dense ? { ...built.dense, ...(await coldReads(dir, denseQuery(built.dense, false))), speculative: (await coldReads(dir, denseQuery(built.dense, true))).query } : null;
 	const fx: Fixture = { name, gen: built.gen, rev: built.rev, pinned, cases, reads: { keyword, dense } };
 	fs.writeFileSync(fixtureFile(name), JSON.stringify(fx, null, 1) + "\n");
@@ -405,7 +456,7 @@ describe("read fixtures (shared with crates/thread-sdk)", () => {
 			}
 			// The cold read counts are what they were when the fixture was written.
 			const k = fx.reads.keyword;
-			expect(await coldReads(fixtureDir(name), (x) => x.lexicalSearch(k.text, k.topK))).toEqual({ open: k.open, query: k.query });
+			if (k) expect(await coldReads(fixtureDir(name), (x) => x.lexicalSearch(k.text, k.topK))).toEqual({ open: k.open, query: k.query });
 			const d = fx.reads.dense;
 			if (d) {
 				expect(await coldReads(fixtureDir(name), denseQuery(d, false))).toEqual({ open: d.open, query: d.query });

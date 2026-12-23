@@ -96,6 +96,79 @@
     "more": true,
     "next": "k/b"
    }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "k/",
+    "limit": 100
+   },
+   "want": {
+    "entries": [
+     [
+      "k/a",
+      0
+     ],
+     [
+      "k/b",
+      2
+     ],
+     [
+      "k/c",
+      4
+     ],
+     [
+      "k/é",
+      5
+     ],
+     [
+      "k/Ｚ",
+      1
+     ],
+     [
+      "k/😀",
+      3
+     ]
+    ],
+    "more": false,
+    "next": null
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "k/",
+    "limit": 1,
+    "after": "k/é"
+   },
+   "want": {
+    "entries": [
+     [
+      "k/Ｚ",
+      1
+     ]
+    ],
+    "more": true,
+    "next": "k/Ｚ"
+   }
+  },
+  {
+   "req": {
+    "kind": "listKeys",
+    "prefix": "k/",
+    "limit": 1,
+    "after": "k/Ｚ"
+   },
+   "want": {
+    "entries": [
+     [
+      "k/😀",
+      3
+     ]
+    ],
+    "more": false,
+    "next": null
+   }
   }
  ],
  "reads": {

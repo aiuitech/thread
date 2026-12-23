@@ -1221,8 +1221,7 @@ impl LexIndex {
                 }
             }
         }
-        // UTF-8 byte order, the order of the key sections and of the `after` cursor in the core. (The TypeScript SDK
-        // sorts in UTF-16 order, which differs for keys beyond U+FFFF, and can then skip keys between pages.)
+        // UTF-8 byte order, the order of the key sections and of the `after` cursor in the core.
         live.sort_by(|a, b| a.0.cmp(&b.0));
         let mut more = false;
         let mut next = None;

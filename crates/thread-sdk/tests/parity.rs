@@ -92,14 +92,17 @@ fn cold_reads_do_not_exceed_the_typescript_sdk() {
         let fx = load(&name);
         let dir = root().join(&name);
         let k = &fx.json["reads"]["keyword"];
-        let text = k["text"].as_str().unwrap().to_string();
-        let top = k["topK"].as_u64().unwrap() as usize;
-        let (open, query) = cold_reads(&dir, |ix| {
-            block_on(ix.lexical_search(&text, top, &LexSearchOptions::default())).unwrap();
-        });
-        let (ts_open, ts_query) = (k["open"].as_u64().unwrap(), k["query"].as_u64().unwrap());
-        eprintln!("{name} keyword: open {open} (TypeScript {ts_open}), query {query} (TypeScript {ts_query})");
-        assert!(open <= ts_open && query <= ts_query, "{name} keyword: Rust open {open} query {query}, TypeScript open {ts_open} query {ts_query}");
+        // Null for an index with no keyword index.
+        if !k.is_null() {
+            let text = k["text"].as_str().unwrap().to_string();
+            let top = k["topK"].as_u64().unwrap() as usize;
+            let (open, query) = cold_reads(&dir, |ix| {
+                block_on(ix.lexical_search(&text, top, &LexSearchOptions::default())).unwrap();
+            });
+            let (ts_open, ts_query) = (k["open"].as_u64().unwrap(), k["query"].as_u64().unwrap());
+            eprintln!("{name} keyword: open {open} (TypeScript {ts_open}), query {query} (TypeScript {ts_query})");
+            assert!(open <= ts_open && query <= ts_query, "{name} keyword: Rust open {open} query {query}, TypeScript open {ts_open} query {ts_query}");
+        }
         let d = &fx.json["reads"]["dense"];
         if d.is_null() {
             continue;
@@ -198,6 +201,9 @@ fn refresh_moves_to_the_head_and_answers_as_a_fresh_open() {
 #[test]
 fn key_pages_cover_every_key_once() {
     for name in fixtures() {
+        if load(&name).json["reads"]["keyword"].is_null() {
+            continue; // no keyword index, so no keys
+        }
         let ix = block_on(Index::open(
             Arc::new(DirBlobStore::new(root().join(&name))),
             OpenOptions::default(),

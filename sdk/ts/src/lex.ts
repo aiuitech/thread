@@ -24,6 +24,23 @@ export interface Range {
 	len: number;
 }
 
+/**
+ * Compares two keys by their UTF-8 bytes, the order of the key sections and of the `after` cursor in the core. `<`
+ * compares UTF-16 code units, which puts a character beyond U+FFFF (a surrogate pair) before U+E000 to U+FFFF.
+ */
+export function compareKeys(a: string, b: string): number {
+	const n = Math.min(a.length, b.length);
+	for (let i = 0; i < n; i++) {
+		const x = a.charCodeAt(i);
+		const y = b.charCodeAt(i);
+		if (x === y) continue;
+		const xs = x >= 0xd800 && x <= 0xdfff;
+		const ys = y >= 0xd800 && y <= 0xdfff;
+		return xs === ys ? x - y : xs ? (y > 0xdfff ? 1 : x - y) : x > 0xdfff ? -1 : x - y;
+	}
+	return a.length - b.length;
+}
+
 /** The error the wasm reader throws when bytes are not held yet (`name === "MissingRanges"`). */
 export interface MissingRangesError extends Error {
 	ranges: Range[];
@@ -884,8 +901,8 @@ export class LexIndex {
 	}
 
 	/**
-	 * Keys with a prefix, in key order, over every segment (the newest copy of a key decides whether it is live),
-	 * paged with `after` / `more`.
+	 * Keys with a prefix, in key order (UTF-8 bytes), over every segment (the newest copy of a key decides whether it
+	 * is live), paged with `after` / `more`.
 	 */
 	async listKeys(opts: ListKeysOptions & { trace?: BlobTrace; hints?: Map<number, number> } = {}): Promise<KeyPage & { io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
@@ -910,7 +927,7 @@ export class LexIndex {
 			const page = pages[i];
 			if (page.more && page.entries.length) {
 				const last = page.entries[page.entries.length - 1][0];
-				if (cursor === null || last < cursor) cursor = last;
+				if (cursor === null || compareKeys(last, cursor) < 0) cursor = last;
 			}
 			for (const [key, id] of page.entries) {
 				if (decided.has(key)) continue;
@@ -921,11 +938,11 @@ export class LexIndex {
 				}
 			}
 		}
-		let entries = [...live].map(([key, id]) => ({ key, id })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+		let entries = [...live].map(([key, id]) => ({ key, id })).sort((a, b) => compareKeys(a.key, b.key));
 		let more = false;
 		let next: string | undefined;
 		if (cursor !== null) {
-			entries = entries.filter((e) => e.key <= cursor!);
+			entries = entries.filter((e) => compareKeys(e.key, cursor!) <= 0);
 			more = true;
 			next = cursor;
 		}

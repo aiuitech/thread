@@ -150,7 +150,7 @@ segment-count threshold that triggers compaction. A missing key costs a bucket r
 keys.
 
 `listKeys` asks every segment for a page (`prefix`, `after`, `limit`) concurrently and merges them newest first,
-the first copy of a key deciding whether it is live. A segment page that stopped early (more keys follow) bounds
+the first copy of a key deciding whether it is live. Key order is the order of the UTF-8 bytes, in every SDK. A segment page that stopped early (more keys follow) bounds
 what is known, since keys past its last entry could have a newer copy there: the merged page ends at the smallest
 such cursor and returns it as `next`; the caller continues with `after: next` until `more` is false. Within one
 segment a page is one contiguous range read (`ceil((limit + 1) / bucketKeys) + 1` buckets, usually a few KB).

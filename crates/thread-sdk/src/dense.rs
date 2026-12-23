@@ -244,7 +244,7 @@ fn coalesce_runs(idxs: &[u32], rec_len: u64, coalesce: u64) -> Vec<(u32, u32, Ve
 }
 
 /// Reads `ranges` of `key`: one multi-range request when there are several and the store can, else one `get`
-/// per range, together.
+/// per range, together. An answer with another number of ranges, or a range of another length, is an error.
 async fn read_ranges(
     store: &dyn BlobStore,
     key: &str,
@@ -253,7 +253,7 @@ async fn read_ranges(
     if ranges.len() > 1 {
         if let Some(f) = store.get_ranges(key, ranges) {
             if let Some(got) = f.await? {
-                return Ok(got);
+                return check_ranges(key, ranges, got);
             }
         }
     }
@@ -269,7 +269,29 @@ async fn read_ranges(
             }) as BoxFuture<'_, _>
         })
         .collect();
-    try_join_all(futs).await
+    check_ranges(key, ranges, try_join_all(futs).await?)
+}
+
+/// A store must return each range whole: a wrong answer must not become truncated records or payloads.
+fn check_ranges(key: &str, ranges: &[ByteRange], got: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
+    if got.len() != ranges.len() {
+        return Err(Error::corrupt(format!(
+            "{key}: the store returned {} ranges, expected {}",
+            got.len(),
+            ranges.len()
+        )));
+    }
+    for (b, r) in got.iter().zip(ranges) {
+        if b.len() as u64 != r.length {
+            return Err(Error::corrupt(format!(
+                "{key}: the store returned {} bytes for the range at {}, expected {}",
+                b.len(),
+                r.offset,
+                r.length
+            )));
+        }
+    }
+    Ok(got)
 }
 
 fn tombstones(ids: Vec<u32>) -> Option<Tombstones> {
@@ -432,8 +454,7 @@ pub(crate) async fn execute_query(
                     4 + dim
                 )));
             }
-            // The layout is kept for phase 2 and for payloads. (The TypeScript SDK keeps it for phase 2 only, so a
-            // query for payloads with rerank 0 fails there.)
+            // The layout is kept for phase 2 and for payloads.
             if rerankable || o.return_payload {
                 st.slab_info.insert(
                     cell,
@@ -578,18 +599,6 @@ pub(crate) async fn execute_query(
                         })
                         .collect();
                     let got = read_ranges(store, &si.key, &ranges).await?;
-                    // A store must return each range whole: check, so that a short answer is an error.
-                    if got.len() != ranges.len()
-                        || got
-                            .iter()
-                            .zip(&ranges)
-                            .any(|(b, r)| b.len() as u64 != r.length)
-                    {
-                        return Err(Error::corrupt(format!(
-                            "{}: the store returned short rerank ranges",
-                            si.key
-                        )));
-                    }
                     let rl = si.rec_len as usize;
                     let mut records = Vec::with_capacity(ws.len() * rl);
                     for (run, bytes) in runs.iter().zip(&got) {

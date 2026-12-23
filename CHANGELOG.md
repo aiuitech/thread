@@ -6,6 +6,17 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+- **`listKeys` pages in UTF-8 byte order** (TypeScript), the order of the key sections and of `after`. Before, it
+  sorted in UTF-16 order, and paging could skip a key when keys hold characters beyond U+FFFF.
+- **A query for payloads without a rerank phase returns them** (TypeScript and Python): `rerank: 0`, or a format-1
+  index. Before, it threw when a slab hit had a payload.
+- **A format-1 index with a slabs table and payloads reads** (all SDKs). The core takes the scan prefix of a format-1
+  slab without its payloads. Before, a query failed.
+- **The Rust SDK checks every range that a store returns.** A wrong number of ranges or a range of another length is
+  an error, for payloads too.
+- **The folder store of the Rust SDK stages a put under a short name that no key can have.** An object name of 255
+  bytes can be put, and on Unix no key is reserved. A put succeeds when another process removes its empty folder at the
+  same time. A key below an object reads as missing, and `list` below it is empty.
 - **A bounded segment compaction does not bring an older copy of a key back** (TypeScript, Python and Rust).
   `compactSegments({ maxInputBytes })` passes over a run when a tombstone set hides the newest copy of a key in it and a
   segment before the run maps the key to another live id. Before, the merge left the key out and the older id resolved

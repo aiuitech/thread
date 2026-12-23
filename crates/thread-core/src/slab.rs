@@ -616,8 +616,8 @@ impl SlabHeader {
     }
 }
 
-/// Zero-copy view over a serialized slab (v1, or v2/v3 — possibly only its
-/// `[0, scan_len)` prefix).
+/// Zero-copy view over a serialized slab, possibly only its `[0, scan_len)`
+/// prefix.
 pub struct SlabView<'a> {
     buf: &'a [u8],
     pub header: SlabHeader,
@@ -637,9 +637,9 @@ pub struct SlabView<'a> {
 }
 
 impl<'a> SlabView<'a> {
-    /// Parses a v1 slab (must be complete up to `payload_off`) or a v2/v3 slab
-    /// or scan prefix (must cover `[0, scan_len)`; the rerank and payload
-    /// sections are validated and exposed only when the buffer reaches them).
+    /// Parses a slab or its scan prefix. The buffer must cover `[0, scan_len)`
+    /// (v1: up to `payload_off`); the rerank and payload sections are exposed
+    /// only when the buffer reaches them.
     pub fn parse(buf: &'a [u8]) -> Result<Self, FormatError> {
         let h = SlabHeader::parse(buf)?;
         let (dim, count) = (h.dim, h.count);
@@ -670,16 +670,15 @@ impl<'a> SlabView<'a> {
         // the host reads exactly [0, scan_len); require all of it (incl. padding).
         need(buf, h.scan_len)?;
 
+        let payload_end = end(h.payload_off, Some(h.payload_len))?;
         let (has_rerank, has_payload) = if h.rerank_record_len > 0 {
             let rerank_end = end(h.rerank_off, count.checked_mul(h.rerank_record_len))?;
-            let payload_end = end(h.payload_off, Some(h.payload_len))?;
             if rerank_end > h.payload_off {
                 return Err(FormatError::Inconsistent("rerank section overlaps payload"));
             }
             (buf.len() >= rerank_end, buf.len() >= payload_end)
         } else {
-            need(buf, end(h.payload_off, Some(h.payload_len))?)?;
-            (false, true)
+            (false, buf.len() >= payload_end)
         };
 
         Ok(SlabView {
@@ -975,6 +974,12 @@ mod tests {
         assert_eq!(v.entry(0).attrs, 9);
         assert_eq!(v.scan_len(), v.header.payload_off);
         assert_eq!(v.header.total_len(), bytes.len());
+        // the scan prefix parses on its own: everything but the payloads
+        let p = SlabView::parse(&bytes[..v.scan_len()]).unwrap();
+        assert!(v.has_payload() && !p.has_payload());
+        assert_eq!((p.code8(2), p.scale8(2), p.entry(2)), (v.code8(2), v.scale8(2), v.entry(2)));
+        assert!(p.to_part_records(&mut Vec::new(), None).is_err());
+        assert!(matches!(SlabView::parse(&bytes[..v.scan_len() - 1]), Err(FormatError::TooShort { .. })));
     }
 
     fn sample_v2() -> (Vec<f32>, Vec<u8>) {

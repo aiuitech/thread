@@ -379,7 +379,11 @@ impl DirBlobStore {
 
     /// The file of `key`; refuses keys that would leave the root.
     pub fn path(&self, key: &str) -> StoreResult<PathBuf> {
-        if key.is_empty() || key.starts_with('/') || key.contains('\\') || is_staging_name(key) {
+        if key.is_empty()
+            || key.starts_with('/')
+            || key.contains('\\')
+            || key.split('/').any(is_staging_name)
+        {
             return Err(StoreError::BadKey(key.to_string()));
         }
         let mut p = self.root.clone();
@@ -406,7 +410,7 @@ impl DirBlobStore {
         // One handle for the size and the etag, so both describe the same version of the file.
         let mut f = match std::fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io(e)),
         };
         let m = f.metadata().map_err(io)?;
@@ -427,30 +431,22 @@ impl DirBlobStore {
         }))
     }
 
-    /// Writes `data` to a new file next to `path`, created exclusively (an existing file is never opened), and
-    /// returns its path and the head the object will have. The name is reserved: see [`is_staging_name`].
-    fn stage(&self, key: &str, path: &Path, data: &[u8]) -> StoreResult<(PathBuf, ObjectHead)> {
-        use std::io::Write;
+    /// Writes `data` to a new file in the directory of `path`, created exclusively (an existing file is never
+    /// opened), and returns its path and the head the object will have. Its name is no key: see [`staging_name`].
+    fn stage(path: &Path, data: &[u8]) -> std::io::Result<(PathBuf, ObjectHead)> {
+        use std::io::{Error, ErrorKind, Write};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
-        let dir = path
-            .parent()
-            .ok_or_else(|| StoreError::BadKey(key.to_string()))?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("object");
+        let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
         for _ in 0..64 {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let tmp = dir.join(format!(".{name}{STAGING_MARK}{}-{n}", std::process::id()));
+            let tmp = dir.join(staging_name(NEXT.fetch_add(1, Ordering::Relaxed)));
             let mut f = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
             {
                 Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io(e)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             };
             let r = f
                 .write_all(data)
@@ -460,7 +456,7 @@ impl DirBlobStore {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(io(e));
+                    return Err(e);
                 }
             };
             let etag = if m.len() <= DIR_HASH_ETAG_MAX {
@@ -468,15 +464,27 @@ impl DirBlobStore {
             } else {
                 time_etag(&m)
             };
-            return Ok((
-                tmp,
-                ObjectHead {
-                    size: data.len() as u64,
-                    etag,
-                },
-            ));
+            let size = data.len() as u64;
+            return Ok((tmp, ObjectHead { size, etag }));
         }
-        Err(StoreError::Io(format!("{key}: no free staging name")))
+        Err(Error::other("no free staging name"))
+    }
+
+    /// Makes the directory of `path` and stages `data` in it. A delete in another process can remove the directory
+    /// between the two steps, because it removes the directories it empties: then both steps run again. Once the
+    /// staging file exists, the directory is not empty and stays.
+    fn stage_in_dir(path: &Path, data: &[u8]) -> std::io::Result<(PathBuf, ObjectHead)> {
+        let mut left = STAGE_TRIES;
+        loop {
+            left -= 1;
+            let made = path.parent().map_or(Ok(()), std::fs::create_dir_all);
+            match made.and_then(|_| Self::stage(path, data)) {
+                Err(e) if left > 0 && is_dir_gone(&e, path) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                r => return r,
+            }
+        }
     }
 
     fn put_now(
@@ -501,10 +509,7 @@ impl DirBlobStore {
         if opts.if_absent && std::fs::symlink_metadata(&path).is_ok() {
             return Ok(None);
         }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(io)?;
-        }
-        let (tmp, head) = self.stage(key, &path, data)?;
+        let (tmp, head) = Self::stage_in_dir(&path, data).map_err(io)?;
         if opts.if_absent {
             // A hard link fails when the target exists: a create-only put that other processes respect too. The
             // staging file is ours (created exclusively), so it is removed either way.
@@ -516,7 +521,6 @@ impl DirBlobStore {
                 Err(e) => Err(io(e)),
             };
         }
-        // The staging name is longer than the target's, so the rename never targets the staging file itself.
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(io(e));
@@ -534,7 +538,7 @@ impl DirBlobStore {
         let path = self.path(key)?;
         let mut f = match std::fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(StoreError::Io(format!("{key}: {e}"))),
         };
         let io = |e: std::io::Error| StoreError::Io(format!("{key}: {e}"));
@@ -598,7 +602,7 @@ impl BlobStore for DirBlobStore {
             while let Some((dir, key)) = stack.pop() {
                 let rd = match std::fs::read_dir(&dir) {
                     Ok(rd) => rd,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if is_absent(&e) => continue,
                     Err(e) => return Err(StoreError::Io(format!("{}: {e}", dir.display()))),
                 };
                 for entry in rd {
@@ -606,6 +610,7 @@ impl BlobStore for DirBlobStore {
                     let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                         continue;
                     };
+                    let staging = is_staging_name(&name);
                     let k = if key.is_empty() {
                         name
                     } else {
@@ -618,7 +623,7 @@ impl BlobStore for DirBlobStore {
                         if prefix.starts_with(&format!("{k}/")) || k.starts_with(prefix) {
                             stack.push((entry.path(), k));
                         }
-                    } else if k.starts_with(prefix) && !is_staging_name(&k) {
+                    } else if k.starts_with(prefix) && !staging {
                         out.push(k);
                     }
                 }
@@ -650,31 +655,56 @@ impl BlobStore for DirBlobStore {
                     }
                     Ok(())
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) if is_absent(&e) => Ok(()),
                 Err(e) => Err(StoreError::Io(format!("{key}: {e}"))),
             }
         })
     }
 }
 
-/// Marks the staging file of a put: `.{name}.thread-put-{pid}-{n}`, next to the object. Such names are reserved:
-/// `path` refuses them and listings leave them out.
-const STAGING_MARK: &str = ".thread-put-";
+/// How often a put makes its directory and stages again when another process removes the directory in between: one
+/// millisecond apart.
+const STAGE_TRIES: u32 = 50;
 
-/// Whether the last segment of `key` is a staging name: `.` + name + [`STAGING_MARK`] + digits `-` digits.
-fn is_staging_name(key: &str) -> bool {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    let lower = name.to_ascii_lowercase();
-    let Some(at) = lower.rfind(STAGING_MARK) else {
-        return false;
-    };
-    let tail = &lower[at + STAGING_MARK.len()..];
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-    name.starts_with('.')
-        && at > 1
-        && tail
-            .split_once('-')
-            .is_some_and(|(a, b)| digits(a) && digits(b))
+/// The start of the name of a put's staging file. On Unix it has a backslash, which no key has ([`DirBlobStore::path`]
+/// refuses it), so the name cannot be the name of an object, and no key is reserved for it.
+#[cfg(unix)]
+const STAGING_START: &str = ".thread-put\\";
+/// Elsewhere a backslash can separate directories: names that start like this are reserved, in any letter case.
+#[cfg(not(unix))]
+const STAGING_START: &str = ".thread-put-";
+
+/// The name of staging file `n` of this process: short, whatever the length of the object's name.
+fn staging_name(n: u64) -> String {
+    format!("{STAGING_START}{}-{n}", std::process::id())
+}
+
+/// Whether a file name is a staging file's. Listings leave these out: a put that was killed can leave one.
+fn is_staging_name(name: &str) -> bool {
+    name.get(..STAGING_START.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(STAGING_START))
+}
+
+/// Whether making the directory of `path`, or a write into it, failed because the directory was removed. macOS answers
+/// EINVAL (`InvalidInput`) while the removal is under way. `create_dir_all` answers `AlreadyExists` when the directory
+/// goes between its `mkdir` and its look at what is there, and also when a parent is a file: that one stays.
+fn is_dir_gone(e: &std::io::Error, path: &Path) -> bool {
+    use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound};
+    match e.kind() {
+        NotFound | InvalidInput => true,
+        AlreadyExists => path
+            .ancestors()
+            .skip(1)
+            .find_map(|d| std::fs::metadata(d).ok())
+            .is_some_and(|m| m.is_dir()),
+        _ => false,
+    }
+}
+
+/// Whether an error says that there is no such object: no such file, or a parent in its path is a file (an object).
+fn is_absent(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory)
 }
 
 fn hash_etag(data: &[u8]) -> String {

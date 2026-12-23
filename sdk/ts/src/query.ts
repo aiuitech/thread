@@ -620,6 +620,9 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 			const rerankable = doRerank && hdr.version >= 2;
 			if (rerankable) {
 				if (hdr.recLen !== 4 + dim) throw new ThreadError(`slab ${cell}: rerank record length ${hdr.recLen} != ${4 + dim}`);
+			}
+			// The layout is kept for phase 2 and for payloads.
+			if (rerankable || o.returnPayload) {
 				slabInfo.set(cell, { centroid: slabCentroid(prefix, hdr), rerankOff: hdr.rerankOff, recLen: hdr.recLen, payloadOff: hdr.payloadOff, key });
 			}
 			const hdv = new DataView(hits.buffer, hits.byteOffset, hits.byteLength);
