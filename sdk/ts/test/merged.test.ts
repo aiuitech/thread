@@ -22,11 +22,12 @@ async function mergeOutside(store: BlobStore, ix: ThreadIndex, run: readonly str
 		for (const x of xs) (out.set(x, o), (o += x.byteLength));
 		return out;
 	};
+	const hiddenKeys = w.merge_hidden_keys(cat(parts), Float64Array.from(parts, (p) => p.byteLength), cat(tombs), Uint32Array.from(tombs, (t) => t.byteLength));
 	const out = w.merge_segments(cat(parts), Float64Array.from(parts, (p) => p.byteLength), cat(tombs), Uint32Array.from(tombs, (t) => t.byteLength), JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, false, lex.bucketKeys);
 	const meta = JSON.parse(w.segment_meta(out)) as { lex?: { num_docs: number }; docs?: { n: number }; keys?: { n: number } };
 	const key = `idx/${manifest.gen}/seg/${name}.thread`;
 	await store.put!(key, out);
-	return { run, readRev: manifest.rev ?? ix.rev, key, bytes: out.byteLength, count: meta.docs?.n ?? meta.lex?.num_docs ?? 0, keys: meta.keys !== undefined };
+	return { run, readRev: manifest.rev ?? ix.rev, key, bytes: out.byteLength, count: meta.docs?.n ?? meta.lex?.num_docs ?? 0, keys: meta.keys !== undefined, hiddenKeys };
 }
 
 describe("commitMergedSegment", () => {
@@ -56,6 +57,24 @@ describe("commitMergedSegment", () => {
 		expect((await cold.search({ text: "apple" })).hits).toEqual([]);
 		expect((await cold.search({ text: "apricot", docs: true })).hits.map((h) => h.doc?.meta)).toEqual(["a2"]);
 		cold.close();
+	});
+
+	it("does not commit a merge that would expose an older copy of a key before its run", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "h", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		await ix.upsert({ ids: [1], keys: ["k"], texts: ["first"] });
+		await ix.upsert({ ids: [2], keys: ["k"], texts: ["second"] });
+		await ix.upsert({ ids: [2], keys: ["j"], texts: ["moved"] });
+		const segs = ix.segments.map((s) => s.key);
+		const unsafe = await mergeOutside(store, ix, segs.slice(1), "merged.unsafe");
+		expect(unsafe.hiddenKeys).toEqual(["k"]);
+		expect((await ix.commitMergedSegment(unsafe)).merged).toBe(0);
+		expect([...(await ix.resolveKeys(["k", "j"])).ids]).toEqual([["j", 2]]);
+		// The whole index: nothing is before the run.
+		expect((await ix.commitMergedSegment(await mergeOutside(store, ix, segs, "merged.whole"))).merged).toBe(3);
+		expect([...(await ix.resolveKeys(["k", "j"])).ids]).toEqual([["j", 2]]);
+		ix.close();
 	});
 
 	it("does not commit a run that changed, and refuses an object that does not open", async () => {

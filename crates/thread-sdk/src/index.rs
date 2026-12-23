@@ -410,6 +410,16 @@ impl Index {
         Ok(self.lex().await?.resolve_keys(keys, None).await?.0)
     }
 
+    /// [`Self::resolve_keys`] from the oldest `before` segments only.
+    pub(crate) async fn resolve_keys_before(
+        &self,
+        keys: &[String],
+        before: usize,
+    ) -> Result<HashMap<String, u32>> {
+        let lex = self.lex().await?;
+        Ok(lex.resolve_keys_before(keys, before, None).await?.0)
+    }
+
     /// Documents by key: each key's id and its `docs` entry. Keys without a live document are absent.
     pub async fn get(
         &self,

@@ -790,6 +790,61 @@ pub struct CreateGenerationOptions {
     pub notes: Option<JsonValue>,
 }
 
+/// The runs `(start, end)` a bounded segment compaction can merge, in the order it tries them: from each start the
+/// longest that fits `budget`, then shorter ones.
+fn bounded_runs(sizes: &[f64], budget: f64) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for start in 0..sizes.len() {
+        let mut bytes = 0.0;
+        let mut end = start;
+        while end < sizes.len() && bytes + sizes[end] <= budget {
+            bytes += sizes[end];
+            end += 1;
+        }
+        runs.extend((start + 2..=end).rev().map(|end| (start, end)));
+    }
+    runs
+}
+
+fn segment_key(s: &JsonValue) -> &str {
+    s.get("key").and_then(JsonValue::as_str).unwrap_or("")
+}
+
+/// Holds the bytes of exactly the segments of a run in `held`, and returns how many bytes it read for that.
+async fn read_run(
+    store: &dyn BlobStore,
+    segs: &[JsonValue],
+    held: &mut HashMap<String, Vec<u8>>,
+) -> Result<u64> {
+    held.retain(|k, _| segs.iter().any(|s| segment_key(s) == k));
+    let mut read = 0;
+    for s in segs {
+        let k = segment_key(s);
+        if held.contains_key(k) {
+            continue;
+        }
+        let b = store
+            .get(k, None)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("missing segment {k}")))?;
+        read += b.len() as u64;
+        held.insert(k.to_string(), b);
+    }
+    Ok(read)
+}
+
+/// The inputs of `segment::merge` for a run whose bytes are held.
+fn merge_inputs<'a>(
+    segs: &[JsonValue],
+    held: &'a HashMap<String, Vec<u8>>,
+    skips: &'a [Option<Tombstones>],
+) -> Vec<(&'a [u8], Option<&'a Tombstones>)> {
+    segs.iter()
+        .zip(skips)
+        .map(|(s, skip)| (held[segment_key(s)].as_slice(), skip.as_ref()))
+        .collect()
+}
+
 /// The compaction policy of a profile (`COMPACTION_PROFILES` of the TypeScript SDK).
 fn compaction_profile(profile: &str) -> JsonValue {
     JsonValue::object([
@@ -2380,7 +2435,9 @@ impl Writer {
 
     /// Merges the segments of the head into one base segment (`seg/base.{rev}.thread`) and commits a revision that
     /// lists it in their place. With `max_input_bytes`, merges the first contiguous run of at least two segments that
-    /// fits the budget (minus 4 bytes per tombstoned id). Nothing is written when there is nothing to merge.
+    /// fits the budget (minus 4 bytes per tombstoned id). It passes over a run whose merge would leave out a key (a
+    /// set hides its newest copy) that has an older live copy before the run, because that copy would resolve again.
+    /// Nothing is written when there is nothing to merge.
     pub async fn compact_segments(
         &self,
         max_input_bytes: Option<u64>,
@@ -2389,7 +2446,11 @@ impl Writer {
             return Err(Error::invalid("maxInputBytes must be positive and finite"));
         }
         let gen = self.gen.clone();
-        let mut built: Option<(String, String, u64, u64, bool, u64)> = None; // forKeys, key, bytes, count, keys, read
+        let mut built: Option<(String, String, u64, u64, bool)> = None; // forKeys, key, bytes, count, keys
+                                                                        // The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
+        let mut hidden_of: HashMap<String, Vec<String>> = HashMap::new();
+        let mut held: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut read = 0u64;
         let mut conflicts = 0;
         let mut use_list = false;
         for attempt in 1..=COMMIT_ATTEMPTS {
@@ -2410,8 +2471,6 @@ impl Writer {
                 .map(<[JsonValue]>::to_vec)
                 .unwrap_or_default();
             let f = |v: &JsonValue, k: &str| v.get(k).and_then(JsonValue::as_f64).unwrap_or(0.0);
-            let mut start = 0;
-            let mut segs: Vec<JsonValue> = all.clone();
             let no_op = |rev| CompactSegmentsResult {
                 gen: gen.clone(),
                 rev,
@@ -2424,30 +2483,20 @@ impl Writer {
                 current_updated: false,
                 live_count: None,
             };
-            if let Some(max) = max_input_bytes {
-                let budget = max as f64 - sets.iter().map(|t| f(t, "count") * 4.0).sum::<f64>();
-                segs = Vec::new();
-                start = 0;
-                while start < all.len() {
-                    let mut bytes = 0.0;
-                    let mut end = start;
-                    while end < all.len() && bytes + f(&all[end], "bytes") <= budget {
-                        bytes += f(&all[end], "bytes");
-                        end += 1;
-                    }
-                    if end - start >= 2 {
-                        segs = all[start..end].to_vec();
-                        break;
-                    }
-                    start += 1;
-                }
-                if segs.len() < 2 {
-                    return Ok(no_op(rev));
-                }
-            }
             let newest = sets.iter().map(|t| f(t, "rev")).fold(0.0, f64::max);
-            let needed = segs.len() > 1 || (segs.len() == 1 && newest > f(&segs[0], "addedRev"));
-            if !needed {
+            // A contiguous run, so unmerged newer copies keep their precedence.
+            let runs = match max_input_bytes {
+                None if all.len() > 1 || (all.len() == 1 && newest > f(&all[0], "addedRev")) => {
+                    vec![(0, all.len())]
+                }
+                None => Vec::new(),
+                Some(max) => {
+                    let sizes: Vec<f64> = all.iter().map(|s| f(s, "bytes")).collect();
+                    let tombs = sets.iter().map(|t| f(t, "count") * 4.0).sum::<f64>();
+                    bounded_runs(&sizes, max as f64 - tombs)
+                }
+            };
+            if runs.is_empty() {
                 return Ok(no_op(rev));
             }
             let seg_key = |s: &JsonValue| {
@@ -2456,32 +2505,9 @@ impl Writer {
                     .unwrap_or("")
                     .to_string()
             };
-            let added_rev = if max_input_bytes.is_none() {
-                (rev + 1) as f64
-            } else {
-                segs.iter()
-                    .map(|s| f(s, "addedRev"))
-                    .fold(f64::MIN, f64::max)
-            };
-            // The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A full merge
-            // gets addedRev = the new rev, so it applies every set, including one a lost race added. A bounded
-            // merge keeps the newest addedRev of its run, so it applies only the sets up to that rev. A newer set
-            // applied in it would drop the newest copy of a key in the run, and an older copy of the key before the
-            // run would resolve again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
-            let applied: Vec<&JsonValue> =
-                sets.iter().filter(|t| f(t, "rev") <= added_rev).collect();
-            let for_keys = head
-                .json
-                .get("lex")
-                .into_iter()
-                .chain(segs.iter())
-                .chain(applied.iter().copied())
-                .map(JsonValue::to_json)
-                .collect::<Vec<_>>()
-                .join("|");
             let store = self.store.as_ref();
-            // Every set is read and checked (the new revision lists them all); the merge applies `applied`.
-            let mut tsets = Vec::with_capacity(applied.len());
+            // Every set is read and checked (the new revision lists them all), also those the merge does not apply.
+            let mut tsets = Vec::with_capacity(sets.len());
             for t in &sets {
                 let k = seg_key(t);
                 let b = store
@@ -2497,9 +2523,6 @@ impl Writer {
                 if (b.len() / 4) as f64 != f(t, "count") {
                     return Err(Error::corrupt(format!("{k}: wrong number of u32 ids")));
                 }
-                if f(t, "rev") > added_rev {
-                    continue;
-                }
                 let scope = match t.get("scope").and_then(JsonValue::as_str) {
                     Some("dense") => TombScope::Dense,
                     Some("lexical") => TombScope::Lexical,
@@ -2514,19 +2537,33 @@ impl Writer {
                     scope,
                 });
             }
-            if built.as_ref().is_none_or(|b| b.0 != for_keys) {
-                let mut parts = Vec::with_capacity(segs.len());
-                for s in &segs {
-                    let k = seg_key(s);
-                    parts.push(
-                        store
-                            .get(&k, None)
-                            .await?
-                            .ok_or_else(|| Error::not_found(format!("missing segment {k}")))?,
-                    );
-                }
-                let read: u64 = parts.iter().map(|p| p.len() as u64).sum();
-                let tomb = TombState::new(tsets);
+            let mut chosen = None;
+            for (start, end) in runs {
+                let segs = &all[start..end];
+                let added_rev = if max_input_bytes.is_none() {
+                    (rev + 1) as f64
+                } else {
+                    segs.iter()
+                        .map(|s| f(s, "addedRev"))
+                        .fold(f64::MIN, f64::max)
+                };
+                // The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A full merge
+                // gets addedRev = the new rev, so it applies every set, including one a lost race added. A bounded
+                // merge keeps the newest addedRev of its run, so it applies only the sets up to that rev. A newer set
+                // applied in it would drop the newest copy of a key in the run, and an older copy of the key before the
+                // run would resolve again. The merge is kept for a retry while the run, applied sets and lexical
+                // configuration match.
+                let for_keys = head
+                    .json
+                    .get("lex")
+                    .into_iter()
+                    .chain(segs.iter())
+                    .chain(sets.iter().filter(|t| f(t, "rev") <= added_rev))
+                    .map(JsonValue::to_json)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let applied = tsets.iter().filter(|t| t.rev as f64 <= added_rev);
+                let tomb = TombState::new(applied.cloned().collect());
                 let skips: Vec<Option<Tombstones>> = segs
                     .iter()
                     .map(|s| {
@@ -2534,11 +2571,37 @@ impl Writer {
                         (!ids.is_empty()).then(|| Tombstones::from_ids(&ids))
                     })
                     .collect();
-                let inputs: Vec<(&[u8], Option<&Tombstones>)> = parts
-                    .iter()
-                    .zip(&skips)
-                    .map(|(p, s)| (p.as_slice(), s.as_ref()))
-                    .collect();
+                // A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and
+                // nothing says any more that it is absent: do not merge the run when an older copy before it is live. A
+                // run from the oldest segment has nothing before it. The answer can change with the head, so a retry
+                // asks again.
+                if start > 0 && skips.iter().any(Option::is_some) {
+                    if !hidden_of.contains_key(&for_keys) {
+                        read += read_run(store, segs, &mut held).await?;
+                        let keys = segment::hidden_keys(&merge_inputs(segs, &held, &skips))
+                            .map_err(|e| Error::corrupt(e.to_string()))?;
+                        hidden_of.insert(for_keys.clone(), keys);
+                    }
+                    let hidden = &hidden_of[&for_keys];
+                    if !hidden.is_empty() {
+                        let ix = self.index(&mut head).await?;
+                        if !ix.resolve_keys_before(hidden, start).await?.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                chosen = Some((start, segs, added_rev, for_keys, skips));
+                break;
+            }
+            let Some((start, segs, added_rev, for_keys, skips)) = chosen else {
+                return Ok(CompactSegmentsResult {
+                    read_bytes: read,
+                    ..no_op(rev)
+                });
+            };
+            if built.as_ref().is_none_or(|b| b.0 != for_keys) {
+                read += read_run(store, segs, &mut held).await?;
+                let inputs = merge_inputs(segs, &held, &skips);
                 let out = segment::merge(&inputs, &lex.options(false)?)
                     .map_err(|e| Error::corrupt(e.to_string()))?;
                 let opened = Segment::open(&out).map_err(|e| Error::corrupt(e.to_string()))?;
@@ -2554,9 +2617,10 @@ impl Writer {
                 let key = self
                     .put_unique(&key_segment_base(&gen, rev + 1), &out)
                     .await?;
-                built = Some((for_keys, key, out.len() as u64, count, has_keys, read));
+                held.clear();
+                built = Some((for_keys, key, out.len() as u64, count, has_keys));
             }
-            let (_, key, bytes, count, has_keys, read) = built.clone().expect("built");
+            let (_, key, bytes, count, has_keys) = built.clone().expect("built");
             let mut reference = JsonValue::object([
                 ("seq", num(0)),
                 ("key", JsonValue::string(&key)),

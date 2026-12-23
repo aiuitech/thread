@@ -262,8 +262,19 @@ writer (a Durable Object): it merges the first contiguous run of at least two se
 tombstoned id of every set, fit the budget, and leaves the segments before and after it in place. The merged
 segment takes the run's newest `addedRev`. The merge applies only the sets up to that rev; readers apply the newer
 ones to the merged segment, and the copies in later segments still win. (A newer set applied in the merge would drop
-the newest copy of a key in the run, and an older copy of that key before the run would resolve again.) A retry after
-a lost commit keeps the merge while the lexical configuration, the run and the applied sets are the same.
+the newest copy of a key in the run, and an older copy of that key before the run would resolve again.)
+
+A set up to that rev can also hide the newest copy of a key in the run. The merge then leaves the key out, and the
+merged segment does not record that it is absent. If an older segment, before the run, maps the key to a live id, that
+copy would resolve again. So before it merges a run that does not start at the oldest segment, a writer takes the keys
+that the merge would leave out (`segment::hidden_keys`, wasm and Python `merge_hidden_keys`) and resolves them in the
+segments before the run. If one is live there, it does not merge the run: it tries a shorter run from the same start,
+then the next start. This needs two live ids with one key, which only an upsert with explicit `ids` can make. Upserts
+by `keys` keep one id per key: the set that hides it in the run hides its older copies too, so their runs always merge.
+Such a pair of segments stays until a run from the oldest segment, or a full merge, takes it. Each run that a call tries
+fits the budget; `readBytes` counts the segment bytes of all of them.
+
+A retry after a lost commit keeps the merge while the lexical configuration, the run and the applied sets are the same.
 A full merge applies every set, so a concurrent delete or rollback that changes the sets forces a rebuild.
 Both modes check all sets on each attempt, including newer ones that only readers apply. A missing set stops
 the write with status 404. A set with the wrong byte length stops it with status 500.
@@ -277,7 +288,9 @@ two processes: one with memory reads a run of manifest `readRev` whole, applies 
 the sets newer than its `addedRev` (`tombForSegment`), merges with thread-core `segment::merge` (what wasm
 `merge_segments` wraps) and writes the result under `idx/{gen}/seg/`; the index's writer then commits it in place of
 the run. The writer opens the object (container, section headers, directories) and checks its size first. Nothing
-is written (`merged` 0) when the head no longer lists the run contiguously. The merged segment takes `addedRev =
+is written (`merged` 0) when the head no longer lists the run contiguously. Pass `hiddenKeys` (what
+`segment::hidden_keys` gives for the same inputs) when documents are upserted with explicit `ids` and `keys`: nothing is
+written either when one of them has a live copy before the run. The merged segment takes `addedRev =
 readRev`: sets newer than the plan still hide its ids, and the sets it applied drop by the rule above.
 
 ## Tuning: size or query speed

@@ -1597,7 +1597,7 @@ export class ThreadIndex {
 			gen: this.revState.gen,
 			borrowPq: (key) => (this.base && !this.base.dropped && this.base.key === key && this.base.epoch === this.thread.epoch ? this.base.pq : null),
 			embedder: this.embedder(),
-			resolveKeys: async (manifest, keys) => this.withLexFor(manifest, async (lex) => (await lex.resolveKeys(keys)).ids),
+			resolveKeys: async (manifest, keys, before) => this.withLexFor(manifest, async (lex) => (await lex.resolveKeys(keys, { before })).ids),
 			docAttrs: async (manifest, ids) => this.withLexFor(manifest, (lex) => lex.attrs(ids)),
 			listKeys: async (manifest, prefix) =>
 				this.withLexFor(manifest, async (lex) => {

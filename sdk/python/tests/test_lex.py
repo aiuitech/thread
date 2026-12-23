@@ -405,6 +405,29 @@ def test_compact_segments_bounded_input_keeps_newer_replacements():
             cold.compact_segments(max_input_bytes=0)
 
 
+def test_bounded_compaction_does_not_expose_an_older_copy_of_a_key_before_its_run():
+    store = MemoryBlobStore()
+    create_lexical_generation(store, "prefix", {"docs": True, "text": True})
+    with open_index(store, cache=False, refresh_interval=0) as ix:
+        def fit(start):
+            return (sum(s["bytes"] for s in ix.segments[start:start + 2])
+                    + sum(t["count"] * 4 for t in ix.manifest.get("tombstones") or []))
+
+        ix.upsert(ids=[1], keys=["k"], texts=[" ".join(f"word{i}" for i in range(400))])
+        ix.upsert(ids=[2], keys=["k"], texts=["second"])
+        ix.upsert(ids=[2], keys=["j"], texts=["moved"])
+        # The newest set of the run hides k -> 2, so the merge would leave k out, and k -> 1 would resolve again.
+        r = ix.compact_segments(max_input_bytes=fit(1))
+        assert (r.merged, r.key, len(ix.segments)) == (0, None, 3)
+        assert ix.resolve_keys(["k", "j", "x"]) == {"j": 2}
+        # The next run is safe.
+        ix.upsert(ids=[3], keys=["x"], texts=["other"])
+        assert ix.compact_segments(max_input_bytes=fit(2)).merged == 2
+        assert ix.resolve_keys(["k", "j", "x"]) == {"j": 2, "x": 3}
+        ix.compact_segments()
+        assert ix.resolve_keys(["k", "j", "x"]) == {"j": 2, "x": 3}
+
+
 class RacingStore(MemoryBlobStore):
     """Give the other writer the next manifest slot, after the first writer encoded its objects."""
     before_commit = None

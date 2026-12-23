@@ -6,6 +6,12 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+- **A bounded segment compaction does not bring an older copy of a key back** (TypeScript, Python and Rust).
+  `compactSegments({ maxInputBytes })` passes over a run when a tombstone set hides the newest copy of a key in it and a
+  segment before the run maps the key to another live id. Before, the merge left the key out and the older id resolved
+  again. This needs two ids with the same key (upserts with `ids`). `commitMergedSegment` makes the same check when it
+  gets `hiddenKeys`; the wasm and the Python extension have `merge_hidden_keys` to compute them.
+
 ## 0.2.15 (2026-12-21)
 
 - **A write that meets a competing revision is built again** (TypeScript, Python and Rust). When the commit finds a

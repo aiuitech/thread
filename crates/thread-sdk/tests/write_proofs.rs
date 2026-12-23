@@ -341,6 +341,81 @@ fn a_bounded_compaction_leaves_newer_sets_to_the_readers() {
     assert!(hits.hits.is_empty(), "{:?}", hits.hits);
 }
 
+/// The run S2 (k -> 2) and S3 (id 2 gets the key j) holds the set that hides k -> 2, at the addedRev of the run, so the
+/// merge applies it and leaves k out. While S1 (k -> 1) stays before the run, k would resolve to id 1. That run is not
+/// merged; the next one that fits is.
+#[test]
+fn a_bounded_compaction_does_not_expose_an_older_copy_of_a_key_before_its_run() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    let by_id = |id: u32, key: &str, text: &str| UpsertInput {
+        ids: Some(vec![id]),
+        keys: Some(vec![key.to_string()]),
+        texts: Some(vec![Some(text.to_string())]),
+        ..UpsertInput::default()
+    };
+    let long = (0..400)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    block_on(w.upsert(by_id(1, "k", &long))).unwrap();
+    block_on(w.upsert(by_id(2, "k", "second"))).unwrap();
+    block_on(w.upsert(by_id(2, "j", "moved"))).unwrap();
+    let segs = open(store.clone()).manifest().segments.clone();
+    let max = segs[1].bytes + segs[2].bytes + 4 * 3;
+    assert!(segs[0].bytes > max, "S1 must not fit");
+    let want = [None, Some(2), None];
+    assert_eq!(resolves(&open(store.clone()), &["k", "j", "x"]), want);
+    let r = block_on(w.compact_segments(Some(max))).unwrap();
+    assert_eq!((r.merged, r.rev), (0, 3), "{r:?}");
+    assert_eq!(resolves(&open(store.clone()), &["k", "j", "x"]), want);
+    // An ordinary write by key after them: S3 and S4 are safe to merge, so the compaction goes on.
+    block_on(w.upsert(by_id(3, "x", "other"))).unwrap();
+    let segs = open(store.clone()).manifest().segments.clone();
+    let max = segs[2].bytes + segs[3].bytes + 4 * 4;
+    let r = block_on(w.compact_segments(Some(max))).unwrap();
+    assert_eq!(r.merged, 2, "{r:?}");
+    let ix = open(store.clone());
+    assert_eq!(ix.manifest().segments.len(), 3);
+    let want = [None, Some(2), Some(3)];
+    assert_eq!(resolves(&ix, &["k", "j", "x"]), want);
+    // From the oldest segment nothing is before the run: a full merge keeps k absent.
+    block_on(w.compact_segments(None)).unwrap();
+    assert_eq!(resolves(&open(store.clone()), &["k", "j", "x"]), want);
+}
+
+/// Keys deleted and written again keep their one id: the set that hides a key in the run hides its older copies too,
+/// so such a run is merged.
+#[test]
+fn a_bounded_compaction_merges_a_run_with_a_deleted_key() {
+    let (_, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    let by_key = |key: &str, text: &str| UpsertInput {
+        keys: Some(vec![key.to_string()]),
+        texts: Some(vec![Some(text.to_string())]),
+        ..UpsertInput::default()
+    };
+    let long = (0..400)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    block_on(w.upsert(by_key("k", &long))).unwrap();
+    block_on(w.upsert(by_key("k", "again"))).unwrap();
+    block_on(w.delete_keys(&["k".to_string()])).unwrap();
+    block_on(w.upsert(by_key("x", "other"))).unwrap();
+    let segs = open(store.clone()).manifest().segments.clone();
+    // Room for S2 and S3 and the 4 bytes of each id of the 4 sets.
+    let max = segs[1].bytes + segs[2].bytes + 4 * 4;
+    assert!(segs[0].bytes > max, "S1 must not fit");
+    let r = block_on(w.compact_segments(Some(max))).unwrap();
+    assert_eq!(r.merged, 2, "{r:?}");
+    let got = resolves(&open(store.clone()), &["k", "x"]);
+    assert_eq!(got[0], None);
+    assert!(got[1].is_some());
+}
+
 /// A rollback (a new head with the content of an older revision, as the reference Worker's `/build/rollback`) can
 /// commit while a bounded compaction runs. The run keeps its segment keys, but the head no longer lists the delete
 /// that the merge applied: the retry must build the merge again, or the restored document is lost.

@@ -384,13 +384,15 @@ class LexIndex:
         hits = sorted((LexHit(i, s) for i, s in best.items()), key=lambda h: (-h.score, h.id))[:k]
         return result(hits, found, df_record)
 
-    def resolve_keys(self, keys: Iterable[str], trace: BlobTrace | None = None) -> tuple[dict[str, int], LexIo]:
+    def resolve_keys(self, keys: Iterable[str], trace: BlobTrace | None = None,
+                     before: int | None = None) -> tuple[dict[str, int], LexIo]:
         """Resolves string keys to ids through the `keys` sections, newest segment first (a key's live entry is the
-        newest one whose id a later tombstone set does not hide). Keys with no live document are absent."""
+        newest one whose id a later tombstone set does not hide). Keys with no live document are absent. With
+        `before`, only the oldest `before` segments answer."""
         io = LexIo()
         out: dict[str, int] = {}
         pending = list(dict.fromkeys(keys))
-        for seg in reversed(self.segments):
+        for seg in reversed(self.segments[:before]):
             if not pending:
                 break
             if not seg.has_keys:

@@ -376,6 +376,43 @@ pub fn merge_segments(
         keys,
         bucket_keys,
     )?;
+    let (parts, sets) = merge_inputs(concat, lens, tombs, tomb_lens)?;
+    let inputs: Vec<(&[u8], Option<&Tombstones>)> = parts
+        .iter()
+        .zip(&sets)
+        .map(|(p, s)| (*p, s.as_ref()))
+        .collect();
+    segment::merge(&inputs, &opts).map_err(|e| index_error(&e))
+}
+
+/// The keys `merge_segments` of the same inputs (`concat`, `lens`, `tombs`, `tomb_lens`) leaves out
+/// because their newest copy is tombstoned. When segments older than the inputs stay in the index, the
+/// merge is safe only if none of these keys resolves to a live id in them.
+#[wasm_bindgen]
+pub fn merge_hidden_keys(
+    concat: &[u8],
+    lens: &[f64],
+    tombs: &[u8],
+    tomb_lens: &[u32],
+) -> Result<Vec<String>, JsValue> {
+    let (parts, sets) = merge_inputs(concat, lens, tombs, tomb_lens)?;
+    let inputs: Vec<(&[u8], Option<&Tombstones>)> = parts
+        .iter()
+        .zip(&sets)
+        .map(|(p, s)| (*p, s.as_ref()))
+        .collect();
+    segment::hidden_keys(&inputs).map_err(|e| index_error(&e))
+}
+
+type MergeInputs<'a> = (Vec<&'a [u8]>, Vec<Option<Tombstones>>);
+
+/// The segments and tombstone sets of a merge, from their back-to-back buffers.
+fn merge_inputs<'a>(
+    concat: &'a [u8],
+    lens: &[f64],
+    tombs: &[u8],
+    tomb_lens: &[u32],
+) -> Result<MergeInputs<'a>, JsValue> {
     if tomb_lens.len() != lens.len() {
         return Err(arg_error(format!(
             "{} tombstone sets for {} segments",
@@ -414,12 +451,7 @@ pub fn merge_segments(
         });
         at = end;
     }
-    let inputs: Vec<(&[u8], Option<&Tombstones>)> = parts
-        .iter()
-        .zip(&sets)
-        .map(|(p, s)| (*p, s.as_ref()))
-        .collect();
-    segment::merge(&inputs, &opts).map_err(|e| index_error(&e))
+    Ok((parts, sets))
 }
 
 // ---- paged segment reader -------------------------------------------------------------------------

@@ -137,6 +137,28 @@ describe("lexical-only generation", () => {
 		ix.close();
 	});
 
+	it("does not merge a bounded run that would expose an older copy of a key before it", async () => {
+		const store = new MemoryBlobStore();
+		await createLexicalGeneration({ store, gen: "prefix", lex: { docs: true, text: true } });
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		const ids = async () => [...(await ix.resolveKeys(["k", "x", "j"])).ids.entries()].sort();
+		const fit = (from: number) => ix.segments.slice(from, from + 2).reduce((n, s) => n + s.bytes, 0) + (ix.manifest.tombstones ?? []).reduce((n, t) => n + t.count * 4, 0);
+		await ix.upsert({ ids: [1], keys: ["k"], texts: [Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ")] });
+		await ix.upsert({ ids: [2], keys: ["k"], texts: ["second"] });
+		await ix.upsert({ ids: [2], keys: ["j"], texts: ["moved"] });
+		// The newest set of the run hides k -> 2, so the merge would leave k out, and k -> 1 would resolve again.
+		const r = await ix.compactSegments({ maxInputBytes: fit(1) });
+		expect([r.merged, r.key, ix.segments.length]).toEqual([0, null, 3]);
+		expect(await ids()).toEqual([["j", 2]]);
+		// The next run is safe.
+		await ix.upsert({ ids: [3], keys: ["x"], texts: ["other"] });
+		expect((await ix.compactSegments({ maxInputBytes: fit(2) })).merged).toBe(2);
+		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
+		await ix.compactSegments();
+		expect(await ids()).toEqual([["j", 2], ["x", 3]]);
+		ix.close();
+	});
+
 	it("creates, upserts texts, searches by text with corpus-wide scores across segments, resolves docs", async () => {
 		const store = new MemoryBlobStore();
 		const created = await createLexicalGeneration({ store, gen: "lx", lex: { text: true, bucketTerms: 4, bucketDocs: 2 } });

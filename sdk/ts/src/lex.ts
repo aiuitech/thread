@@ -825,15 +825,16 @@ export class LexIndex {
 
 	/**
 	 * Resolves string keys to ids through the `keys` sections, newest segment first (a key's live entry is the
-	 * newest one whose id a later tombstone set does not hide). Runs candidate segments concurrently.
+	 * newest one whose id a later tombstone set does not hide). Runs candidate segments concurrently. With `before`,
+	 * only the oldest `before` segments answer: what the keys resolve to when no newer segment has them.
 	 */
-	async resolveKeys(keys: readonly string[], opts: { trace?: BlobTrace; hints?: Map<number, number> } = {}): Promise<{ ids: Map<string, number>; io: LexIo }> {
+	async resolveKeys(keys: readonly string[], opts: { trace?: BlobTrace; hints?: Map<number, number>; before?: number } = {}): Promise<{ ids: Map<string, number>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<string, number>();
 		const unique = [...new Set(keys)];
 		if (!unique.length) return { ids: out, io };
 		const reqs: { ref: SegmentRef; signal: { aborted: boolean }; p: Promise<{ got: Float64Array; segIo: LexIo }> }[] = [];
-		for (const { ref, seg } of this.segments) {
+		for (const { ref, seg } of this.segments.slice(0, opts.before)) {
 			if (!seg.hasKeys) continue;
 			const signal = { aborted: false };
 			reqs.push({

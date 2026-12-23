@@ -526,6 +526,25 @@ pub fn merge<S: ByteSource>(
     inputs: &[(&Keys<S>, Option<&Tombstones>)],
     bucket_keys: u32,
 ) -> Result<KeysBuilder, Error> {
+    Ok(merge_and_hidden(inputs, bucket_keys)?.0)
+}
+
+/// The keys that [`merge`] leaves out: those whose newest copy in the inputs has a hidden id, in key
+/// order. The merged section does not say that they are absent, so a copy in a segment older than the
+/// inputs decides again. A merge of a part of an index must check that no such copy is live.
+pub fn hidden<S: ByteSource>(
+    inputs: &[(&Keys<S>, Option<&Tombstones>)],
+) -> Result<Vec<String>, Error> {
+    Ok(merge_and_hidden(inputs, DEFAULT_BUCKET_KEYS)?
+        .1
+        .into_iter()
+        .collect())
+}
+
+fn merge_and_hidden<S: ByteSource>(
+    inputs: &[(&Keys<S>, Option<&Tombstones>)],
+    bucket_keys: u32,
+) -> Result<(KeysBuilder, BTreeSet<String>), Error> {
     let mut b = KeysBuilder::new().bucket_keys(bucket_keys);
     let mut hidden = BTreeSet::new();
     for (k, skip) in inputs.iter().rev() {
@@ -540,7 +559,7 @@ pub fn merge<S: ByteSource>(
             b.add(&key, id)?;
         }
     }
-    Ok(b)
+    Ok((b, hidden))
 }
 
 #[cfg(test)]
@@ -742,6 +761,11 @@ mod tests {
         .unwrap()
         .finish()
         .unwrap();
+        // k5 is not hidden: its newest copy (5) is live
+        assert_eq!(
+            hidden(&[(&ka, Some(&dead_a)), (&kb, Some(&dead_b)), (&kc, None)]).unwrap(),
+            vec!["k3".to_string(), "moved".to_string()]
+        );
         let k = Keys::open(m.as_slice()).unwrap();
         assert_eq!(
             k.entries().unwrap(),

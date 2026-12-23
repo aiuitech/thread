@@ -136,8 +136,8 @@ export interface WriterContext {
 	gen: string;
 	/** The index's loaded PqCodebook for these base files (if any), to avoid re-parsing 1.5 MB. */
 	borrowPq: (baseKey: string) => W.PqCodebook | null;
-	/** Resolves keys to ids through the `keys` sections of the given (head) revision. */
-	resolveKeys: (manifest: Manifest, keys: readonly string[]) => Promise<Map<string, number>>;
+	/** Resolves keys to ids through the `keys` sections of the given (head) revision (of its oldest `before` segments only, when given). */
+	resolveKeys: (manifest: Manifest, keys: readonly string[], before?: number) => Promise<Map<string, number>>;
 	/** Every live key with the prefix in the given (head) revision, in key order. */
 	listKeys: (manifest: Manifest, prefix: string) => Promise<string[]>;
 	/** The index's embedder for `manifest.embedding` (rows per text), or null when it cannot embed. */
@@ -828,9 +828,32 @@ export async function configureAttrs(ctx: WriterContext, spec: Record<string, At
 	return { gen, rev: c.rev, schema, conflicts: c.conflicts, currentUpdated: c.currentUpdated };
 }
 
+/** Byte buffers back to back, as the wasm merge calls take them. */
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+	let o = 0;
+	for (const p of parts) {
+		out.set(p, o);
+		o += p.byteLength;
+	}
+	return out;
+}
+
+/** The runs `[start, end)` a bounded compaction can merge, in the order it tries them: the longest that fits, then shorter ones, from each start. */
+function* boundedRuns(segments: readonly SegmentRef[], budget: number): Generator<[number, number]> {
+	for (let start = 0; start < segments.length; start++) {
+		let bytes = 0;
+		let end = start;
+		while (end < segments.length && bytes + segments[end].bytes <= budget) bytes += segments[end++].bytes;
+		for (; end - start >= 2; end--) yield [start, end];
+	}
+}
+
 /**
  * Merges every segment of the head into one base segment and commits a revision listing only it. Reads the
  * segments whole. Nothing is written when the head has at most one segment and no tombstone set newer than it.
+ * With `maxInputBytes`, merges the first run of adjacent segments that fits and that is safe to merge alone: a key
+ * the merge leaves out (a set hides its newest copy) must not resolve to an older copy before the run.
  */
 export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?: number } = {}): Promise<CompactSegmentsResult> {
 	const t0 = Date.now();
@@ -842,67 +865,75 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 	let bytes = 0;
 	let readBytes = 0;
 	let built: { forKeys: string; key: string; bytes: number; count: number; keys: boolean } | null = null;
+	if (opts.maxInputBytes !== undefined && (!Number.isFinite(opts.maxInputBytes) || opts.maxInputBytes <= 0)) throw new ThreadError("maxInputBytes must be positive and finite", 400);
+	// The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
+	const hiddenOf = new Map<string, readonly string[]>();
+	const held = new Map<string, Uint8Array>();
+	const readRun = async (segs: readonly SegmentRef[]): Promise<Uint8Array[]> => {
+		for (const k of held.keys()) if (!segs.some((s) => s.key === k)) held.delete(k);
+		return Promise.all(
+			segs.map(async (s) => {
+				const hit = held.get(s.key);
+				if (hit) return hit;
+				const b = await store.get(s.key);
+				if (!b) throw new ThreadError(`missing segment ${s.key}`, 404);
+				readBytes += b.byteLength;
+				held.set(s.key, b);
+				return b;
+			}),
+		);
+	};
 	const c = await commitRev(ctx, async ({ rev, manifest }) => {
+		merged = 0;
 		const lex = resolveLexConfig(manifest);
 		if (!lex) throw new ThreadError("this generation has no lexical configuration", 400);
 		const all = manifest.segments ?? [];
 		const sets = manifest.tombstones ?? [];
-		let start = 0;
-		let segs = all;
-		if (opts.maxInputBytes !== undefined) {
-			if (!Number.isFinite(opts.maxInputBytes) || opts.maxInputBytes <= 0) throw new ThreadError("maxInputBytes must be positive and finite", 400);
-			const budget = opts.maxInputBytes - sets.reduce((n, t) => n + t.count * 4, 0);
-			// Merge a contiguous run so unmerged newer copies keep their precedence.
-			segs = [];
-			for (start = 0; start < all.length; start++) {
-				let bytes = 0;
-				let end = start;
-				while (end < all.length && bytes + all[end].bytes <= budget) bytes += all[end++].bytes;
-				if (end - start >= 2) { segs = all.slice(start, end); break; }
-			}
-			if (segs.length < 2) return null;
-		}
 		const newest = Math.max(0, ...sets.map((t) => t.rev));
-		const needed = segs.length > 1 || (segs.length === 1 && newest > segs[0].addedRev);
-		if (!needed) return null;
-		const addedRev = opts.maxInputBytes === undefined ? rev + 1 : Math.max(...segs.map((s) => s.addedRev));
-		// The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge
-		// keeps the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it
-		// would drop the newest copy of a key in the run, and an older copy of the key before the run would resolve
-		// again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
-		const applied = sets.filter((t) => t.rev <= addedRev);
-		const forKeys = JSON.stringify([manifest.lex, segs, applied]);
-		// Even a reused bounded merge must check the newer sets that readers will need.
-		const allSets = await Promise.all(sets.map(async (t) => {
-			const b = await getRequired(store, t.key);
-			if (b.byteLength % 4 !== 0 || b.byteLength !== t.count * 4) throw new ThreadError(`${t.key}: expected ${t.count} u32 ids`);
-			return { rev: t.rev, ids: new Uint32Array(Uint8Array.from(b).buffer), ...(t.scope ? { scope: t.scope } : {}) };
-		}));
-		if (!built || built.forKeys !== forKeys) {
-			const parts = await Promise.all(
-				segs.map(async (s) => {
-					const b = await store.get(s.key);
-					if (!b) throw new ThreadError(`missing segment ${s.key}`, 404);
-					return b;
-				}),
-			);
-			readBytes = parts.reduce((a, b) => a + b.byteLength, 0);
+		if (opts.maxInputBytes === undefined && !(all.length > 1 || (all.length === 1 && newest > all[0].addedRev))) return null;
+		const budget = (opts.maxInputBytes ?? Infinity) - sets.reduce((n, t) => n + t.count * 4, 0);
+		// A contiguous run, so unmerged newer copies keep their precedence.
+		const runs: Iterable<[number, number]> = opts.maxInputBytes === undefined ? [[0, all.length]] : boundedRuns(all, budget);
+		let allSets: { rev: number; ids: Uint32Array; scope?: "dense" | "lexical" }[] | null = null;
+		let chosen: { start: number; segs: SegmentRef[]; addedRev: number; forKeys: string; tombBufs: Uint8Array[] } | null = null;
+		for (const [start, end] of runs) {
+			// Even a reused bounded merge must check the newer sets that readers will need.
+			allSets ??= await Promise.all(sets.map(async (t) => {
+				const b = await getRequired(store, t.key);
+				if (b.byteLength % 4 !== 0 || b.byteLength !== t.count * 4) throw new ThreadError(`${t.key}: expected ${t.count} u32 ids`);
+				return { rev: t.rev, ids: new Uint32Array(Uint8Array.from(b).buffer), ...(t.scope ? { scope: t.scope } : {}) };
+			}));
+			const segs = all.slice(start, end);
+			const addedRev = opts.maxInputBytes === undefined ? rev + 1 : Math.max(...segs.map((s) => s.addedRev));
+			// The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge
+			// keeps the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it
+			// would drop the newest copy of a key in the run, and an older copy of the key before the run would resolve
+			// again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
+			const forKeys = JSON.stringify([manifest.lex, segs, sets.filter((t) => t.rev <= addedRev)]);
 			const tombSets = allSets.filter((t) => t.rev <= addedRev);
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
-			const concat = new Uint8Array(readBytes);
-			let o = 0;
-			for (const p of parts) {
-				concat.set(p, o);
-				o += p.byteLength;
-			}
 			const tombBufs = segs.map((s) => (tomb ? tombForSegment(tomb, s.addedRev) : new Uint8Array(0)));
-			const tombs = new Uint8Array(tombBufs.reduce((a, b) => a + b.byteLength, 0));
-			o = 0;
-			for (const t of tombBufs) {
-				tombs.set(t, o);
-				o += t.byteLength;
+			// A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
+			// says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
+			// oldest segment has nothing before it. The answer can change with the head, so a retry asks again.
+			if (start > 0 && tombBufs.some((t) => t.byteLength > 0)) {
+				let hidden = hiddenOf.get(forKeys);
+				if (!hidden) {
+					const parts = await readRun(segs);
+					hidden = w.merge_hidden_keys(concatBytes(parts), Float64Array.from(parts, (p) => p.byteLength), concatBytes(tombBufs), Uint32Array.from(tombBufs, (t) => t.byteLength));
+					hiddenOf.set(forKeys, hidden);
+				}
+				if (hidden.length && (await ctx.resolveKeys(manifest, hidden, start)).size) continue;
 			}
-			const out = w.merge_segments(concat, Float64Array.from(parts, (p) => p.byteLength), tombs, Uint32Array.from(tombBufs, (t) => t.byteLength), JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, false, lex.bucketKeys);
+			chosen = { start, segs, addedRev, forKeys, tombBufs };
+			break;
+		}
+		if (!chosen) return null;
+		const { start, segs, addedRev, forKeys, tombBufs } = chosen;
+		if (!built || built.forKeys !== forKeys) {
+			const parts = await readRun(segs);
+			held.clear();
+			const out = w.merge_segments(concatBytes(parts), Float64Array.from(parts, (p) => p.byteLength), concatBytes(tombBufs), Uint32Array.from(tombBufs, (t) => t.byteLength), JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, false, lex.bucketKeys);
 			const meta = JSON.parse(w.segment_meta(out)) as { lex?: { num_docs: number }; docs?: { n: number }; keys?: { n: number } };
 			const k = await putUnique(store, keys.segmentBase(gen, rev + 1), out);
 			built = { forKeys, key: k, bytes: out.byteLength, count: meta.docs?.n ?? meta.lex?.num_docs ?? 0, keys: meta.keys !== undefined };
@@ -939,12 +970,18 @@ export interface MergedSegmentInput {
 	count: number;
 	/** Whether it has a `keys` section. */
 	keys: boolean;
+	/**
+	 * The keys the merge left out because a set hides their newest copy (thread-core `segment::hidden_keys`, wasm
+	 * `merge_hidden_keys`). The commit is refused when one of them has an older live copy before the run, which would
+	 * resolve again. Needed when `ids` give one key to two live documents; upserts by `keys` alone never do.
+	 */
+	hiddenKeys?: readonly string[];
 }
 
 /**
  * Commits a segment that another process merged (one with the memory to read a large run whole) in place of the
  * run it read. Nothing is written (`merged` 0) when the head no longer lists the run contiguously, for example
- * after a compaction here merged part of it. The new segment keeps the run's place and gets `addedRev` =
+ * after a compaction here merged part of it, or when a key in `hiddenKeys` has a live copy before the run. The new segment keeps the run's place and gets `addedRev` =
  * `readRev`: sets newer than `readRev` still hide its ids, and the lexical-only sets it already applied drop
  * once no segment predates them, as after `compactSegments`.
  */
@@ -967,6 +1004,7 @@ export async function commitMergedSegment(ctx: WriterContext, input: MergedSegme
 		const start = all.findIndex((s) => s.key === input.run[0]);
 		if (start < 0 || start + input.run.length > all.length) return null;
 		for (let i = 0; i < input.run.length; i++) if (all[start + i].key !== input.run[i]) return null;
+		if (start > 0 && input.hiddenKeys?.length && (await ctx.resolveKeys(manifest, input.hiddenKeys, start)).size) return null;
 		const segs = all.slice(start, start + input.run.length);
 		// A set the merge applied must not be applied again (it could hide the run's newest copy of an id), and a set
 		// it did not see must still be: both hold when addedRev is between the run's newest addedRev and readRev.

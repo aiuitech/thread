@@ -1331,8 +1331,8 @@ class ThreadIndex:
                 return slot[1].result().pq
             return None
 
-        def resolve_keys(manifest: dict[str, Any], keys_: Sequence[str]) -> dict[str, int]:
-            return self._lex_index_for(manifest).resolve_keys(keys_)[0]
+        def resolve_keys(manifest: dict[str, Any], keys_: Sequence[str], before: int | None = None) -> dict[str, int]:
+            return self._lex_index_for(manifest).resolve_keys(keys_, before=before)[0]
 
         def list_keys(manifest: dict[str, Any], prefix: str) -> list[str]:
             lex = self._lex_index_for(manifest)

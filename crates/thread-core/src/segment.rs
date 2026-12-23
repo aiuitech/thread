@@ -408,6 +408,20 @@ pub fn merge(
     write_container(tokenizer.as_ref(), lex_out, docs_out, keys_out)
 }
 
+/// The keys that [`merge`] of the same inputs leaves out because their newest copy is tombstoned
+/// ([`keys::hidden`]), in key order. When segments older than the inputs stay in the index, a merge
+/// is safe only if none of these keys resolves to a live id in them.
+pub fn hidden_keys(inputs: &[(&[u8], Option<&Tombstones>)]) -> Result<Vec<String>, Error> {
+    let mut readers = Vec::new();
+    for (bytes, skip) in inputs {
+        if let Some(k) = Segment::open(*bytes)?.keys(*bytes) {
+            readers.push((k?, *skip));
+        }
+    }
+    let ins: Vec<KeysInput<'_>> = readers.iter().map(|(k, s)| (k, *s)).collect();
+    keys::hidden(&ins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

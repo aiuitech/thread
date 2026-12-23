@@ -17,7 +17,7 @@ from array import array
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
 from . import _native
 from .attrs import AttrSchema, define_attrs, pack_attrs, schema_extends, validate_schema
@@ -148,8 +148,9 @@ class WriterContext:
     io: Executor
     #: The index's loaded PqCodebook for these base files (if any), to avoid re-parsing 1.5 MB.
     borrow_pq: Callable[[str], Any]
-    #: Resolves keys to ids through the `keys` sections of the given (head) revision's manifest.
-    resolve_keys: Callable[[dict[str, Any], Sequence[str]], dict[str, int]] = lambda m, k: {}
+    #: Resolves keys to ids through the `keys` sections of the given (head) revision's manifest (of its oldest
+    #: `before` segments only, when a third argument gives that count).
+    resolve_keys: Callable[..., dict[str, int]] = lambda m, k, before=None: {}
     #: Every live key with the prefix in the given (head) revision, in key order.
     list_keys: Callable[[dict[str, Any], str], list[str]] = lambda m, p: []
     #: The index's embedder for `manifest.embedding` (`(texts, kind) -> rows`), or None when it cannot embed.
@@ -926,71 +927,103 @@ def configure_attrs(ctx: WriterContext, spec: Mapping[str, Any]) -> ConfigureAtt
     return ConfigureAttrsResult(gen, c.rev, out["schema"], c.conflicts, c.current_updated)
 
 
+def _bounded_runs(segments: Sequence[Mapping[str, Any]], budget: float) -> Iterator[tuple[int, int]]:
+    """The runs `[start, end)` a bounded compaction can merge, in the order it tries them: from each start the longest
+    that fits, then shorter ones."""
+    for start in range(len(segments)):
+        used, end = 0, start
+        while end < len(segments) and used + segments[end]["bytes"] <= budget:
+            used += segments[end]["bytes"]
+            end += 1
+        while end - start >= 2:
+            yield start, end
+            end -= 1
+
+
 def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> CompactSegmentsResult:
     """Merges every segment of the head into one base segment and commits a revision listing only it. Reads the
     segments whole. Nothing is written when the head has at most one segment and no tombstone set newer than it.
 
     `max_input_bytes` bounds what one call reads (segment bytes plus 4 bytes per tombstoned id): it merges the
     first contiguous run of at least two segments that fits, in place, so unmerged newer copies keep their
-    precedence, and merges nothing (`merged` 0) when no two adjacent segments fit."""
+    precedence. It passes over a run whose merge would leave out a key (a set hides its newest copy) that has an older
+    live copy before the run. It merges nothing (`merged` 0) when no run is left."""
     if max_input_bytes is not None and (not math.isfinite(max_input_bytes) or max_input_bytes <= 0):
         raise ThreadError("max_input_bytes must be positive and finite", 400)
     t0 = time.perf_counter()
     store, gen = ctx.store, ctx.gen
     _writable(store)
     st: dict[str, Any] = {"merged": 0, "key": None, "count": 0, "bytes": 0, "read_bytes": 0, "built": None}
+    # The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
+    hidden_of: dict[str, list[str]] = {}
+    held: dict[str, Any] = {}
+
+    def read_run(segs: Sequence[dict[str, Any]]) -> list[Any]:
+        names = [s["key"] for s in segs]
+        for k in [k for k in held if k not in names]:
+            del held[k]
+        need = [k for k in names if k not in held]
+        for k, p in zip(need, ctx.io.map(store.get, need)):
+            if p is None:
+                raise ThreadError(f"missing segment {k}", 404)
+            held[k] = p
+            st["read_bytes"] += len(p)
+        return [held[k] for k in names]
 
     def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any] | None:
+        st["merged"] = 0
         lex = resolve_lex_config(manifest)
         if lex is None:
             raise ThreadError("this generation has no lexical configuration", 400)
         all_segs = manifest.get("segments") or []
         sets = manifest.get("tombstones") or []
-        start, segs = 0, all_segs
-        if max_input_bytes is not None:
-            budget = max_input_bytes - sum(t["count"] * 4 for t in sets)
-            segs = []
-            for start in range(len(all_segs)):
-                used, end = 0, start
-                while end < len(all_segs) and used + all_segs[end]["bytes"] <= budget:
-                    used += all_segs[end]["bytes"]
-                    end += 1
-                if end - start >= 2:
-                    segs = all_segs[start:end]
-                    break
-            if len(segs) < 2:
-                return None
         newest = max([0, *(t["rev"] for t in sets)])
-        if not (len(segs) > 1 or (len(segs) == 1 and newest > segs[0]["addedRev"])):
-            return None
-        added = rev + 1 if max_input_bytes is None else max(s["addedRev"] for s in segs)
-        # The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge keeps
-        # the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in it would
-        # drop the newest copy of a key in the run, and an older copy of the key before the run would resolve again.
-        # The merge is kept for a retry while the run, applied sets and lexical configuration match.
-        applied = [t for t in sets if t["rev"] <= added]
-        for_keys = (manifest.get("lex"), segs, applied)
-        built = st["built"]
-        # A reused bounded merge must still check the newer sets that readers will need.
-        tomb_sets = []
-        for t in sets:
-            tb = store.get(t["key"])
-            if tb is None:
-                raise ThreadError(f"missing {t['key']}", 404)
-            ids = u32_array(tb, t["key"])
-            if len(ids) != t["count"]:
-                raise ThreadError(f"{t['key']}: expected {t['count']} u32 ids", 500)
-            if t["rev"] <= added:
-                tomb_sets.append((t["rev"], ids))
-        if built is None or built["for_keys"] != for_keys:
-            parts = []
-            for s, p in zip(segs, ctx.io.map(lambda s: store.get(s["key"]), segs)):
-                if p is None:
-                    raise ThreadError(f"missing segment {s['key']}", 404)
-                parts.append(p)
-            st["read_bytes"] = sum(len(p) for p in parts)
-            tomb = build_tomb_state(tomb_sets, [t.get("scope") for t in applied]) if tomb_sets else None
+        if max_input_bytes is None:
+            if not (len(all_segs) > 1 or (len(all_segs) == 1 and newest > all_segs[0]["addedRev"])):
+                return None
+            runs: Iterable[tuple[int, int]] = [(0, len(all_segs))]
+        else:
+            runs = _bounded_runs(all_segs, max_input_bytes - sum(t["count"] * 4 for t in sets))
+        all_sets: list[tuple[dict[str, Any], Any]] | None = None
+        for start, end in runs:
+            if all_sets is None:
+                # A reused bounded merge must still check the newer sets that readers will need.
+                all_sets = []
+                for t in sets:
+                    tb = store.get(t["key"])
+                    if tb is None:
+                        raise ThreadError(f"missing {t['key']}", 404)
+                    ids = u32_array(tb, t["key"])
+                    if len(ids) != t["count"]:
+                        raise ThreadError(f"{t['key']}: expected {t['count']} u32 ids", 500)
+                    all_sets.append((t, ids))
+            segs = all_segs[start:end]
+            added = rev + 1 if max_input_bytes is None else max(s["addedRev"] for s in segs)
+            # The merge applies the sets that its addedRev passes; readers apply the newer ones to it. A bounded merge
+            # keeps the newest addedRev of its run, so it applies only the sets up to that rev: a newer set applied in
+            # it would drop the newest copy of a key in the run, and an older copy of the key before the run would
+            # resolve again. The merge is kept for a retry while the run, applied sets and lexical configuration match.
+            applied = [(t, ids) for t, ids in all_sets if t["rev"] <= added]
+            for_keys = dumps([manifest.get("lex"), segs, [t for t, _ in applied]])
+            tomb = build_tomb_state([(t["rev"], ids) for t, ids in applied],
+                                    [t.get("scope") for t, _ in applied]) if applied else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
+            # A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
+            # says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
+            # oldest segment has nothing before it. The answer can change with the head, so a retry asks again.
+            if start > 0 and any(tombs):
+                hidden = hidden_of.get(for_keys)
+                if hidden is None:
+                    hidden = hidden_of[for_keys] = _native.merge_hidden_keys(read_run(segs), tombs)
+                if hidden and ctx.resolve_keys(manifest, hidden, start):
+                    continue
+            break
+        else:
+            return None
+        built = st["built"]
+        if built is None or built["for_keys"] != for_keys:
+            parts = read_run(segs)
+            held.clear()
             out = _native.merge_segments(parts, tombs, dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths,
                                          lex.bucket_terms, lex.docs, lex.text, lex.bucket_docs, False, lex.bucket_keys)
             meta = json.loads(_native.segment_meta(out))

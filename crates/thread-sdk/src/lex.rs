@@ -1093,6 +1093,18 @@ impl LexIndex {
     pub async fn resolve_keys(
         &self,
         keys: &[String],
+        hints: Option<&mut HashMap<u32, usize>>,
+    ) -> Result<(HashMap<String, u32>, LexIo)> {
+        self.resolve_keys_before(keys, self.segments.len(), hints)
+            .await
+    }
+
+    /// [`Self::resolve_keys`] from the oldest `before` segments only: what the keys resolve to when no newer segment
+    /// has them.
+    pub(crate) async fn resolve_keys_before(
+        &self,
+        keys: &[String],
+        before: usize,
         mut hints: Option<&mut HashMap<u32, usize>>,
     ) -> Result<(HashMap<String, u32>, LexIo)> {
         let mut io = LexIo::default();
@@ -1106,7 +1118,7 @@ impl LexIndex {
         if unique.is_empty() {
             return Ok((out, io));
         }
-        let segs: Vec<usize> = (0..self.segments.len())
+        let segs: Vec<usize> = (0..before.min(self.segments.len()))
             .filter(|&i| self.segments[i].1.has_keys)
             .collect();
         let futs: Vec<BoxFuture<'_, Result<(Vec<Option<u32>>, LexIo)>>> = segs

@@ -299,6 +299,45 @@ fn segment_meta(py: Python<'_>, segment: Buf) -> PyResult<String> {
         .map_err(|e| LexErr::from(e).into_py(py))
 }
 
+/// One tombstone set per segment of a merge (None or empty: no set).
+fn merge_sets(segments: &[Buf], tombstones: &[Option<Buf>]) -> PyResult<Vec<Option<Tombstones>>> {
+    if tombstones.len() != segments.len() {
+        return Err(value_err(format!(
+            "{} tombstone sets for {} segments",
+            tombstones.len(),
+            segments.len()
+        )));
+    }
+    tombstones
+        .iter()
+        .map(|t| {
+            let s = opt_slice(t);
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Tombstones::from_bytes(s).map(Some).map_err(value_err)
+            }
+        })
+        .collect()
+}
+
+/// The keys `merge_segments` of the same inputs leaves out because their newest copy is tombstoned.
+#[pyfunction]
+fn merge_hidden_keys(
+    py: Python<'_>,
+    segments: Vec<Buf>,
+    tombstones: Vec<Option<Buf>>,
+) -> PyResult<Vec<String>> {
+    let sets = merge_sets(&segments, &tombstones)?;
+    let inputs: Vec<(&[u8], Option<&Tombstones>)> = segments
+        .iter()
+        .zip(&sets)
+        .map(|(p, s)| (p.as_slice(), s.as_ref()))
+        .collect();
+    py.detach(|| segment::hidden_keys(&inputs))
+        .map_err(|e| LexErr::from(e).into_py(py))
+}
+
 /// Merges whole segments (**oldest first**) into one, leaving out each segment's tombstoned ids
 /// (`tombstones[i]`: `u32` LE ids hidden in segment `i`, or None). The lexical index is rebuilt with
 /// the given parameters; a `keys` section is written when `keys` is set or any input has one.
@@ -333,24 +372,7 @@ fn merge_segments<'py>(
         bucket_keys,
     )
     .map_err(|e| e.into_py(py))?;
-    if tombstones.len() != segments.len() {
-        return Err(value_err(format!(
-            "{} tombstone sets for {} segments",
-            tombstones.len(),
-            segments.len()
-        )));
-    }
-    let sets: Vec<Option<Tombstones>> = tombstones
-        .iter()
-        .map(|t| {
-            let s = opt_slice(t);
-            if s.is_empty() {
-                Ok(None)
-            } else {
-                Tombstones::from_bytes(s).map(Some).map_err(value_err)
-            }
-        })
-        .collect::<PyResult<_>>()?;
+    let sets = merge_sets(&segments, &tombstones)?;
     let inputs: Vec<(&[u8], Option<&Tombstones>)> = segments
         .iter()
         .zip(&sets)
@@ -913,5 +935,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tokenizer_config_json, m)?)?;
     m.add_function(wrap_pyfunction!(segment_meta, m)?)?;
     m.add_function(wrap_pyfunction!(merge_segments, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_hidden_keys, m)?)?;
     Ok(())
 }
