@@ -208,12 +208,15 @@ Options: `embedding` (sizes the index by its `dim`) or `dim` alone (bring your o
 so keys and texts work; `null` / `False` for ids-only), `attrs` (a schema), `profile` (`edge`: cells split at 3000
 entries, `local`: 1000), `defaults`, `compaction` (overrides, or `null` / `False` for no automatic compaction),
 `setCurrent`, `notes`, and in TypeScript `means` (`k x dim` floats: rev 0 then has `k` empty cells with those means
-instead of one; the bulk build below passes its k-means result). The manifest is written first with a create-only
-put: it is the lock on the name. A creator that finds it taken gets a 409, unless the generation is not finished: rev 0
-is the newest revision, and an object is missing, or `setCurrent` is on and there is no `idx/current.json`. It then
-writes the missing objects under the stored manifest, when its own options are the same (`createdAt` and `notes` can
-differ) and `fine.f32`, if it is there, holds the same means. Two creators with the same options at the same moment can
-so both succeed, with one generation; do not run two with different `means` at the same moment. The pointer moves only
+instead of one; the bulk build below passes its k-means result). A creator first looks for a revision after rev 0
+under the name. If there is one, it gets a 409 and writes nothing: the generation has writes, or it is a copy of one
+later revision, which has no rev 0. Then it writes the manifest with a create-only put: it is the lock on the name. A
+creator that finds it taken gets a 409, unless the generation is not finished: an object is missing, or `setCurrent` is
+on and there is no `idx/current.json`. It then writes the missing objects under the stored manifest, when its own
+options are the same (`createdAt` and `notes` can differ) and `fine.f32`, if it is there, holds the same means. Every
+object is written with a create-only put, and one that is there already must hold the same bytes, else it is a 409. Two
+creators with the same options at the same moment can so both succeed, with one generation, and of two with different
+`means` one gets a 409. A creator replaces nothing. The pointer moves only
 if it still names the generation that it named at the start (a new revision of that one is fine) and the new generation
 has no write yet. Else it stays, and `currentUpdated` is `false` (TypeScript).
 

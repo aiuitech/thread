@@ -20,6 +20,7 @@
  * replaces what an earlier attempt wrote). One step at a time: a second concurrent step fails with 409.
  */
 import { compactionLimits, type CompactionLimits, type CompactResult } from "./compact.js";
+import { createGeneration, hasLaterRevision } from "./create.js";
 import { validateEmbeddingConfig, type EmbeddingConfig } from "./embed.js";
 import type { Thread, ThreadIndex } from "./index.js";
 import type { BlobStore } from "./store.js";
@@ -191,7 +192,7 @@ export async function openBulkBuild(thread: Thread, opts: BulkBuildOptions): Pro
 	if (!/^[A-Za-z0-9_.-]+$/.test(gen)) throw new ThreadError(`bad generation name ${JSON.stringify(gen)}`, 400);
 	const cur = await readState(store, gen);
 	if (cur) return new BulkBuild(thread, store, cur.state, cur.etag, opts.owner);
-	if (await store.head(keys.manifest(gen, 0))) throw new ThreadError(`generation ${gen} already exists`, 409);
+	if ((await store.head(keys.manifest(gen, 0))) || (await hasLaterRevision(store, gen))) throw new ThreadError(`generation ${gen} already exists`, 409);
 	// The check createGeneration makes in the `create` phase, before the documents are embedded and clustered.
 	const embedding = opts.embedding !== undefined ? validateEmbeddingConfig(opts.embedding, opts.dim) : undefined;
 	const dim = embedding?.dim ?? opts.dim;
@@ -505,15 +506,8 @@ export class BulkBuild {
 		if (!b) throw new ThreadError(`missing ${s.kmeans!.means}`, 404);
 		const means = f32Of(b).slice();
 		const c = s.create;
-		try {
-			await this.thread.createGeneration({ store: this.store, gen: s.gen, ...(c.embedding ? { embedding: c.embedding } : { dim: s.dim }), ...(c.lex !== undefined ? { lex: c.lex } : {}), ...(c.attrs ? { attrs: c.attrs } : {}), ...(c.profile ? { profile: c.profile } : {}), ...(c.compaction ? { compaction: c.compaction } : {}), ...(c.defaults ? { defaults: c.defaults } : {}), ...(c.notes !== undefined ? { notes: c.notes } : {}), means, setCurrent: false });
-		} catch (e) {
-			// A crash after the create: the generation is ours when it has our cells and nothing else yet.
-			if (!(e instanceof ThreadError && e.status === 409)) throw e;
-			const m = await this.store.get(keys.manifest(s.gen, 0));
-			const man = m ? decodeJson<Manifest>(m) : null;
-			if (!man || man.k2 !== s.k || man.dim !== s.dim) throw new ThreadError(`generation ${s.gen} exists and is not this build's`, 409);
-		}
+		// A crash between the create and the save leaves this build's own generation, complete: it goes on with it.
+		await createGeneration(this.thread.wasm, { store: this.store, gen: s.gen, ...(c.embedding ? { embedding: c.embedding } : { dim: s.dim }), ...(c.lex !== undefined ? { lex: c.lex } : {}), ...(c.attrs ? { attrs: c.attrs } : {}), ...(c.profile ? { profile: c.profile } : {}), ...(c.compaction ? { compaction: c.compaction } : {}), ...(c.defaults ? { defaults: c.defaults } : {}), ...(c.notes !== undefined ? { notes: c.notes } : {}), means, setCurrent: false }, "take");
 		await this.save({ ...s, phase: "load", load: { pos: 0 } });
 		return { peak: means.byteLength * 3 + (1 << 20), progressed: true };
 	}

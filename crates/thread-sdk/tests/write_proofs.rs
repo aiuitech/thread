@@ -1155,6 +1155,40 @@ fn a_late_creation_does_not_move_the_pointer_back() {
 
 /// A first-layout format-1 generation (no `files`, no slabs table) stays readable after a write.
 #[test]
+fn a_creation_leaves_a_copy_of_one_later_revision_alone() {
+    let (mem, store) = strict();
+    lexical_gen(&store, "g");
+    let w = Writer::new(store.clone(), "g", fixed_options());
+    block_on(w.upsert(keyed(&["a"], &["alpha"]))).unwrap();
+    // As a copy of rev 1 with its pointer: rev 0 is not there.
+    let (copy, target) = strict();
+    for key in mem.keys() {
+        if key != "idx/g/manifest.json" {
+            let b = block_on(mem.get(&key, None)).unwrap().unwrap();
+            block_on(copy.put(&key, &b, PutOptions::default())).unwrap();
+        }
+    }
+    let before = objects(&copy);
+    let lexical = CreateLexicalOptions {
+        gen: "g".into(),
+        ..CreateLexicalOptions::default()
+    };
+    let dense = CreateGenerationOptions {
+        gen: "g".into(),
+        dim: Some(4),
+        ..CreateGenerationOptions::default()
+    };
+    let opts = fixed_options();
+    for e in [
+        block_on(create_lexical_generation(target.as_ref(), &lexical, &opts)).unwrap_err(),
+        block_on(create_generation(target.as_ref(), &dense, &opts)).unwrap_err(),
+    ] {
+        assert_eq!(e.status(), 409, "{e}");
+    }
+    assert_eq!(objects(&copy), before);
+}
+
+#[test]
 fn a_write_keeps_the_first_layout_of_a_format_1_generation() {
     use thread_core::slab::SlabWriter;
     let (mem, store) = strict();

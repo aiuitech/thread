@@ -21,7 +21,7 @@ use thread_core::tomb::Tombstones;
 
 use crate::attrs::{define_attrs, pack_attrs, schema_extends, AttrSchema};
 use crate::chunk::{chunk_index_of, chunk_key, chunk_text, ChunkOptions};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::index::{Index, ListKeysOptions};
 use crate::json::JsonValue;
 use crate::lex::MAX_LIST_KEYS;
@@ -860,7 +860,8 @@ fn compaction_profile(profile: &str) -> JsonValue {
     ])
 }
 
-/// Creates a generation from its rev-0 manifest: the objects first (create-only), then the commit.
+/// Creates a generation from its rev-0 manifest: the objects first (create-only), then the commit. A generation with
+/// any revision is a conflict: a copy of one revision has no manifest of rev 0, so the commit alone does not see it.
 async fn publish_generation(
     store: &dyn BlobStore,
     opts: &WriterOptions,
@@ -869,6 +870,13 @@ async fn publish_generation(
     objects: Vec<(String, Vec<u8>, Option<&str>)>,
     set_current: bool,
 ) -> Result<CreateResult> {
+    if store.list("").is_some() {
+        match latest_rev(store, gen).await {
+            Ok(_) => return Err(Error::conflict(format!("generation {gen} already exists"))),
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let mut written = vec![keys::manifest(gen, 0)];
     for (key, data, ct) in &objects {
         let mut o = PutOptions::if_absent();

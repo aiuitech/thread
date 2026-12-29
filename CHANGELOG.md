@@ -12,6 +12,12 @@ from source, runs every check and publishes.
   call with the same options writes what is missing, also for a generation that an older version left like this. With
   other options or other `means` it is a 409, as is a generation that is complete. `bulkBuild` resumes at its create
   phase in the same way.
+- **A creation never replaces an object** (TypeScript, Python and Rust). A copy of one later revision
+  (`copyObjects` with `snapshotKeys`) holds no manifest of revision 0, so a creation with its name passed the lock and
+  put new centroids and cells over those of the copy. Now a creation gives a 409 when the name has any revision after 0,
+  and it writes each object only if it is absent. An object that is there must hold the same bytes, so two creations
+  with different `means` at the same moment do not mix. In Rust, `create_lexical_generation` moved `idx/current.json`
+  to revision 0 of such a copy.
 - **A revision switch does not prefetch when no cache keeps the reads** (TypeScript and Python). With `cache: false`
   on a remote store, or with the `"range"` miss policy, each switch read up to `prefetchBytes` (64 MB) of new objects
   and dropped them. Now it reads only what the switch needs, and `index.warm()` reads nothing there. A cache under a
