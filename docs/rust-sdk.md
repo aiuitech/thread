@@ -168,6 +168,7 @@ block_on(w.upsert(UpsertInput {
 |---|---|
 | `create_lexical_generation` | A keyword-only generation (rev 0) |
 | `create_generation` | A dense generation: format 2 (4-bit scan tier), one empty cell or one per given mean, a lexical configuration (default `{}`), an attribute schema, the compaction policy of a profile |
+| `derive_generation` | A dense generation from the current keyword-only one, with its documents (see below) |
 | `Writer::upsert` | Documents by id or by key: vectors (a `None` row for a document without one), texts, metas, attribute words, payloads; `replace`, `scope` (`Both`, `Dense`, `Lexical`), `chunk` with an `embed` callback |
 | `Writer::delete_keys`, `delete_ids` | One tombstone set |
 | `Writer::compact_segments` | Merges the segments into one base segment, or with `max_input_bytes` the first run that fits |
@@ -205,6 +206,7 @@ pub struct Commit {
     pub current: Option<Vec<u8>>,         // the new idx/current.json (None: leave it)
     pub seen_current: Option<SeenCurrent>, // the etag and revision the writer read before it built the revision
     pub switch_generation: bool,          // true for a new generation
+    pub replaces: Option<String>,         // the generation it takes the place of: commit only on `seen_current`
     pub live_count: Option<u64>,          // the live keys after this revision, when tracked
 }
 
@@ -273,6 +275,33 @@ call on the same revision takes the ones with the same bytes. If one has other b
 and a call after the next revision writes other keys. The TypeScript SDK replaces such a slab when no revision can
 name it. The lock and `compact.last.json` are the two objects of a compaction that a put replaces (compare-and-swap).
 
+## A dense generation from a keyword-only one
+
+An index that has only keywords can get vectors without a second write of its documents:
+
+```rust,ignore
+let o = DeriveOptions {
+    generation: CreateGenerationOptions { gen: "g2".into(), dim: Some(768), ..Default::default() },
+    deadline: Some(Instant::now() + Duration::from_secs(15)),
+};
+while !block_on(derive_generation(&store, &o, &WriterOptions::default())).unwrap().committed {}
+// then, in batches: Writer::upsert with `keys`, `vectors` and `scope: UpsertScope::Dense`
+```
+
+Segments and tombstone sets never change, and nothing in them names their generation. So the new generation holds
+copies of those of the head, and an empty dense part. The documents keep their ids, their `lex` configuration and their
+attribute words, and a keyword search answers as before. Its first revision is the one after the old generation's, so
+that `addedRev` and the revisions of the sets stay right.
+
+- One commit makes the new generation current: `Commit::replaces` names the old one, and the commit is good only while
+  `idx/current.json` is still the one that the call read. When another writer moved it, the call copies the new objects
+  and builds the commit again.
+- A call that stops, at any point, leaves the old generation current. The next call copies what is missing. It also
+  does that when `deadline` passed: `committed` is then false, and `done` of `objects` says how far it is.
+- The old generation stays in the store, for readers that have it open. Delete it when they are gone. A writer that
+  still has it open must stop: its commits do not move the pointer.
+- This is not in the TypeScript and Python SDKs. Each SDK reads the result.
+
 ## How the results are checked
 
 `sdk/ts/test/read-fixtures.test.ts` builds five small indexes with the TypeScript SDK and records its answers to
@@ -305,8 +334,8 @@ loses the race, a segment compaction that loses the race to a delete, and a boun
 the race to an upsert or to a rollback. It checks the tracked live count against an exact count on a keyword-only
 generation, after keyed and chunked upserts, a lexical-scoped upsert, an upsert with `ids`, deletes by key and by
 id, and a full segment compaction. It does not run a dense-scoped upsert or a configure there: the table above gives their counts.
-It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, three of them on top of a
-TypeScript fixture (the keyword-only one, the dense one after the TypeScript SDK compacted and split it, and the dense
+It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, four of them on top of a
+TypeScript fixture (the keyword-only one, a dense generation derived from it, the dense one after the TypeScript SDK compacted and split it, and the dense
 one with a centroid tree and routing tables, which the Rust compaction writes again), with the answers of this crate. `sdk/ts/test/rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. To
 write them again:
 
@@ -322,7 +351,7 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 
 - The build of a generation from a corpus (`bulkBuild`, k-means).
 - A pool of workers for a compaction (`pool`): the cells are encoded one after another.
-- Garbage collection, `setCurrent`, `dropGeneration` and the rebuild into a new generation.
+- Garbage collection, `setCurrent`, `dropGeneration` and the rebuild of vectors into a new generation.
 - `commitMergedSegment` (a segment merged by another process).
 - The embedder of `manifest.embedding`: give vectors, or an `embed` callback.
 - Embedding: give the vector. A text-only `search` runs the keyword list only.

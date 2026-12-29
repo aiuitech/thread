@@ -20,11 +20,11 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use serde_json::Value;
 use thread_sdk::{
-    block_on, create_generation, create_lexical_generation, BlobStore, BoxFuture, ByteRange,
-    ChunkOptions, Commit, CommitOutcome, Committer, CompactOptions, CreateGenerationOptions,
-    CreateLexicalOptions, Index, JsonValue, LexSearchOptions, MemoryBlobStore, ObjectHead,
-    OpenOptions, PutOptions, StoreCommitter, StoreError, StoreResult, UpsertInput, UpsertScope,
-    Writer, WriterOptions,
+    block_on, create_generation, create_lexical_generation, derive_generation, BlobStore,
+    BoxFuture, ByteRange, ChunkOptions, Commit, CommitOutcome, Committer, CompactOptions,
+    CreateGenerationOptions, CreateLexicalOptions, DeriveOptions, Index, JsonValue,
+    LexSearchOptions, MemoryBlobStore, ObjectHead, OpenOptions, PutOptions, StoreCommitter,
+    StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
 };
 
 // ---- a store that only creates ----
@@ -453,6 +453,7 @@ fn a_bounded_compaction_that_races_a_rollback_keeps_the_restored_document() {
                 rev: 3,
             }),
             switch_generation: false,
+            replaces: None,
             live_count: None,
         };
         let out = block_on(StoreCommitter.commit(s, &c)).unwrap();
@@ -872,6 +873,59 @@ fn compact_routed() -> (MemoryBlobStore, Vec<Value>) {
     (mem, reqs)
 }
 
+/// `lexical-derived`: a dense generation made from the TypeScript `lexical` fixture, which then gets vectors for the
+/// documents that are there, new documents, a delete and a dense compaction.
+fn derive_lexical() -> (MemoryBlobStore, Vec<Value>) {
+    const DIM: usize = 8;
+    let (mem, store) = from_dir(&root().join("lexical"));
+    let o = DeriveOptions {
+        generation: CreateGenerationOptions {
+            gen: "dv".into(),
+            dim: Some(DIM as u32),
+            ..CreateGenerationOptions::default()
+        },
+        ..DeriveOptions::default()
+    };
+    let d = block_on(derive_generation(store.as_ref(), &o, &fixed_options())).unwrap();
+    assert!(d.committed && d.objects > 2, "{d:?}");
+    let w = Writer::new(store.clone(), "dv", fixed_options());
+    let ix = open(store.clone());
+    let have: Vec<usize> = (0..60)
+        .filter(|i| resolves(&ix, &[&format!("notes/{i:03}.md")])[0].is_some())
+        .collect();
+    assert!(have.len() > 20);
+    block_on(w.upsert(UpsertInput {
+        keys: Some(have.iter().map(|i| format!("notes/{i:03}.md")).collect()),
+        vectors: Some(have.iter().map(|&i| Some(vector(i, DIM))).collect()),
+        scope: UpsertScope::Dense,
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.upsert(UpsertInput {
+        keys: Some((60..75).map(|i| format!("notes/{i:03}.md")).collect()),
+        vectors: Some((60..75).map(|i| Some(vector(i, DIM))).collect()),
+        texts: Some((60..75).map(|i| Some(text(i))).collect()),
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.delete_keys(&[format!("notes/{:03}.md", have[3]), "notes/061.md".into()])).unwrap();
+    let force = CompactOptions {
+        force: true,
+        lock: Some(false),
+        record: Some(false),
+        ..CompactOptions::default()
+    };
+    while block_on(w.compact(&force)).unwrap().more {}
+    let mut reqs = reqs_json(&root().join("lexical.json"));
+    for i in [have[0], have[3], have[7], 61, 70] {
+        reqs.push(
+            serde_json::json!({"kind": "query", "vector": vector(i, DIM), "topK": 5, "nprobe": 3}),
+        );
+        reqs.push(serde_json::json!({"kind": "search", "text": text(i), "vector": vector(i, DIM), "topK": 6, "docs": "text"}));
+    }
+    (mem, reqs)
+}
+
 /// `dense-rust`: a dense generation the Rust writer creates, with three cells from given means, an attribute schema
 /// and a payload per vector, grown by upserts (deltas), a delete and a segment compaction.
 fn dense_rust() -> (MemoryBlobStore, Vec<Value>) {
@@ -983,10 +1037,11 @@ type Build = fn() -> (MemoryBlobStore, Vec<Value>);
 fn rust_written_fixtures_are_what_the_writer_writes() {
     // A continued fixture holds only the objects the Rust writer added (and `idx/current.json`); the TypeScript
     // fixture it continues holds the others.
-    let builds: [(&str, Option<&str>, Build); 4] = [
+    let builds: [(&str, Option<&str>, Build); 5] = [
         ("lexical-continued", Some("lexical"), continue_lexical),
         ("sq4-continued", Some("sq4"), continue_sq4),
         ("sq4-routed", Some("sq4"), compact_routed),
+        ("lexical-derived", Some("lexical"), derive_lexical),
         ("dense-rust", None, dense_rust),
     ];
     let mut failures = Vec::new();

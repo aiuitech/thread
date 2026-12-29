@@ -26,6 +26,7 @@ mod attrs;
 mod chunk;
 mod compact;
 mod dense;
+mod derive;
 mod error;
 mod index;
 mod join;
@@ -47,6 +48,7 @@ pub use compact::{
     SplitDone, COMPACT_DEFAULT_MAX_BYTES, COMPACT_LOCK_STALE_MS,
 };
 pub use dense::{Hit, HitSource, QueryOptions, QueryParams, QueryResult};
+pub use derive::{derive_generation, DeriveOptions, DeriveResult};
 pub use error::{Error, ErrorKind, Result};
 pub use index::{
     DocsOption, Index, KeyRecord, ListKeysOptions, ListRank, OpenOptions, SearchHit, SearchParams,

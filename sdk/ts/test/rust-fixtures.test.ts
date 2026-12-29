@@ -18,7 +18,7 @@ import { answer, type Req } from "./fixture-answers.js";
 import { thread } from "./helpers.js";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
-const BASES: Record<string, string | undefined> = { "lexical-continued": "lexical", "sq4-continued": "sq4", "sq4-routed": "sq4", "dense-rust": undefined };
+const BASES: Record<string, string | undefined> = { "lexical-continued": "lexical", "sq4-continued": "sq4", "sq4-routed": "sq4", "lexical-derived": "lexical", "dense-rust": undefined };
 
 interface RustFixture {
 	name: string;

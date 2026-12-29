@@ -12,6 +12,12 @@ from source, runs every check and publishes.
   budget can do. It never replaces a slab: one with other bytes that a stopped call left makes the call end with a
   conflict until the next revision ([docs/rust-sdk.md](docs/rust-sdk.md)). `Writer::compact_tombstone_sets` does only
   the last part, and works on a keyword-only generation too: each write adds a set, and the manifest lists them all.
+- **A dense generation from a keyword-only one, without a second write of the documents** (Rust).
+  `derive_generation` copies the segments and the tombstone sets of the current generation under the names of a new
+  one, with an empty dense part, and moves `idx/current.json` to it in one commit. Ids stay. The vectors come later, with
+  upserts of `scope` `Dense`. A call can have a deadline, and a call that stopped goes on
+  ([docs/rust-sdk.md](docs/rust-sdk.md)). Every SDK reads the result. **For a custom `Committer`**: `Commit` has the new
+  field `replaces`, the generation that the commit takes the place of.
 - **`Index::vectors_since(rev)`** (Rust) gives the live ids whose vector is in a delta segment added after `rev`. A
   program that keeps its own list of documents to embed can see, after a stop, which of them the last commit covered.
 - **A creation that stopped before its end is finished by the next one** (TypeScript and Python). `createGeneration`

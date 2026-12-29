@@ -131,7 +131,7 @@ impl WriterOptions {
     pub(crate) fn nonce(&self) -> String {
         self.nonce.as_ref().map_or_else(system_nonce, |n| n())
     }
-    fn committer(&self) -> Arc<dyn Committer> {
+    pub(crate) fn committer(&self) -> Arc<dyn Committer> {
         self.committer
             .clone()
             .unwrap_or_else(|| Arc::new(StoreCommitter))
@@ -172,6 +172,10 @@ pub struct Commit {
     /// Point `idx/current.json` at this generation even when it names another one (a new generation). Otherwise the
     /// pointer only moves forward within the generation.
     pub switch_generation: bool,
+    /// The generation that this one takes the place of ([`derive_generation`](crate::derive_generation)). The commit
+    /// is good only while `idx/current.json` is still `seen_current`: a later revision of that generation holds
+    /// documents that this one does not.
+    pub replaces: Option<String>,
     /// The keys that resolve after this revision, when the writer tracks the count (see [`Writer::track_live_count`]).
     pub live_count: Option<u64>,
 }
@@ -198,7 +202,8 @@ pub trait Committer: Send + Sync {
 }
 
 /// The default committer: `put(manifest, if_absent)`, then the compare-and-swap loop of the TypeScript writer on
-/// `idx/current.json` (it leaves a pointer that names another generation or a newer revision alone).
+/// `idx/current.json` (it leaves a pointer that names another generation or a newer revision alone). A commit that
+/// `replaces` a generation is one compare-and-swap on the pointer that the writer read.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StoreCommitter;
 
@@ -209,7 +214,11 @@ impl Committer for StoreCommitter {
         c: &'a Commit,
     ) -> BoxFuture<'a, Result<CommitOutcome>> {
         Box::pin(async move {
-            let opts = PutOptions::if_absent().with_content_type("application/json");
+            let json = |o: PutOptions| o.with_content_type("application/json");
+            let opts = json(PutOptions::if_absent());
+            if c.replaces.is_some() && read_current(store).await? != c.seen_current {
+                return Ok(CommitOutcome::default());
+            }
             if store
                 .put(&c.manifest_key, &c.manifest, opts)
                 .await?
@@ -223,6 +232,16 @@ impl Committer for StoreCommitter {
                     ..CommitOutcome::default()
                 });
             };
+            if c.replaces.is_some() {
+                let seen = c.seen_current.as_ref().map(|s| s.etag.clone());
+                let o = json(seen.map_or_else(PutOptions::if_absent, PutOptions::if_match));
+                let moved = store.put(CURRENT_KEY, body, o).await?.is_some();
+                return Ok(CommitOutcome {
+                    committed: moved,
+                    current_updated: moved,
+                    cas_conflicts: u32::from(!moved),
+                });
+            }
             let (current_updated, cas_conflicts) =
                 advance_current(store, &c.gen, c.rev, body, c.switch_generation).await?;
             Ok(CommitOutcome {
@@ -372,7 +391,7 @@ fn truthy(v: &JsonValue) -> bool {
 }
 
 /// The fields a new revision inherits: the build notes and the previous change stay with their revision.
-fn inherit(m: &JsonValue) -> JsonValue {
+pub(crate) fn inherit(m: &JsonValue) -> JsonValue {
     let mut n = m.clone();
     for k in ["notes", "change", "rev", "parentRev", "updatedAt"] {
         n.remove(k);
@@ -513,7 +532,7 @@ fn tomb_bytes(ids: &[u32]) -> Vec<u8> {
     Tombstones::from_ids(ids).to_bytes()
 }
 
-fn utf8_json(b: &[u8], what: &str) -> Result<JsonValue> {
+pub(crate) fn utf8_json(b: &[u8], what: &str) -> Result<JsonValue> {
     let text = std::str::from_utf8(b).map_err(|e| Error::corrupt(format!("{what}: {e}")))?;
     Ok(JsonValue::parse(text)
         .map_err(|e| Error::corrupt(format!("{what}: {e}")))?
@@ -898,6 +917,7 @@ async fn publish_generation(
         manifest: body.into_bytes(),
         seen_current: read_current(store).await?,
         switch_generation: true,
+        replaces: None,
         live_count: Some(0),
     };
     let out = opts.committer().commit(store, &commit).await?;
@@ -1063,6 +1083,17 @@ fn embedding_config(c: &JsonValue, dim: Option<u32>) -> Result<JsonValue> {
     Ok(out)
 }
 
+/// The parts of an empty dense generation ([`dense_parts`]).
+pub(crate) struct DenseParts {
+    pub manifest: JsonValue,
+    pub coarse: Vec<u8>,
+    pub fine: Vec<u8>,
+    /// One empty slab for each cell.
+    pub slabs: Vec<Vec<u8>>,
+    /// The rows of the slab table, `[scanLen, rerankOff, count, bytes]`: of slab revision 0.
+    pub rows: Vec<Vec<f64>>,
+}
+
 /// Publishes a dense generation from nothing: rev 0 with one empty format-2 cell (or one per given mean), the
 /// lexical configuration and the compaction policy of the profile, as the TypeScript `createGeneration`.
 pub async fn create_generation(
@@ -1070,6 +1101,34 @@ pub async fn create_generation(
     c: &CreateGenerationOptions,
     opts: &WriterOptions,
 ) -> Result<CreateResult> {
+    let gen = c.gen.as_str();
+    let p = dense_parts(c, opts.now())?;
+    let mut objects: Vec<(String, Vec<u8>, Option<&str>)> = vec![
+        (format!("idx/{gen}/coarse.f32"), p.coarse, None),
+        (format!("idx/{gen}/fine.f32"), p.fine, None),
+    ];
+    for (cell, slab) in p.slabs.into_iter().enumerate() {
+        objects.push((keys::slab(gen, cell, 0), slab, None));
+    }
+    objects.push((
+        keys::slabs_table(gen, 0),
+        slab_table(&p.rows),
+        Some("application/json"),
+    ));
+    let set_current = c.set_current != Some(false);
+    publish_generation(store, opts, gen, p.manifest, objects, set_current).await
+}
+
+/// The bytes of a slab table.
+pub(crate) fn slab_table(rows: &[Vec<f64>]) -> Vec<u8> {
+    let row = |r: &Vec<f64>| JsonValue::Array(r.iter().map(|&x| num(x)).collect());
+    JsonValue::Array(rows.iter().map(row).collect())
+        .to_json()
+        .into_bytes()
+}
+
+/// The manifest and the objects of an empty dense generation of `c`, made at `now`.
+pub(crate) fn dense_parts(c: &CreateGenerationOptions, now: String) -> Result<DenseParts> {
     check_gen_name(&c.gen)?;
     let gen = c.gen.as_str();
     let embedding = c
@@ -1158,12 +1217,12 @@ pub async fn create_generation(
         .map_err(|e| Error::invalid(e.to_string()))?;
         let slab = w.finish();
         let h = SlabView::parse(&slab)?.header;
-        rows.push(JsonValue::Array(vec![
-            num(h.scan_len as f64),
-            num(h.rerank_off as f64),
-            num(0),
-            num(slab.len() as f64),
-        ]));
+        rows.push(vec![
+            h.scan_len as f64,
+            h.rerank_off as f64,
+            0.0,
+            slab.len() as f64,
+        ]);
         slabs.push(slab);
     }
     let mut m = JsonValue::object([
@@ -1178,7 +1237,7 @@ pub async fn create_generation(
         ("tiers", JsonValue::string("sq4+sq8")),
         ("profile", JsonValue::string(&profile)),
         ("defaults", defaults),
-        ("createdAt", JsonValue::string(opts.now())),
+        ("createdAt", JsonValue::string(now)),
     ]);
     if let Some(n) = &c.notes {
         m.set("notes", n.clone().normalized());
@@ -1201,19 +1260,13 @@ pub async fn create_generation(
     m.set("nextSeq", num(1));
     m.set("nextId", num(0));
     let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    let mut objects: Vec<(String, Vec<u8>, Option<&str>)> = vec![
-        (format!("idx/{gen}/coarse.f32"), f32s(&mean), None),
-        (format!("idx/{gen}/fine.f32"), f32s(&means), None),
-    ];
-    for (cell, slab) in slabs.into_iter().enumerate() {
-        objects.push((keys::slab(gen, cell, 0), slab, None));
-    }
-    objects.push((
-        keys::slabs_table(gen, 0),
-        JsonValue::Array(rows).to_json().into_bytes(),
-        Some("application/json"),
-    ));
-    publish_generation(store, opts, gen, m, objects, c.set_current != Some(false)).await
+    Ok(DenseParts {
+        manifest: m,
+        coarse: f32s(&mean),
+        fine: f32s(&means),
+        slabs,
+        rows,
+    })
 }
 
 // ---- the batch ----
@@ -1768,6 +1821,7 @@ impl Writer {
             manifest: body.into_bytes(),
             seen_current: head.seen.clone(),
             switch_generation: false,
+            replaces: None,
             live_count,
         };
         let out = self
