@@ -1516,10 +1516,12 @@ impl Writer {
         let head = self.compaction_head().await?;
         let m = &head.manifest;
         let slabs = match m.files.slabs.as_ref().filter(|_| m.has_dense()) {
-            Some(key) => {
-                let table = get_required(self.store.as_ref(), key).await?;
-                parse_slabs_table(&table, m.cells(), key)?
-            }
+            Some(key) => match self.store.get(key, None).await? {
+                Some(table) => parse_slabs_table(&table, m.cells(), key)?,
+                // A format-1 generation of the first layout has no table: each slab is of rev 0.
+                None if m.format < 2 && !m.has_files => Vec::new(),
+                None => return Err(Error::not_found(format!("missing {key}"))),
+            },
             None => Vec::new(),
         };
         let mut r = CompactResult {
@@ -2079,6 +2081,11 @@ impl Writer {
         let mut use_list = false;
         for attempt in 1..=COMMIT_ATTEMPTS {
             let mut head = self.read_head(use_list).await?;
+            if head.rev < s.base_rev {
+                // The pointer is behind the manifest that the slice was planned on: its writer stopped between the two.
+                use_list = true;
+                head = self.read_head(use_list).await?;
+            }
             let refs = Refs::of(&head.manifest);
             let files = head.manifest.files.clone();
             if files.slabs != s.files.slabs {
@@ -2154,6 +2161,7 @@ impl Writer {
             };
             if s.rows.is_empty() && dropped.is_empty() && kept.merged == 0 {
                 r.rev = head.rev;
+                r.remaining_deltas = refs.deltas.len();
                 r.tomb_sets = refs.sets.len();
                 return Ok(CommitDone {
                     wrote: false,

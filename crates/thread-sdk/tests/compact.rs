@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use thread_sdk::{
     block_on, compact_lock_key, compaction_limits, compaction_status, create_generation,
@@ -502,6 +502,100 @@ fn tombstone_sets_go_or_merge() {
     m.compact_all(&FORCE);
     assert_eq!(m.open().manifest().tombstones.len(), 0);
     m.check("dropped");
+}
+
+/// The store of `Shop`; `then` runs once, before the first read of a slabs table.
+struct Racing {
+    shop: Shop,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl BlobStore for Racing {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u8>>>> {
+        let then = self.then.lock().unwrap().take_if(|_| key.contains("slabs"));
+        if let Some(f) = then {
+            f();
+        }
+        self.shop.get(key, range)
+    }
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        self.shop.head(key)
+    }
+    fn list<'a>(&'a self, prefix: &'a str) -> Option<BoxFuture<'a, StoreResult<Vec<String>>>> {
+        self.shop.list(prefix)
+    }
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        data: &'a [u8],
+        opts: PutOptions,
+    ) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        self.shop.put(key, data, opts)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<()>> {
+        self.shop.delete(key)
+    }
+}
+
+/// With nothing to do, the result tells of the revision that it names: here one that another writer committed after
+/// the call began.
+#[test]
+fn a_call_with_no_sets_to_merge_counts_the_deltas_of_the_revision_it_names() {
+    let m = Model::new("{}", 3);
+    let shop = m.shop.clone();
+    let racing = Racing {
+        shop: m.shop.clone(),
+        then: Mutex::new(Some(Box::new(move || {
+            let w = Writer::new(Arc::new(shop), "g", options());
+            block_on(w.upsert(UpsertInput {
+                keys: Some(vec!["k/1".into()]),
+                vectors: Some(vec![Some(Rand(9).vector())]),
+                texts: Some(vec![Some("text".into())]),
+                replace: Some(false),
+                ..UpsertInput::default()
+            }))
+            .unwrap();
+        }))),
+    };
+    let w = Writer::new(Arc::new(racing), "g", options());
+    let c = block_on(w.compact_tombstone_sets()).unwrap();
+    assert_eq!(
+        (c.outcome, c.base_rev, c.rev, c.remaining_deltas),
+        (CompactOutcome::Noop, Some(0), 1, 1),
+        "{c:?}"
+    );
+}
+
+/// A writer that stopped after its manifest and before the pointer: both calls work on that manifest, also when the
+/// revision that the pointer names has nothing to do.
+#[test]
+fn a_call_after_a_stop_before_the_pointer_works_on_the_newest_manifest() {
+    for tombs_only in [true, false] {
+        let mut m = Model::new(r#"{"maxCellEntries":0}"#, 5);
+        m.put(&(0..30).collect::<Vec<_>>());
+        m.compact_all(&CompactOptions::default());
+        m.put(&[40]);
+        (0..7).for_each(|_| m.delete());
+        let pointer = block_on(m.shop.get("idx/current.json", None)).unwrap();
+        m.delete();
+        let o = PutOptions::default();
+        block_on(m.shop.put("idx/current.json", &pointer.unwrap(), o)).unwrap();
+        let c = match tombs_only {
+            true => block_on(m.w.compact_tombstone_sets()).unwrap(),
+            false => m.compact(&CompactOptions {
+                force: true,
+                ..CompactOptions::default()
+            }),
+        };
+        assert_eq!(c.conflicts, 0, "{tombs_only}");
+        assert_eq!(c.outcome, CompactOutcome::Committed, "{tombs_only} {c:?}");
+        assert_eq!(c.rev, c.base_rev.unwrap() + 1, "{tombs_only}");
+        m.check("after the stop");
+    }
 }
 
 /// The sets of a generation without vectors, and of a dense one without a compaction of its cells: they merge where

@@ -1333,8 +1333,12 @@ fn a_write_keeps_the_first_layout_of_a_format_1_generation() {
         .unwrap()
         .unwrap();
     assert!(!String::from_utf8_lossy(&m).contains("\"files\""));
-    let ix = open(store);
+    let ix = open(store.clone());
     assert_eq!(ix.rev(), 1);
+    // Its tombstone sets go without a slabs table: each slab is of rev 0.
+    let c = block_on(w.compact_tombstone_sets()).unwrap();
+    assert_eq!((c.rev, c.tomb_sets), (2, 0), "{c:?}");
+    assert_eq!(open(store).rev(), 2);
 }
 
 /// A segment built under one tokenizer is built again when another writer changes the tokenizer first.
