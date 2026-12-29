@@ -7,7 +7,8 @@
 //!
 //! The one step that readers see is the commit, which moves `idx/current.json` from the old generation to the new one.
 //! A call that stops before it leaves the old generation as it was, and the next call goes on with the objects that
-//! are there. The old generation is not deleted: a reader can still have it open.
+//! are there. When another generation became the current one meanwhile, its copies have other names, and what was copied
+//! before stays unused. The old generation is not deleted: a reader can still have it open.
 
 use std::time::Instant;
 
@@ -64,11 +65,43 @@ struct Item {
     bytes: u64,
 }
 
-/// `key` of generation `from` under generation `to`.
-fn renamed(key: &str, from: &str, to: &str) -> Result<String> {
-    key.strip_prefix(&format!("idx/{from}/"))
-        .map(|rest| format!("idx/{to}/{rest}"))
-        .ok_or_else(|| Error::invalid(format!("{key} is not an object of generation {from}")))
+/// The generation that a call copies from.
+struct Source {
+    gen: String,
+    /// Tells it from another generation of the same name, made after the first was deleted.
+    created: String,
+}
+
+impl Source {
+    /// The name of the copy of `key` in generation `to`: `seg/3.thread` becomes `seg/3.1f0c22ab.thread`. The eight
+    /// digits are a hash of the source and `key`, in the place where a writer puts a suffix when a name is taken. The
+    /// names of two sources are the same (`seg/1.thread`), so without it a call would take the copies that another
+    /// call left of another source.
+    fn copy_of(&self, key: &str, to: &str) -> Result<String> {
+        let rest = key
+            .strip_prefix(&format!("idx/{}/", self.gen))
+            .ok_or_else(|| {
+                Error::invalid(format!("{key} is not an object of generation {}", self.gen))
+            })?;
+        let (stem, ext) = rest.rsplit_once('.').unwrap_or((rest, ""));
+        // The suffix of a writer goes: a name has one at most.
+        let is_suffix = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let stem = match stem.rsplit_once('.') {
+            Some((s, u)) if is_suffix(u) => s,
+            _ => stem,
+        };
+        let dot = if ext.is_empty() { "" } else { "." };
+        let of = [&self.created, "\n", key].concat();
+        Ok(format!("idx/{to}/{stem}.{:08x}{dot}{ext}", hash(&of)))
+    }
+}
+
+/// FNV-1a, folded to 32 bits.
+fn hash(s: &str) -> u32 {
+    let h = s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (h >> 32) as u32 ^ h as u32
 }
 
 /// Puts `data` at `key`, or takes the object there when it holds the same bytes.
@@ -83,8 +116,8 @@ async fn put_same(store: &dyn BlobStore, key: &str, data: &[u8], json: bool) -> 
     Ok(())
 }
 
-/// Copies one object. One that is there with its size is not read again: a writer gives a name to one object only, and
-/// nothing else writes to the new generation before it is current.
+/// Copies one object. One that is there with its size is not read again: its name is that of one object of one source
+/// ([`Source::copy_of`]), and nothing else writes to the new generation before it is current.
 async fn copy(store: &dyn BlobStore, i: &Item) -> Result<u64> {
     let data = get_required(store, &i.from).await?;
     put_same(store, &i.to, &data, false).await?;
@@ -121,6 +154,12 @@ pub async fn derive_generation(
                 "generation {from} is not a keyword-only one"
             )));
         }
+        let head = utf8_json(&body, &key)?;
+        let created = head.get("createdAt").and_then(JsonValue::as_str);
+        let source = Source {
+            gen: from.clone(),
+            created: created.unwrap_or("").to_string(),
+        };
         let segments = m.segments.iter().map(|s| (&s.key, s.bytes));
         let sets = m.tombstones.iter().map(|t| (&t.key, 0));
         let items = segments
@@ -128,7 +167,7 @@ pub async fn derive_generation(
             .map(|(k, bytes)| {
                 Ok(Item {
                     from: k.clone(),
-                    to: renamed(k, &from, gen)?,
+                    to: source.copy_of(k, gen)?,
                     bytes,
                 })
             })
@@ -199,7 +238,7 @@ pub async fn derive_generation(
         put_same(store, &table, &slab_table(&rows), true).await?;
 
         // The old manifest with the dense fields of the new one: the fields of the documents stay.
-        let old = inherit(&utf8_json(&body, &key)?);
+        let old = inherit(&head);
         let mut next = old.clone();
         const OF_DOCUMENTS: [&str; 7] = [
             "lex",
@@ -223,7 +262,7 @@ pub async fn derive_generation(
             for r in refs {
                 let mut r = r.clone();
                 let k = r.get("key").and_then(JsonValue::as_str).unwrap_or("");
-                let k = renamed(k, &from, gen)?;
+                let k = source.copy_of(k, gen)?;
                 r.set("key", JsonValue::string(k));
                 out.push(r);
             }

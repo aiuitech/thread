@@ -388,3 +388,47 @@ fn only_a_keyword_only_generation_is_taken() {
     assert_eq!(e.kind, ErrorKind::Invalid, "{e}");
     assert_eq!(block_on(read_current(&r.shop)).unwrap().unwrap().gen, "d");
 }
+
+/// A call that stopped left copies, and then another keyword generation became the current one. Its objects have the
+/// same names, and can have the same sizes. The next call takes none of the copies of the first source.
+#[test]
+fn a_call_after_the_source_changed_takes_nothing_of_the_first_source() {
+    let mut r = Rig::new();
+    for i in 0..12 {
+        r.put(i..i + 1, "third");
+    }
+    let mut last = 0;
+    loop {
+        let o = options(Some(Instant::now()));
+        let d = block_on(derive_generation(&r.shop, &o, &WriterOptions::default())).unwrap();
+        assert!(!d.committed && d.done > last, "{d:?}");
+        last = d.done;
+        // One group is left.
+        if d.objects - d.done <= 8 {
+            break;
+        }
+    }
+    let c = CreateLexicalOptions {
+        gen: "g2".into(),
+        lex: JsonValue::parse(r#"{"docs":true,"text":true}"#).unwrap(),
+        set_current: None,
+        notes: None,
+    };
+    block_on(create_lexical_generation(
+        &r.shop,
+        &c,
+        &WriterOptions::default(),
+    ))
+    .unwrap();
+    r.docs.clear();
+    for i in 0..20 {
+        r.put_in("g2", i..i + 1, "second");
+    }
+    for i in 0..5 {
+        r.put_in("g2", i..i + 1, "late");
+    }
+    r.check("g2", "the second source");
+    let d = r.derive(WriterOptions::default()).unwrap();
+    assert_eq!((d.committed, d.from.0.as_str()), (true, "g2"), "{d:?}");
+    r.check("d", "after the source changed");
+}
