@@ -3,6 +3,7 @@
  * the manifest, slabs table and tombstone sets that revision reads. No wasm here, so the pack writer and other
  * tools can use it without an index.
  */
+import { copyBytes } from "./bytes.js";
 import { newTrace, nowMs, phaseStat, type BlobStore, type BlobTrace, type PhaseStat } from "./store.js";
 import type { RevState } from "./query.js";
 import { buildTombState, chooseRouting, groupedTableOf, hasDense, keys, manifestFiles, parseCurrent, parseManifest, parseSlabsTable, routingTablesOf, slabRevOf, ThreadError, type CurrentPointer, type Manifest, type RoutingOption } from "./wire.js";
@@ -98,7 +99,7 @@ export async function loadRevState(store: BlobStore, gen: string, rev: number, t
 			(manifest.tombstones ?? []).map(async (t) => {
 				const b = await getRequired(store, t.key, trace);
 				if (b.byteLength % 4 !== 0) throw new ThreadError(`${t.key} is not u32-aligned`);
-				return { rev: t.rev, ids: new Uint32Array(b.slice().buffer), ...(t.scope ? { scope: t.scope } : {}) };
+				return { rev: t.rev, ids: new Uint32Array(copyBytes(b).buffer), ...(t.scope ? { scope: t.scope } : {}) };
 			}),
 		),
 	]));
@@ -163,5 +164,5 @@ export function baseKeysOf(manifest: Manifest, gen: string, rev: number, kind: "
 /** A view of `b` as f32 (copying when the view is not 4-byte aligned). */
 export function asF32(b: Uint8Array, what: string): Float32Array {
 	if (b.byteLength % 4 !== 0) throw new ThreadError(`${what} is not f32-aligned`);
-	return b.byteOffset % 4 === 0 ? new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4) : new Float32Array(b.slice().buffer);
+	return b.byteOffset % 4 === 0 ? new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4) : new Float32Array(copyBytes(b).buffer);
 }

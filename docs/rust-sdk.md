@@ -141,6 +141,7 @@ same number of requests as the TypeScript SDK, or fewer:
 | `sq4` (4-bit scan, scoped deletes) | 10 | 5 | 6 |
 | `unikeys` (keys beyond U+FFFF) | 3 | 2 | — |
 | `v1` (format 1, payloads, no text) | 5 | — | 2 |
+| `v1-no-table` (the same, without a slabs table) | 5 | — | 2 |
 
 ## Write
 
@@ -319,8 +320,8 @@ that `addedRev` and the revisions of the sets stay right.
 
 ## How the results are checked
 
-`sdk/ts/test/read-fixtures.test.ts` builds five small indexes with the TypeScript SDK and records its answers to
-157 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
+`sdk/ts/test/read-fixtures.test.ts` builds six small indexes with the TypeScript SDK and records its answers to
+163 requests: keyword, vector and hybrid searches with and without filters, document and key lookups, key
 listings, compiled filters, and the same requests on an older revision. `crates/thread-sdk/tests/parity.rs` asks
 the same requests and compares.
 

@@ -6,7 +6,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { copyObjects, PackedBlobStore, snapshotKeys, ThreadError } from "../src/index.js";
+import { copyObjects, MemoryCache, PackedBlobStore, snapshotKeys, ThreadError, type BlobStore, type OpenOptions } from "../src/index.js";
 import { FileBlobStore, packIndexToFile, storeAt } from "../src/node.js";
 import { buildGen, rng, thread, unitRows } from "./helpers.js";
 
@@ -62,6 +62,30 @@ describe("FileBlobStore", () => {
 		for (const bad of ["../x", "/etc/passwd", "a/../../x", "", "a//b", "a/./b", "a/.."]) await expect(s.get(bad)).rejects.toThrow(/bad object key/);
 	});
 
+	it("a query over Buffers answers as one over plain bytes", async () => {
+		const root = path.join(import.meta.dirname, "fixtures", "read", "sq4");
+		const d = JSON.parse(await fs.readFile(`${root}.json`, "utf8")).reads.dense as { vector: number[]; topK: number };
+		// A store of a caller that gives what `readFile` gives: here each object is a part of one shared buffer.
+		const shared: BlobStore = {
+			async get(key, range) {
+				const b = await fs.readFile(path.join(root, key)).catch(() => null);
+				if (!b) return null;
+				const pool = Buffer.concat([Buffer.alloc(13, 0xff), b, Buffer.alloc(7, 0xff)]);
+				return pool.subarray(13 + (range?.offset ?? 0), 13 + (range ? range.offset + range.length : b.length));
+			},
+			head: (key) => new FileBlobStore(root).head(key),
+		};
+		const hits = async (opts: OpenOptions) => {
+			const ix = await thread.open({ refreshInterval: 0, ...opts });
+			const r = await ix.query(Float32Array.from(d.vector), { topK: d.topK });
+			ix.close();
+			return r.hits.map((h) => [h.id, h.score]);
+		};
+		const want = await hits({ store: new FileBlobStore(root), cache: false });
+		expect(want).toHaveLength(d.topK);
+		expect(await hits({ store: new FileBlobStore(root), cache: new MemoryCache(1 << 24), missPolicy: "whole" })).toEqual(want);
+		expect(await hits({ store: shared, cache: false })).toEqual(want);
+	});
 	it("concurrent create-only puts: exactly one wins", async () => {
 		const s = new FileBlobStore(path.join(tmp, "race"));
 		const results = await Promise.all(Array.from({ length: 16 }, (_, i) => s.put("idx/g/manifest.1.json", `w${i}`, { ifAbsent: true })));

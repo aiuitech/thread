@@ -19,6 +19,7 @@
  * again: a sample chunk, a means iteration and a stage replay are idempotent (an upsert under the same keys or ids
  * replaces what an earlier attempt wrote). One step at a time: a second concurrent step fails with 409.
  */
+import { copyBytes } from "./bytes.js";
 import { compactionLimits, type CompactionLimits, type CompactResult } from "./compact.js";
 import { createGeneration, hasLaterRevision } from "./create.js";
 import { validateEmbeddingConfig, type EmbeddingConfig } from "./embed.js";
@@ -158,7 +159,7 @@ function writable(store: BlobStore): Required<Pick<BlobStore, "put">> & BlobStor
 	return store as Required<Pick<BlobStore, "put">> & BlobStore;
 }
 
-const f32Of = (b: Uint8Array): Float32Array => (b.byteOffset % 4 === 0 ? new Float32Array(b.buffer, b.byteOffset, b.byteLength >> 2) : new Float32Array(b.slice().buffer));
+const f32Of = (b: Uint8Array): Float32Array => (b.byteOffset % 4 === 0 ? new Float32Array(b.buffer, b.byteOffset, b.byteLength >> 2) : new Float32Array(copyBytes(b).buffer));
 const bytesOf = (f: Float32Array): Uint8Array => new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
 
 /** A manifest-shaped description of the generation to be (for `compactionLimits` before it exists). */

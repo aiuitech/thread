@@ -467,10 +467,10 @@ def test_attribute_schema():
         assert sorted(h.id for h in index.query(q, top_k=10, nprobe=8, filter={"tenant": 5}).hits) == [100, 101]
 
 
-@pytest.mark.parametrize("name", ["v1", "sq4"])
+@pytest.mark.parametrize("name", ["v1", "v1-no-table", "sq4"])
 def test_payloads_of_the_typescript_fixtures(name: str):
     """Vector queries of the shared read fixtures give the recorded ids and payloads: `v1` is a format-1 index with a
-    slabs table (no rerank tier), and `sq4` has a query with `rerank=0`, so payloads come without a rerank phase."""
+    slabs table (no rerank tier), `v1-no-table` the same one without it, and `sq4` has a query with `rerank=0`, so payloads come without a rerank phase."""
     root = Path(__file__).parent.parent.parent / "ts" / "test" / "fixtures" / "read"
     cases = json.loads((root / f"{name}.json").read_text())["cases"]
     asked = 0

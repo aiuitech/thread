@@ -5,6 +5,7 @@
  */
 
 import type { AttrSchema } from "./attrs.js";
+import { copyBytes } from "./bytes.js";
 import type { EmbeddingConfig } from "./embed.js";
 
 export class ThreadError extends Error {
@@ -105,7 +106,7 @@ export function parseSlabHeader(b: Uint8Array): SlabHeader {
 export function slabCentroid(b: Uint8Array, h: SlabHeader): Float32Array {
 	const end = h.centroidOff + h.dim * 4;
 	if (b.byteLength < end) throw new ThreadError(`slab prefix too short for the centroid (${b.byteLength} < ${end})`);
-	return new Float32Array(b.slice(h.centroidOff, end).buffer);
+	return new Float32Array(copyBytes(b.subarray(h.centroidOff, end)).buffer);
 }
 
 export interface SlabEntry {

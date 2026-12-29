@@ -67,6 +67,11 @@ from source, runs every check and publishes.
 - **Python: a cold query refuses a multi-range answer with a range missing.** With `cold_routing="tree"`, a store whose
   `get_ranges` gave fewer ranges than asked left cells out of the routing without an error. The type errors that mypy
   found are fixed, and CI runs mypy.
+- **A store can give Node `Buffer`s** (TypeScript). `slice` of a `Buffer` is not a copy, so the reader took all
+  the bytes under it. A vector query through a `"whole"` cache over a folder (`FileBlobStore`), or of a format-1
+  generation without a slabs table in a folder, failed with a `RangeError`. With a store of your own that gives
+  `Buffer`s, the ids of a tombstone set could be wrong. A Worker, and an index in a folder without such a cache, were
+  not affected.
 
 ## 0.2.16 (2026-12-23)
 

@@ -353,8 +353,10 @@ async function buildUnikeys(store: BlobStore): Promise<Built> {
 /**
  * `v1`: a format-1 generation (int8 slabs, no rerank tier) with a slabs table and payloads. No SDK writes one today
  * (compaction needs format 2), so the slabs of a format-2 index are written again as format 1.
+ *
+ * `v1-no-table`: the same one without `slabs.json`, as the first format-1 generations were. Each slab is read whole.
  */
-async function buildV1(store: BlobStore): Promise<Built> {
+async function buildV1(store: BlobStore, slabsTable = true): Promise<Built> {
 	const DIM = 8;
 	const N = 60;
 	const from = new MemoryBlobStore();
@@ -383,7 +385,7 @@ async function buildV1(store: BlobStore): Promise<Built> {
 	}
 	await store.put!("idx/v1/coarse.f32", (await from.get(m.files!.coarse!))!);
 	await store.put!("idx/v1/fine.f32", fine);
-	await store.put!("idx/v1/slabs.json", JSON.stringify(table));
+	if (slabsTable) await store.put!("idx/v1/slabs.json", JSON.stringify(table));
 	await store.put!(keys.manifest("v1", 0), JSON.stringify({ gen: "v1", k1: 1, k2, dim: DIM, m: 1, vectors: N, format: 1, defaults: { nprobe: 2, rerank: 0, pc: 0 } }));
 	await store.put!(keys.current(), JSON.stringify({ gen: "v1", rev: 0 }));
 	index.close();
@@ -395,7 +397,7 @@ async function buildV1(store: BlobStore): Promise<Built> {
 	return { gen: "v1", rev: 0, cases, pinned: [], keyword: null, dense: { vector: row(v, DIM, 5), topK: 5 } };
 }
 
-const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys, v1: buildV1 };
+const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys, v1: (s) => buildV1(s), "v1-no-table": (s) => buildV1(s, false) };
 
 async function writeFixture(name: string): Promise<void> {
 	const dir = fixtureDir(name);

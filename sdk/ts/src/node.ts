@@ -16,8 +16,8 @@ const LOCK_STALE_MS = 30_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const errno = (e: unknown): string | undefined => (e as { code?: string })?.code;
 
-/** A Uint8Array with its own buffer (Node's pooled Buffers share one). */
-const own = (b: Uint8Array): Uint8Array => (b.byteOffset === 0 && b.buffer.byteLength === b.byteLength ? b : new Uint8Array(b.slice()));
+/** A plain Uint8Array with its own buffer: Node's pooled Buffers share one, and `slice` of a Buffer is not a copy. */
+const own = (b: Uint8Array): Uint8Array => (b.byteOffset === 0 && b.buffer.byteLength === b.byteLength ? new Uint8Array(b.buffer) : new Uint8Array(b));
 
 /**
  * An index in a local directory (`{root}/idx/current.json`, ...): a synced copy of a bucket, a pack unpacked with

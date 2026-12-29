@@ -12,6 +12,7 @@
  * and the same manifest fields (but for merged tombstone sets), so the Worker and the SDK can compact one index
  * (both take `compact.lock`).
  */
+import { copyBytes } from "./bytes.js";
 import { CachedBlobStore, type BlobStore } from "./store.js";
 import { WarmPrefixStore } from "./warm.js";
 import type * as W from "./wasm/thread.js";
@@ -1545,7 +1546,7 @@ async function splitRouting(ctx: WriterContext, w: CompactWasm, rev: number, m: 
 	const old = await getOrThrow(store, files.fine);
 	if (old.byteLength !== s.k * dim * 4) throw new ThreadError(`${files.fine} has ${old.byteLength / 4 / dim} means, expected ${s.k}`, 500);
 	const means = new Float32Array(kk * dim);
-	means.set(new Float32Array(old.slice().buffer));
+	means.set(new Float32Array(copyBytes(old).buffer));
 	for (const [cell, newCell] of s.splits) {
 		means.set(s.means.get(cell)!, cell * dim);
 		means.set(s.means.get(newCell)!, newCell * dim);
@@ -1625,7 +1626,7 @@ function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 function u32View(b: Uint8Array): Uint32Array {
-	return b.byteOffset % 4 === 0 ? new Uint32Array(b.buffer, b.byteOffset, b.byteLength >> 2) : new Uint32Array(b.slice().buffer);
+	return b.byteOffset % 4 === 0 ? new Uint32Array(b.buffer, b.byteOffset, b.byteLength >> 2) : new Uint32Array(copyBytes(b).buffer);
 }
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
