@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from helpers import Gated, add_routing_rev, brute_force, build_gen, rng, row, unit_rows
-from thread_sdk import _native, keys, open_index
+from thread_sdk import ThreadError, _native, keys, open_index
 from thread_sdk.revision import load_rev_state, snapshot_keys
 from thread_sdk.wire import choose_routing
 
@@ -111,6 +111,26 @@ def test_cold_routing_reads_beam_groups_once_and_deltas_exact():
     with open_index(plain.store, cache=False, cold_routing="tree") as ix:
         assert ix.routing_state == "full"
         assert ix.query(row(unit_rows(1, plain.dim, rng(3)), 0, plain.dim)).stats["routing"] == "flat"
+
+
+def test_cold_routing_refuses_an_answer_with_a_range_missing():
+    b = build_gen("gm", 3, k2=48, n=1500)
+    add_routing_rev(b.store, "gm", tree_groups=6, grouped_elem="i8")
+
+    class Short(Gated):
+        supports_ranges = True
+
+        def get_ranges(self, key, ranges, *, trace=None, fill=False):
+            got = super().get_ranges(key, ranges, trace=trace, fill=fill)
+            return got[:-1] if got and ".grouped." in key else got
+
+    gated = Short(b.store, "idx/gm/fine.f32")
+    try:
+        with open_index(gated, cache=False, cold_routing="tree", cold_beam=2) as cold:
+            with pytest.raises(ThreadError, match="ranges came back as"):
+                cold.query(row(unit_rows(1, b.dim, rng(4)), 0, b.dim), nprobe=5)
+    finally:
+        gated.release.set()
 
 
 def test_cold_routing_i8_rows_fetch_the_head_with_the_first_groups():

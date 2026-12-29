@@ -13,7 +13,7 @@ import re
 import struct
 from array import array
 from dataclasses import dataclass, field
-from typing import Any, Iterable, NamedTuple, Union
+from typing import Any, Iterable, NamedTuple, NotRequired, TypedDict, Union
 
 from . import _native
 
@@ -35,6 +35,7 @@ __all__ = [
     "ResolvedLexConfig",
     "resolve_lex_config",
     "keys",
+    "IndexFiles",
     "manifest_files",
     "ROUTING_ELEMS",
     "routing_row_bytes",
@@ -342,12 +343,24 @@ def routing_row_bytes(dim: int, elem: str) -> int:
     return 4 * dim if elem == "f32" else 2 * dim if elem == "f16" else 4 + dim
 
 
+class IndexFiles(TypedDict):
+    """`manifest.files`: the objects a revision reads. A keyword-only generation has the names too, but no objects."""
+
+    coarse: str
+    fine: str
+    pq: NotRequired[str | None]
+    slabs: NotRequired[str | None]
+    #: The newest base pack of the generation, and the newest cold one.
+    base: NotRequired[str]
+    baseCold: NotRequired[str]
+
+
 def routing_table_bytes(dim: int, k: int, elem: str) -> int:
     """Bytes of a whole routing table of `k` rows (i8: the f32 centre the rows are residuals from, then the rows)."""
     return (4 * dim if elem == "i8" else 0) + k * routing_row_bytes(dim, elem)
 
 
-def routing_tables_of(m: dict[str, Any], files: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def routing_tables_of(m: dict[str, Any], files: IndexFiles | None = None) -> dict[str, Any] | None:
     """`manifest.routing` if it was made from the means `files.fine` names (else None: a compaction that split cells
     wrote new means, and readers fall back to them)."""
     files = files if files is not None else manifest_files(m)
@@ -357,7 +370,7 @@ def routing_tables_of(m: dict[str, Any], files: dict[str, Any] | None = None) ->
     return r
 
 
-def choose_routing(m: dict[str, Any], files: dict[str, Any], opt: str = "f32") -> tuple[str, str]:
+def choose_routing(m: dict[str, Any], files: IndexFiles, opt: str = "f32") -> tuple[str, str]:
     """(elem, key) of the routing table to load for `opt` (f32, f16, i8 or auto = the smallest available); a
     revision without the requested table falls back to f32."""
     if opt not in ("auto", *ROUTING_ELEMS):
@@ -375,7 +388,7 @@ def choose_routing(m: dict[str, Any], files: dict[str, Any], opt: str = "f32") -
     return pick(opt) or pick("f32")  # type: ignore[return-value]
 
 
-def grouped_table_of(m: dict[str, Any], files: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def grouped_table_of(m: dict[str, Any], files: IndexFiles | None = None) -> dict[str, Any] | None:
     """The tree-grouped routing table of a revision, if it follows its current tree and means."""
     files = files if files is not None else manifest_files(m)
     g = (routing_tables_of(m, files) or {}).get("grouped")
@@ -385,7 +398,7 @@ def grouped_table_of(m: dict[str, Any], files: dict[str, Any] | None = None) -> 
     return g
 
 
-def manifest_files(m: dict[str, Any]) -> dict[str, str | None]:
+def manifest_files(m: dict[str, Any]) -> IndexFiles:
     """Objects a revision reads (`coarse`, `fine`, `pq`, `slabs`). Manifests without `files` (rev 0) use the
     generation's fixed names."""
     if m.get("files"):

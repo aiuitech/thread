@@ -58,30 +58,33 @@ class ColdRouting:
         head = self.router.needs_head
         if head:
             ranges.insert(0, BlobRange(0, off))
+
+        def read(r: BlobRange) -> BytesLike:
+            b = self.store.get(key, r, trace=trace)
+            if b is None:
+                raise ThreadError(f"missing {key}", 404)
+            return b
+
         multi = len(ranges) > 1 and self.store.supports_ranges
         got = self.store.get_ranges(key, ranges, trace=trace) if multi else None
         reads = 1
         if got is None:
             if self.io is not None and len(ranges) > 1 and self.store.remote:
-                got = list(self.io.map(lambda r: self.store.get(key, r, trace=trace), ranges))
+                got = list(self.io.map(read, ranges))
             else:
-                got = [self.store.get(key, r, trace=trace) for r in ranges]
+                got = [read(r) for r in ranges]
             reads = len(ranges)
-        if head:
-            h = got[0]
-            if h is None:
-                raise ThreadError(f"missing {key}", 404)
-            if self.router.needs_head:
-                self.router.set_head(h)
+        if len(got) != len(ranges):
+            raise ThreadError(f"{key}: {len(ranges)} ranges came back as {len(got)}")
+        if head and self.router.needs_head:
+            self.router.set_head(got[0])
         for (first, n), b in zip(runs, got[1:] if head else got):
-            if b is None:
-                raise ThreadError(f"missing {key}", 404)
             if len(b) != n * rb:
                 raise ThreadError(f"{key}: rows {first}..{first + n} came back as {len(b)} bytes")
             self.router.add_rows(first, b)
         with self._lock:
             stat["reads"] += reads
-            stat["bytes"] += sum(len(b) for b in got)  # type: ignore[arg-type]
+            stat["bytes"] += sum(len(b) for b in got)
 
     def _load(self, ids: list[str], runs_of: Callable[[list[str]], list[tuple[int, int]]], trace: BlobTrace,
               stat: dict[str, int]) -> int:

@@ -177,14 +177,15 @@ def base_keys_of(m: dict[str, Any], gen: str, rev: int, kind: str = "base", rout
     """`base_keys` from a manifest alone (`with_slabs`: whether the revision has a slabs table, v1 ones may not)."""
     files = manifest_files(m)
     out = [keys.manifest(gen, rev)]
-    if has_dense(m) and files.get("slabs") and with_slabs:
-        out.append(files["slabs"])
+    slabs, pq = files.get("slabs"), files.get("pq")
+    if has_dense(m) and slabs and with_slabs:
+        out.append(slabs)
     for t in m.get("tombstones") or []:
         out.append(t["key"])
     if has_dense(m):
         out.append(files["coarse"])
-        if files.get("pq"):
-            out.append(files["pq"])
+        if pq:
+            out.append(pq)
         tree = m.get("tree")
         if isinstance(tree, dict) and isinstance(tree.get("key"), str):
             out.append(tree["key"])

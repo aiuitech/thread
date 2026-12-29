@@ -27,6 +27,7 @@ from .store import BlobStore, unique_suffix
 from .wire import (
     COMPACTION_PROFILES,
     CREATE_DEFAULTS,
+    IndexFiles,
     ThreadError,
     current_body,
     build_tomb_state,
@@ -244,7 +245,7 @@ class _Commit:
     current_updated: bool
 
 
-def _commit_rev(ctx: WriterContext, make: Callable[[int, dict[str, Any], dict[str, Any]], dict[str, Any] | None]) -> _Commit:
+def _commit_rev(ctx: WriterContext, make: Callable[[int, dict[str, Any], IndexFiles], dict[str, Any] | None]) -> _Commit:
     """Commits a new revision: `make(head_rev, head_manifest, files)` returns the next manifest (writing the objects
     it references first), or None for nothing to do. The create-only put of `manifest.{rev+1}.json` serializes
     writers; a lost race rebuilds on the new head."""
@@ -503,15 +504,16 @@ class _EncodedDelta:
     count: int = 0
 
 
-def _base_key(gen: str, files: dict[str, Any]) -> str:
+def _base_key(gen: str, files: IndexFiles) -> str:
     return f"{gen}|{files['coarse']}|{files['fine']}|{files.get('pq') or '-'}"
 
 
-def _encode_delta(ctx: WriterContext, m: dict[str, Any], files: dict[str, Any], b: _Batch, seq: int) -> _EncodedDelta:
+def _encode_delta(ctx: WriterContext, m: dict[str, Any], files: IndexFiles, b: _Batch, seq: int) -> _EncodedDelta:
     """Encodes and writes one delta segment against the generation's fine means (and PQ codebook)."""
     store, gen = ctx.store, ctx.gen
     fmt = m.get("format") or 1
-    if fmt == 3 and not files.get("pq"):
+    pq_key = files.get("pq")
+    if fmt == 3 and not pq_key:
         raise ThreadError(f"format 3 generation {gen} has no PQ codebook")
     base_key = _base_key(gen, files)
     pq = ctx.borrow_pq(base_key) if fmt == 3 else None
@@ -521,10 +523,10 @@ def _encode_delta(ctx: WriterContext, m: dict[str, Any], files: dict[str, Any], 
     k, dim = m["k1"] * m["k2"], m["dim"]
     if len(means) != k * dim * 4:
         raise ThreadError(f"{files['fine']} has {len(means) // (4 * dim)} means, expected {k}")
-    if fmt == 3 and pq is None:
-        pqb = store.get(files["pq"])
+    if pq_key and fmt == 3 and pq is None:
+        pqb = store.get(pq_key)
         if pqb is None:
-            raise ThreadError(f"missing {files['pq']}", 404)
+            raise ThreadError(f"missing {pq_key}", 404)
         pq = _native.PqCodebook(pqb)
     job = _native.DeltaJob(dim, k, means, seq)
     if pq is not None:
@@ -685,7 +687,7 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
                           "ids_key": None, "ids_rev": -1, "allocated": 0, "stale": array("I"), "stale_rev": -1,
                           "attrs_rev": -1}
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any]:
         lex = resolve_lex_config(manifest)
         if st["batch"] is None:
             schema = validate_schema(manifest["attrs"]) if manifest.get("attrs") else None
@@ -834,7 +836,7 @@ def delete_keys(ctx: WriterContext, keys_in: Iterable[str]) -> DeleteResult:
         raise ThreadError("no keys", 400)
     st: dict[str, Any] = {"key": "", "ids": array("I"), "missing": []}
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any] | None:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any] | None:
         if resolve_lex_config(manifest) is None:
             raise ThreadError("this generation has no lexical configuration (no keys)", 400)
         found = ctx.resolve_keys(manifest, wanted)
@@ -864,7 +866,7 @@ def delete_ids(ctx: WriterContext, ids_in: Iterable[int]) -> DeleteResult:
     tb = _tomb_bytes(ids)
     out = {"key": ""}
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any]:
         nxt = _inherit(manifest)
         out["key"] = _put_unique(store, keys.tombstones(gen, rev + 1), tb)
         nxt["tombstones"].append({"rev": rev + 1, "key": out["key"], "count": len(tb) // 4})
@@ -894,7 +896,7 @@ def configure_lexical(ctx: WriterContext, config: dict[str, Any]) -> ConfigureLe
     if b is not None and not 0 <= b <= 1:
         raise ThreadError("b must be in [0, 1]", 400)
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any]:
         if manifest.get("lex") is not None and manifest.get("segments"):
             # Tokenization must stay the same across the segments of a generation.
             if dumps(manifest["lex"].get("tokenizer")) != dumps(config.get("tokenizer")):
@@ -915,7 +917,7 @@ def configure_attrs(ctx: WriterContext, spec: Mapping[str, Any]) -> ConfigureAtt
     is_schema = isinstance(spec.get("fields"), list)
     out: dict[str, Any] = {"schema": validate_schema(spec) if is_schema else define_attrs(spec)}
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any]:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any]:
         prev = validate_schema(manifest["attrs"]) if manifest.get("attrs") else None
         if prev is not None and not is_schema:
             out["schema"] = define_attrs(spec, prev)
@@ -970,7 +972,7 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
             st["read_bytes"] += len(p)
         return [held[k] for k in names]
 
-    def make(rev: int, manifest: dict[str, Any], files: dict[str, Any]) -> dict[str, Any] | None:
+    def make(rev: int, manifest: dict[str, Any], files: IndexFiles) -> dict[str, Any] | None:
         st["merged"] = 0
         lex = resolve_lex_config(manifest)
         if lex is None:

@@ -74,6 +74,7 @@ jobs:
           .venv/bin/pip install -q maturin pytest numpy mypy
           .venv/bin/maturin develop --profile python
           .venv/bin/pytest -q
+          .venv/bin/mypy thread_sdk
       - name: Pack the npm tarball
         working-directory: sdk/ts
         run: npm pack

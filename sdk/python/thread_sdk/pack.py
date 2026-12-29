@@ -195,10 +195,10 @@ class PackedBlobStore(BlobStore):
         if dir_off >= tail_start:
             d: Bytes = tail[dir_off - tail_start: dir_off - tail_start + dir_len]
         else:
-            got = inner.get(key, BlobRange(dir_off, dir_len), trace=trace)
-            if got is None:
+            directory = inner.get(key, BlobRange(dir_off, dir_len), trace=trace)
+            if directory is None:
                 raise ThreadError(f"no pack at {key}", 404)
-            d = got
+            d = directory
         #: key -> (offset in the pack, length); `partial`: key -> whole object size, for entries that hold only the
         #: object's first `length` bytes (warm packs).
         self.entries, self.meta, self.partial = parse_pack_directory_full(d, dir_off, count)

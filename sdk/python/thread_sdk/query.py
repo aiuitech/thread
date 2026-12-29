@@ -29,7 +29,7 @@ from . import _native
 from .cold import ColdRouting, new_cold_stat
 from .store import BlobRange, BlobStore, BlobTrace, Bytes, phase_stat
 from .trace import Kernels, envelope, io_of, phase_span
-from .wire import LEGACY_DEFAULTS, TombState, ThreadError, keys, slab_rev_of, tomb_for, tomb_for_delta
+from .wire import LEGACY_DEFAULTS, IndexFiles, TombState, ThreadError, keys, slab_rev_of, tomb_for, tomb_for_delta
 
 __all__ = ["Hit", "QueryResult", "RevState", "Base", "QUERY_INFLIGHT", "MULTI_COALESCE", "execute_query",
            "coalesce_runs", "slab_resident"]
@@ -72,7 +72,7 @@ class RevState:
     gen: str
     rev: int
     manifest: dict[str, Any]
-    files: dict[str, str | None]
+    files: IndexFiles
     format: int
     #: Per-cell slab layout (formats 2/3); None for v1 generations, whose slabs are read whole.
     slabs: list[list[int]] | None

@@ -53,3 +53,4 @@ jobs:
           .venv/bin/pip install -q maturin pytest numpy mypy
           .venv/bin/maturin develop --profile python
           .venv/bin/pytest -q
+          .venv/bin/mypy thread_sdk

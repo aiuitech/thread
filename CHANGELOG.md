@@ -64,6 +64,9 @@ from source, runs every check and publishes.
 - **Rust API**: `wire::TombState::for_slab`, `for_delta` and `for_segment` return `Option<Arc<Tombstones>>`, its
   sets are read with `sets()`, it is not `Clone`, and `RevState::tomb` is an `Option<Arc<TombState>>`. A keyword
   search with filter words that do not parse is an error also when nothing matches the text.
+- **Python: a cold query refuses a multi-range answer with a range missing.** With `cold_routing="tree"`, a store whose
+  `get_ranges` gave fewer ranges than asked left cells out of the routing without an error. The type errors that mypy
+  found are fixed, and CI runs mypy.
 
 ## 0.2.16 (2026-12-23)
 
