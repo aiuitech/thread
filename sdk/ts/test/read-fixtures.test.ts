@@ -467,4 +467,28 @@ describe("read fixtures (shared with crates/thread-sdk)", () => {
 			}
 		});
 	}
+
+	for (const cut of ["range", "bytes"] as const) {
+		it(`v1: a payload read refuses an answer with a missing ${cut === "range" ? "range" : "end"}`, async () => {
+			class Short extends FileBlobStore {
+				override async getRanges(key: string, ranges: BlobRange[], opts?: GetOptions) {
+					const got = await super.getRanges(key, ranges, opts);
+					return got && [...got.slice(0, -1), ...(cut === "range" ? [] : [got[got.length - 1].subarray(1)])];
+				}
+			}
+			const ix = await thread.open({ store: new Short(fixtureDir("v1")), cache: false, refreshInterval: 0 });
+			let refused = 0;
+			for (const c of readFixture("v1").cases) {
+				if (c.req.kind !== "query" || !c.req.payload) continue;
+				try {
+					expect(JSON.parse(JSON.stringify(await answer(ix, c.req)))).toEqual(c.want);
+				} catch (e) {
+					expect((e as Error).message).toMatch(/came back as/);
+					refused++;
+				}
+			}
+			expect(refused).toBeGreaterThan(0);
+			ix.close();
+		});
+	}
 });

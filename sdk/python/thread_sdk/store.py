@@ -206,6 +206,16 @@ def keeping_caches(store: BlobStore) -> list[CachedBlobStore]:
     return out
 
 
+def check_ranges(key: str, ranges: Sequence[BlobRange], got: Sequence[Bytes]) -> None:
+    """Refuses an answer that is not what `ranges` of `key` asked for: a store that gives a range less, or one of
+    another length, must not become a hit without its payload."""
+    if len(got) != len(ranges):
+        raise ThreadError(f"{key}: {len(ranges)} ranges came back as {len(got)}")
+    for r, b in zip(ranges, got):
+        if len(b) != r.length:
+            raise ThreadError(f"{key} [{r.offset}, +{r.length}) came back as {len(b)} bytes")
+
+
 def _encode(data: Bytes | str) -> bytes:
     return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 

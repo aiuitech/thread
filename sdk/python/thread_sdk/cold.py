@@ -12,7 +12,7 @@ from concurrent.futures import Executor, Future
 from typing import Any, Callable
 
 from . import _native
-from .store import BlobRange, BlobStore, BlobTrace
+from .store import BlobRange, BlobStore, BlobTrace, check_ranges
 from .wire import BytesLike, ThreadError
 
 __all__ = ["ColdRouting", "new_cold_stat"]
@@ -74,13 +74,10 @@ class ColdRouting:
             else:
                 got = [read(r) for r in ranges]
             reads = len(ranges)
-        if len(got) != len(ranges):
-            raise ThreadError(f"{key}: {len(ranges)} ranges came back as {len(got)}")
+        check_ranges(key, ranges, got)
         if head and self.router.needs_head:
             self.router.set_head(got[0])
         for (first, n), b in zip(runs, got[1:] if head else got):
-            if len(b) != n * rb:
-                raise ThreadError(f"{key}: rows {first}..{first + n} came back as {len(b)} bytes")
             self.router.add_rows(first, b)
         with self._lock:
             stat["reads"] += reads

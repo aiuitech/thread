@@ -484,3 +484,30 @@ def test_payloads_of_the_typescript_fixtures(name: str):
             assert [(h.id, bytes(h.payload).decode()) for h in r.hits] == [(h[0], h[4]) for h in want["hits"]], req
             asked += 1
     assert asked >= 5
+
+
+@pytest.mark.parametrize("cut", ["range", "bytes"])
+def test_a_payload_read_refuses_an_answer_that_is_not_what_it_asked_for(cut: str):
+    """A store that gives one range less left the last hit without its payload, and no error."""
+    root = Path(__file__).parent.parent.parent / "ts" / "test" / "fixtures" / "read"
+
+    class Short(FileBlobStore):
+        def get_ranges(self, key, ranges, *, trace=None, fill=False):
+            got = list(super().get_ranges(key, ranges, trace=trace, fill=fill))
+            return got[:-1] if cut == "range" else [*got[:-1], got[-1][:-1]]
+
+    refused = 0
+    with open_index(Short(root / "v1"), cache=False) as index:
+        for c in json.loads((root / "v1.json").read_text())["cases"]:
+            req, want = c["req"], c["want"]
+            if req["kind"] != "query" or not req.get("payload"):
+                continue
+            opts = {k: req[k] for k in ("nprobe", "rerank", "filter") if k in req}
+            try:
+                r = index.query(req["vector"], top_k=req["topK"], return_payload=True, **opts)
+            except ThreadError as e:
+                assert "came back as" in str(e)
+                refused += 1
+            else:
+                assert [bytes(h.payload).decode() for h in r.hits] == [h[4] for h in want["hits"]], req
+    assert refused > 0

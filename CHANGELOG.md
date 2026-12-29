@@ -74,6 +74,12 @@ from source, runs every check and publishes.
   generation without a slabs table in a folder, failed with a `RangeError`. With a store of your own that gives
   `Buffer`s, the ids of a tombstone set could be wrong. A Worker, and an index in a folder without such a cache, were
   not affected.
+- **`MemoryCache` keeps only the bytes that it counts** (TypeScript). A view of a Node `Buffer` was kept as a view, so
+  the cache counted the view and held the whole buffer: 100 views of 4 KiB could hold 800 MiB. It keeps a copy now, as
+  it does for every other view. `MemoryBlobStore.put` and the payloads of a hit are copies too.
+- **A query refuses a multi-range answer that is not what it asked for** (TypeScript and Python, as the Rust SDK does). A
+  store that gave one range less left the last hit of a Python query without its payload, and one that gave a shorter
+  range cut a payload in both. Rerank records, keyword segments and the cold routing have the same check.
 
 ## 0.2.16 (2026-12-23)
 

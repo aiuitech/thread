@@ -13,6 +13,7 @@ import { join } from "./join.js";
  * score exactly like one index over all documents.
  */
 import type { BlobRange, BlobStore, BlobTrace } from "./store.js";
+import { checkRanges } from "./ranges.js";
 import { newTrace, nowMs, phaseStat, snapTrace } from "./store.js";
 import { envelope, ioOf, Kernels, mergeKernels, phaseSpan, shiftSpans, type TraceEnvelope, type TraceSpan } from "./trace.js";
 import type * as W from "./wasm/thread.js";
@@ -415,6 +416,7 @@ export class LexSegment {
 			);
 		}
 		if (signal?.aborted) return;
+		checkRanges(this.ref.key, blobRanges, parts);
 		for (let i = 0; i < missing.length; i++) {
 			this.reader.feed(missing[i].offset, parts[i]);
 			io.bytes += parts[i].byteLength;

@@ -9,6 +9,7 @@
  * the cell's row in the grouped table), so delta scores match the full table's.
  */
 import type { BlobRange, BlobStore, BlobTrace } from "./store.js";
+import { checkRanges } from "./ranges.js";
 import type * as W from "./wasm/thread.js";
 import { ThreadError, type GroupedRoutingRef } from "./wire.js";
 
@@ -84,13 +85,13 @@ export class ColdRouting {
 				}),
 			);
 		}
+		checkRanges(this.ref.key, ranges, got);
 		if (head) {
 			const h = got.shift()!;
 			stat.bytes += h.byteLength;
 			if (this.router.needs_head()) this.router.set_head(h);
 		}
 		runs.forEach((r, i) => {
-			if (got![i].byteLength !== r.n * rb) throw new ThreadError(`${this.ref.key}: rows ${r.first}..${r.first + r.n} came back as ${got![i].byteLength} bytes`);
 			this.router.add_rows(r.first, got![i]);
 			stat.bytes += got![i].byteLength;
 		});

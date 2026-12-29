@@ -5,6 +5,7 @@
  * (`CachedBlobStore`: immutable objects cached for a year, served with single- and multi-range requests) or an
  * in-process cache (`MemoryCache`, or `DiskCache` from `thread-sdk/node`).
  */
+import { copyBytes } from "./bytes.js";
 import { ThreadError } from "./wire.js";
 
 export interface BlobRange {
@@ -312,7 +313,7 @@ export class MemoryBlobStore implements BlobStore {
 		const cur = this.objects.get(key);
 		if (opts.ifAbsent && cur) return null;
 		if (opts.ifMatch !== undefined && cur?.etag !== opts.ifMatch) return null;
-		const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data.slice();
+		const bytes = typeof data === "string" ? new TextEncoder().encode(data) : copyBytes(data);
 		const o = { bytes, etag: `m${++this.seq}`, uploaded: this.now() };
 		this.objects.set(key, o);
 		return { size: bytes.byteLength, etag: o.etag };
@@ -391,13 +392,13 @@ export interface BlobCache {
 	delete?(key: string): void;
 }
 
-const ownBuffer = (b: Uint8Array): Uint8Array => (b.byteOffset === 0 && b.buffer.byteLength === b.byteLength ? b : b.slice());
+const ownBuffer = (b: Uint8Array): Uint8Array => (b.byteOffset === 0 && b.buffer.byteLength === b.byteLength ? b : copyBytes(b));
 
 /**
  * `[a, e)` of `b` in a buffer of its own size (`b` itself when it is all of its buffer). A range read that is not a
  * `fill` returns this, so a range the caller keeps never holds the block, response body or object it was cut from.
  */
-const copyOut = (b: Uint8Array, a = 0, e = b.byteLength): Uint8Array => (a === 0 && e === b.byteLength ? ownBuffer(b) : b.slice(a, e));
+const copyOut = (b: Uint8Array, a = 0, e = b.byteLength): Uint8Array => (a === 0 && e === b.byteLength ? ownBuffer(b) : copyBytes(b.subarray(a, e)));
 
 /**
  * An LRU of whole objects in memory (default 256 MB; objects larger than a quarter of it are not kept). Hits are

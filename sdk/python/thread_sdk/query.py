@@ -27,7 +27,7 @@ from typing import Any, Callable, Literal
 
 from . import _native
 from .cold import ColdRouting, new_cold_stat
-from .store import BlobRange, BlobStore, BlobTrace, Bytes, phase_stat
+from .store import BlobRange, BlobStore, BlobTrace, Bytes, check_ranges, phase_stat
 from .trace import Kernels, envelope, io_of, phase_span
 from .wire import LEGACY_DEFAULTS, IndexFiles, TombState, ThreadError, keys, slab_rev_of, tomb_for, tomb_for_delta
 
@@ -348,9 +348,10 @@ def execute_query(
                 got = [read(functools.partial(traced, kind, key, 1, functools.partial(_get_traced, store, key, r)),
                             low) for r in ranges]
                 n_reads = len(ranges)
+            if any(b is None for b in got):
+                raise ThreadError(f"missing slab {key}", 404)
+            check_ranges(key, ranges, got)
             for r, b in zip(runs, got):
-                if b is None:
-                    raise ThreadError(f"missing slab {key}", 404)
                 run.add_records(cell, r.a, b, r.members, low)
             with lock:
                 st["rerank_reads"] += n_reads
@@ -571,9 +572,10 @@ def _fetch_payloads(hits: list[Hit], reads: list[tuple[int, int, int, int]], sla
         if got is None:
             got = [read(functools.partial(traced, "payload", key, 1, functools.partial(_get_traced, store, key, r)))
                    for r in ranges]
+        if any(b is None for b in got):
+            raise ThreadError(f"missing slab {key}", 404)
+        check_ranges(key, ranges, got)
         for (pos, _), b in zip(items, got):
-            if b is None:
-                raise ThreadError(f"missing slab {key}", 404)
             hits[pos].payload = bytes(b)
 
     if io is None:

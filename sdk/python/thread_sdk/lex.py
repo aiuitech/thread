@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 from . import _native
 from ._native import MissingRanges
 from .attrs import filter_matches
-from .store import BlobRange, BlobStore, BlobTrace, phase_stat
+from .store import BlobRange, BlobStore, BlobTrace, check_ranges, phase_stat
 from .trace import Kernels, envelope, io_of, merge_kernels, phase_span, shift_spans
 from .wire import ResolvedLexConfig, TombState, ThreadError, parse_hits, tomb_for_segment, tomb_hides
 
@@ -142,6 +142,7 @@ class LexSegment:
                 if b is None:
                     raise ThreadError(f"missing segment {self.key}", 404)
                 parts.append(b)
+        check_ranges(self.key, blob_ranges, parts)
         for (off, _), b in zip(missing, parts):
             self.reader.feed(off, b)
         if not resident:

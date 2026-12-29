@@ -483,6 +483,21 @@ describe("CachedBlobStore blocks: memory kept alive", () => {
 		expect(f!.buffer.byteLength).toBe(sz);
 	});
 
+	it("a MemoryCache and a MemoryBlobStore copy a view of a Node Buffer, and do not hold the buffer under it", async () => {
+		const page = Buffer.from(bytes(4096));
+		const view = page.subarray(100, 100 + LEN);
+		const cache = new MemoryCache();
+		await cache.put("k", view);
+		const kept = (await cache.get("k"))!;
+		expect([cache.held, kept.buffer.byteLength]).toEqual([LEN, LEN]);
+		expect(Buffer.from(kept).equals(view)).toBe(true);
+		// A write keeps its own bytes: the caller can use its buffer again.
+		const mem = new MemoryBlobStore();
+		await mem.put("w", view);
+		page.fill(0);
+		expect(await mem.get("w")).toEqual(bytes(4096).slice(100, 100 + LEN));
+	});
+
 	it("retries whole-object cache entry before returning null if another store cached it after an earlier miss", async () => {
 		const size = 2 * B;
 		const inner = new CountingStore();

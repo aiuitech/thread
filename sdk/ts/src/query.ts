@@ -12,6 +12,8 @@ import { join } from "./join.js";
  */
 import { compileFilter, validateSchema, type AttrFilterExpr } from "./attrs.js";
 import type { BlobRange, BlobStore, BlobTrace, PhaseStat } from "./store.js";
+import { copyBytes } from "./bytes.js";
+import { checkRanges } from "./ranges.js";
 import { newTrace, nowMs, phaseStat, roundMs, snapTrace } from "./store.js";
 import { addTrace, envelope, ioOf, Kernels, phaseSpan, type TraceEnvelope, type TraceEvent } from "./trace.js";
 import type * as W from "./wasm/thread.js";
@@ -508,6 +510,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 		if (runs.length > 1 && store.getRanges) {
 			const got = await lim.read(() => rd(low ? "spec" : "records", si.key, runs.length, (t) => store.getRanges!(si.key, runs.map(rangeOf), { trace: t })), low);
 			if (got) {
+				checkRanges(si.key, runs.map(rangeOf), got);
 				rerankReads++;
 				if (low) specReadN++;
 				runs.forEach((run, i) => {
@@ -522,6 +525,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 				const r = rangeOf(run);
 				const bytes = await lim.read(() => rd(low ? "spec" : "records", si.key, 1, (t) => store.get(si.key, r, { trace: t })), low);
 				if (!bytes) throw new ThreadError(`missing slab ${si.key}`, 404);
+				checkRanges(si.key, [r], [bytes]);
 				rerankReads++;
 				if (low) specReadN++;
 				rerankBytes += r.length;
@@ -640,12 +644,12 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 				const payloadOff = pdv.getUint32(eo + 4, true);
 				const payloadLen = pdv.getUint32(eo + 8, true);
 				const attrs = pdv.getUint32(eo + 12, true);
-				const payload = full && o.returnPayload ? full.slice(hdr.payloadOff + payloadOff, hdr.payloadOff + payloadOff + payloadLen) : null;
+				const payload = full && o.returnPayload ? copyBytes(full.subarray(hdr.payloadOff + payloadOff, hdr.payloadOff + payloadOff + payloadLen)) : null;
 				cand.set(id, { id, cell, idx, score, attrs, payloadOff, payloadLen, payload });
 				candUpdatesSinceFloor++;
 				if (rerankable && full) {
 					const off = hdr.rerankOff + idx * hdr.recLen;
-					local.set(`${cell}:${idx}`, full.slice(off, off + hdr.recLen));
+					local.set(`${cell}:${idx}`, copyBytes(full.subarray(off, off + hdr.recLen)));
 				}
 			}
 			if (cand.size >= T && (globalFloor === -Infinity || candUpdatesSinceFloor >= Math.max(8, T >> 2))) updateGlobalFloor();
@@ -694,7 +698,7 @@ export async function executeQuery(ctx: QueryContext, qRaw: Float32Array, o: Que
 			pushed += scanStats[3];
 			for (const h of parseHits(hits)) {
 				const e = deltaEntry(bytes, hdr, h.idx);
-				deltaHits.push({ id: h.id, score: h.score, attrs: e.attrs, payload: o.returnPayload ? bytes.slice(hdr.payloadOff + e.payloadOff, hdr.payloadOff + e.payloadOff + e.payloadLen) : null });
+				deltaHits.push({ id: h.id, score: h.score, attrs: e.attrs, payload: o.returnPayload ? copyBytes(bytes.subarray(hdr.payloadOff + e.payloadOff, hdr.payloadOff + e.payloadOff + e.payloadLen)) : null });
 			}
 		}),
 	);
@@ -972,10 +976,10 @@ async function fetchPayloads(top: (Hit & { cand?: Cand })[], slabInfo: Map<numbe
 		[...bySlab].map(async ([key, items]) => {
 			const ranges = items.map((i) => i.range);
 			const got = (store.getRanges && items.length > 1 ? await lim.read(() => rd("payload", key, ranges.length, (trace) => store.getRanges!(key, ranges, { trace }))) : null) ?? (await join(ranges.map((r) => lim.read(() => rd("payload", key, 1, (trace) => store.get(key, r, { trace }))))));
-			items.forEach((it, i) => {
-				const b = got[i];
-				if (!b) throw new ThreadError(`missing slab ${key}`, 404);
-				it.hit.payload = b.slice();
+			const found = got.filter((b) => b !== null);
+			if (found.length < got.length) throw new ThreadError(`missing slab ${key}`, 404);
+			checkRanges(key, ranges, found).forEach((b, i) => {
+				items[i].hit.payload = copyBytes(b);
 			});
 		}),
 	);
