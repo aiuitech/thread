@@ -139,7 +139,7 @@ rest starts as soon as the first response's headers give the size, so the split 
 | `warm_concurrency` | 2 | `"range+warm"`: background whole-slab fetches at once |
 | `warmup` | on for remote stores | open connections while opening: `True` = the store's `inflight` (32 for S3), an int, `False` |
 | `cold_policy` | None | `{"nprobe", "rerank", "threshold"}` for queries whose probed slabs are mostly not cached (see `query`) |
-| `prefetch_bytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache |
+| `prefetch_bytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache (0 = none; without a cache nothing is prefetched) |
 | `warm_pack` | - | key of a warm pack (hot slab prefixes in one object): fetched with one GET on a background thread at open; its prefixes go into the `MemoryCache` (else a prefix layer in front of the store) and are served from memory (`index.warm_ready`, `index.warm_stats`). Opt-in; measured no gain on our workload (docs/cold-start.md, "Warm packs") |
 
 `gen` without `rev` reads the generation's head (the current rev when `current.json` names that generation, else
@@ -284,14 +284,15 @@ lists what was scanned. The BM25 list is filtered after scoring: it is taken dee
 Re-reads `current.json` (or the generation's head) and switches to the new revision if it changed. Before switching
 it loads the new revision's manifest, slabs table and tombstones, its routing table when the base files changed and
 its new delta segments; then it warms the rest of what the revision adds (`snapshot_keys(new)` minus
-`snapshot_keys(old)`, slabs as scan prefixes) in the background within `prefetch_bytes`. The periodic check
+`snapshot_keys(old)`, slabs as scan prefixes) in the background within `prefetch_bytes`. Without a cache that keeps
+those reads (`cache=False`, `miss_policy="range"`, a local directory) it does not warm. The periodic check
 (`refresh_interval`) runs in the background on the job pool: the query that notices a new revision answers from the
 current one instead of waiting for the switch (~130 ms on g4 through a 25 ms-RTT S3). New data is visible within
 `refresh_interval` (plus the load), at once after `refresh()`, or at once on the handle that wrote it.
 
 `index.warm(keys=None, budget=None)` reads `keys` (default: every object of the current revision) through the
 store's cache: slabs as a `fill` read of their scan prefix, the rest whole, skipping cached keys, slab prefixes and
-segments within `budget`. Returns `{objects, bytes, skipped}`.
+segments within `budget`. Returns `{objects, bytes, skipped}`. Without a cache that keeps the reads it reads nothing.
 
 ### Write path
 
@@ -351,6 +352,7 @@ read like any others ([docs/update-path.md](../../docs/update-path.md#merging-to
 ```python
 class BlobStore:
     supports_put = supports_list = supports_ranges = remote = False
+    keeps_reads: bool | None = None   # True: a cache, a later read finds what a read got here; None: ask `inner`
     def get(self, key, range: BlobRange | None = None, *, trace=None, fill=False) -> bytes | memoryview | None: ...
     def get_ranges(self, key, ranges, *, trace=None, fill=False) -> list | None: ...   # None: read ranges one by one
     def get_tail(self, key, length, *, trace=None) -> tuple[bytes, BlobHead] | None: ...   # bytes=-N; NotImplementedError: head + range
@@ -362,6 +364,10 @@ class BlobStore:
 `get` may return a `memoryview` into a larger buffer (the whole object fetched on a cache miss). Stores must be
 thread-safe. `remote = True` sends reads through the thread pool (in parallel, `inflight` per query, with
 speculative phase-2 reads); local stores are read on the calling thread.
+
+`index.warm` and the prefetch of a revision switch run only when a store keeps what it reads. `CachedBlobStore` sets
+`keeps_reads`. For a wrapper that leaves it `None`, the SDK looks at its `inner` store. If your wrapper has a cache
+under it and no `inner` attribute, set `keeps_reads = True`.
 
 Stores: `S3BlobStore`, `FileBlobStore(root)` (atomic puts, create-only via hard link, CAS under an advisory lock),
 `MemoryBlobStore`, `PrefixedBlobStore(inner, prefix)`, `PackedBlobStore(inner, key)` (the objects of a pack under

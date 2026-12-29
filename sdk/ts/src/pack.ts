@@ -135,6 +135,8 @@ export function packEntries(bytes: Uint8Array): { entries: Map<string, Uint8Arra
  * on a miss, which is why `fill` is never forwarded.
  */
 export class PackedBlobStore implements BlobStore {
+	/** Reads are plain ranges of the pack, which a cache behind this store does not keep. */
+	readonly keepsReads = false;
 	readonly remote: boolean;
 	readonly inflight: number | undefined;
 	readonly coalesceBytes: number | undefined;

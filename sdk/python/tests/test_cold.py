@@ -18,6 +18,7 @@ from thread_sdk import (
     MemoryBlobStore,
     MemoryCache,
     PackedBlobStore,
+    PrefixedBlobStore,
     S3BlobStore,
     SigningKeyCache,
     ThreadError,
@@ -29,6 +30,8 @@ from thread_sdk import (
     snapshot_keys,
 )
 from thread_sdk.s3 import EMPTY_SHA256
+from thread_sdk.store import BlobStore, keeps_reads
+from thread_sdk.warm import WarmPrefixStore
 
 from helpers import build_gen, rng, row, unit_rows
 
@@ -379,3 +382,68 @@ def test_background_refresh_prefetches_before_switching():
         assert w["objects"] + w["skipped"] == len(snapshot_keys(ix.revision))
         assert ix.store.drain(5)
         assert all(ix.store.contains(k) for k in snapshot_keys(ix.revision))
+
+
+class Wrapper(BlobStore):
+    """A custom wrapper (it could encrypt): it says nothing about caches, `inner` leads to one."""
+
+    remote = True
+
+    def __init__(self, inner: BlobStore) -> None:
+        self.inner = inner
+
+    def get(self, key, range=None, *, trace=None, fill=False):
+        return self.inner.get(key, range, trace=trace, fill=fill)
+
+    def head(self, key):
+        return self.inner.head(key)
+
+
+def switch_reads(wrap, **opts) -> tuple[int, int]:
+    """The new segment's reads after a switch of an index over `wrap(remote)`, and what `warm()` then handles."""
+    b = build_gen("gnc", 3, n=400)
+    remote = RemoteStore(b.store)
+    with open_index(b.store, cache=False) as writer:
+        writer.configure_lexical()
+        ix = open_index(wrap(remote), refresh_interval=0, warmup=False, **opts)
+        writer.upsert([7000], unit_rows(1, b.dim, rng(5)), texts=["a new document"])
+        n0 = len(remote.reads)
+        assert ix.refresh()
+        ix._jobs.shutdown(wait=True)  # the prefetch runs on the job pool
+        segs = {s["key"] for s in ix.segments}
+        assert len(segs) == 1
+        seg_reads = sum(k in segs for k, _ in remote.reads[n0:])
+        w = ix.warm()
+        ix.close()
+    return seg_reads, w["objects"] + w["skipped"]
+
+
+def test_a_switch_prefetches_nothing_when_no_store_keeps_the_reads():
+    assert switch_reads(lambda s: s, cache=False) == (0, 0)
+    assert switch_reads(Wrapper, cache=False) == (0, 0)
+    assert switch_reads(lambda s: s, cache=MemoryCache(), miss_policy="range") == (0, 0)
+
+
+def test_a_switch_prefetches_into_a_cache_also_under_a_wrapper():
+    for seg_reads, warmed in (switch_reads(lambda s: s, cache=MemoryCache()),
+                              switch_reads(lambda s: Wrapper(CachedBlobStore(s, MemoryCache())), cache=False)):
+        assert seg_reads == 1 and warmed > 0
+
+
+def test_keeps_reads_asks_the_outermost_store_that_says():
+    m = MemoryBlobStore()
+    cached = CachedBlobStore(m, MemoryCache())
+
+    def ranged(inner):
+        return CachedBlobStore(inner, MemoryCache(), miss_policy="range")
+
+    for s in (m, PrefixedBlobStore(m, "p/"), WarmPrefixStore(m), Wrapper(m), ranged(m)):
+        assert not keeps_reads(s)
+    for s in (cached, PrefixedBlobStore(cached, "p/"), WarmPrefixStore(cached), Wrapper(Wrapper(cached)),
+              ranged(cached)):
+        assert keeps_reads(s)
+    # A pack is read by ranges, which a cache behind it does not keep; one in front does.
+    m.put("x.threadpack", pack_to_bytes(build_gen("gkp", 1, n=100).store)[0])
+    pack = PackedBlobStore(cached, "x.threadpack")
+    assert not keeps_reads(pack)
+    assert keeps_reads(CachedBlobStore(pack, MemoryCache()))

@@ -12,6 +12,11 @@ from source, runs every check and publishes.
   call with the same options writes what is missing, also for a generation that an older version left like this. With
   other options or other `means` it is a 409, as is a generation that is complete. `bulkBuild` resumes at its create
   phase in the same way.
+- **A revision switch does not prefetch when no cache keeps the reads** (TypeScript and Python). With `cache: false`
+  on a remote store, or with the `"range"` miss policy, each switch read up to `prefetchBytes` (64 MB) of new objects
+  and dropped them. Now it reads only what the switch needs, and `index.warm()` reads nothing there. A cache under a
+  wrapper is found through the wrapper's `inner`. **A custom store that keeps reads itself, or that hides a cache, must
+  set the new optional `keepsReads` (TypeScript) / `keeps_reads` (Python)**, or it is not warmed.
 
 ## 0.2.16 (2026-12-23)
 

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { CachedBlobStore, coalesceRuns, copyObjects, MemoryBlobStore, MemoryCache, newTrace, PackedBlobStore, packToBytes, S3BlobStore, signV4, SigningKeyCache, snapshotKeys, EMPTY_SHA256, type BlobRange, type GetOptions, type MissPolicy } from "../src/index.js";
+import { CachedBlobStore, coalesceRuns, copyObjects, keepsReads, MemoryBlobStore, MemoryCache, newTrace, PackedBlobStore, packToBytes, PrefixedBlobStore, S3BlobStore, signV4, SigningKeyCache, snapshotKeys, WarmPrefixStore, EMPTY_SHA256, type BlobRange, type BlobStore, type GetOptions, type MissPolicy } from "../src/index.js";
 import { DiskCache, FileBlobStore } from "../src/node.js";
 import { buildGen, FakeCache, rng, thread, unitRows } from "./helpers.js";
 
@@ -466,6 +466,72 @@ describe("prefetch on refresh", () => {
 		expect(cached.size).toBe(snapshotKeys(ix.revision).length);
 		ix.close();
 		writer.close();
+	});
+
+	/** A custom wrapper (it could encrypt): it says nothing about caches, `inner` leads to one. */
+	class Wrapper implements BlobStore {
+		readonly remote = true;
+		constructor(readonly inner: BlobStore) {}
+		get(key: string, range?: BlobRange, opts?: GetOptions) {
+			return this.inner.get(key, range, opts);
+		}
+		head(key: string) {
+			return this.inner.head(key);
+		}
+	}
+
+	/** The new segment's reads after a switch of an index over `wrap(remote)`, and what `warm()` then reads. */
+	const switchReads = async (wrap: (s: BlobStore) => BlobStore, opts: { missPolicy?: MissPolicy; cache?: false | MemoryCache }) => {
+		const b = await buildGen("gnc", 3, { n: 400 });
+		const writer = await thread.open({ store: b.store, cache: false, warmup: false });
+		await writer.configureLexical({});
+		const remote = new RemoteStore(b.store);
+		const background: Promise<unknown>[] = [];
+		const ix = await thread.open({ store: wrap(remote), refreshInterval: 0, warmup: false, waitUntil: (p) => void background.push(p), ...opts });
+		await writer.upsert({ ids: [7000], vectors: unitRows(1, b.dim, rng(5)), texts: ["a new document"] });
+		const reads0 = remote.reads.length;
+		expect(await ix.refresh()).toBe(true);
+		for (let n = -1; n !== background.length; ) {
+			n = background.length;
+			await Promise.all(background);
+		}
+		const segs = new Set(ix.segments.map((s) => s.key));
+		expect(segs.size).toBe(1);
+		const segReads = remote.reads.slice(reads0).filter((r) => segs.has(r.key)).length;
+		const w = await ix.warm();
+		ix.close();
+		writer.close();
+		return { segReads, warmed: w.objects + w.skipped };
+	};
+
+	it("a switch prefetches nothing when no store keeps the reads", async () => {
+		expect(await switchReads((s) => s, { cache: false })).toEqual({ segReads: 0, warmed: 0 });
+		expect(await switchReads((s) => new Wrapper(s), { cache: false })).toEqual({ segReads: 0, warmed: 0 });
+		expect(await switchReads((s) => s, { cache: new MemoryCache(), missPolicy: "range" })).toEqual({ segReads: 0, warmed: 0 });
+	});
+
+	it("a switch prefetches into a cache, also one under a wrapper", async () => {
+		for (const r of [await switchReads((s) => s, { cache: new MemoryCache() }), await switchReads((s) => new Wrapper(new CachedBlobStore(s, new MemoryCache())), { cache: false })]) {
+			expect(r.segReads).toBe(1);
+			expect(r.warmed).toBeGreaterThan(0);
+		}
+	});
+
+	it("keepsReads: the outermost store that says decides", async () => {
+		const m = new MemoryBlobStore();
+		const cached = new CachedBlobStore(m, new MemoryCache());
+		const range = (inner: BlobStore) => new CachedBlobStore(inner, new MemoryCache(), { missPolicy: "range" });
+		expect([m, new PrefixedBlobStore(m, "p/"), new WarmPrefixStore(m), new Wrapper(m), range(m)].map(keepsReads)).toEqual([false, false, false, false, false]);
+		expect([cached, new PrefixedBlobStore(cached, "p/"), new WarmPrefixStore(cached), new Wrapper(new Wrapper(cached)), range(cached)].map(keepsReads)).toEqual([true, true, true, true, true]);
+		const opaque: BlobStore = { get: (k, r, o) => cached.get(k, r, o), head: (k) => cached.head(k) };
+		expect(keepsReads(opaque)).toBe(false);
+		expect(keepsReads({ ...opaque, keepsReads: true })).toBe(true);
+		// a pack is read by ranges, which a cache behind it does not keep; one in front does
+		const b = await buildGen("gkp", 1, { n: 100 });
+		await m.put("x.threadpack", (await packToBytes(b.store)).bytes);
+		const pack = await PackedBlobStore.open(cached, "x.threadpack");
+		expect(keepsReads(pack)).toBe(false);
+		expect(keepsReads(new CachedBlobStore(pack, new MemoryCache()))).toBe(true);
 	});
 });
 

@@ -17,7 +17,7 @@ import { join } from "./join.js";
  *   const { hits } = await index.search({ text: "deploy failed", topK: 10, docs: true }); // embedded as a query, fused with BM25
  */
 import init, * as W from "./wasm/thread.js";
-import { CachedBlobStore, inWorkers, MemoryCache, newTrace, nowMs, phaseStat, PrefixedBlobStore, R2BlobStore, roundMs, type BlobCache, type BlobStore, type BlobTrace, type CacheLike, type MissPolicy, type PhaseStat, type R2BucketLike } from "./store.js";
+import { CachedBlobStore, inWorkers, keepsReads, MemoryCache, newTrace, nowMs, phaseStat, PrefixedBlobStore, R2BlobStore, roundMs, type BlobCache, type BlobStore, type BlobTrace, type CacheLike, type MissPolicy, type PhaseStat, type R2BucketLike } from "./store.js";
 import { executeQuery, safeFree, type Base, type BaseStat, type ColdPolicy, type QueryOptions, type QueryResult, type RevState } from "./query.js";
 import { dropGeneration, gcGeneration, setCurrent, type DropGenerationOptions, type DropGenerationResult, type GcOptions, type GcResult, type SetCurrentOptions, type SetCurrentResult } from "./generations.js";
 import { openBulkBuild, type BulkBuild, type BulkBuildOptions } from "./build.js";
@@ -226,7 +226,7 @@ export interface OpenOptions extends TraceSink {
 	 * new revision's manifest, slabs table, tombstones, new delta segments and (if they changed) base files are loaded.
 	 */
 	refreshInterval?: number;
-	/** Bytes of slab prefixes / delta and lexical segments a revision switch prefetches into the cache (default 64 MB; 0 = none). */
+	/** Bytes of slab prefixes / delta and lexical segments a revision switch prefetches into the cache (default 64 MB; 0 = none, as without a cache). */
 	prefetchBytes?: number;
 	/** Delta segments kept in memory across queries (bytes; default 40 MB). */
 	deltaCacheBytes?: number;
@@ -734,13 +734,13 @@ export class ThreadIndex {
 	 * store so its cache holds them: slabs as a `fill` read of their scan prefix (the cache's miss policy decides
 	 * whether the whole slab is cached now or in the background), every other object whole. Keys already cached are
 	 * skipped; slab prefixes and delta / lexical segments stop at `budget` bytes (default `prefetchBytes`, 64 MB).
-	 * A store without a cache in front (a local directory) is not read. A revision switch runs this on the keys the
-	 * new revision adds. Returns what was read.
+	 * Without a cache to fill (`keepsReads`: `cache: false`, the `"range"` miss policy, a local directory) nothing is
+	 * read. A revision switch runs this on the keys the new revision adds. Returns what was read.
 	 */
 	async warm(want?: readonly string[], opts: { budget?: number; concurrency?: number } = {}): Promise<{ objects: number; bytes: number; skipped: number }> {
 		const rev = this.revState;
 		const out = { objects: 0, bytes: 0, skipped: 0 };
-		if (!this.store.remote && !(this.store instanceof CachedBlobStore)) return out;
+		if (!keepsReads(this.store)) return out;
 		let budget = opts.budget ?? this.opts.prefetchBytes ?? DEFAULT_PREFETCH_BYTES;
 		// A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy).
 		const whole = this.store instanceof CachedBlobStore && this.store.missPolicy === "whole";

@@ -19,7 +19,7 @@ from .chunk import ChunkOptions
 from .embed import Rows, normalize_rows, resolve_embedder
 from .lex import MAX_LIST_KEYS, DocRecord, KeyPage, LexIndex, LexIo, LexSearchResult, LexSegment
 from .query import Base, QueryContext, QueryResult, RevState, execute_query
-from .store import BlobCache, BlobStore, BlobTrace, CachedBlobStore, MemoryCache, PrefixedBlobStore, phase_stat
+from .store import BlobCache, BlobStore, BlobTrace, CachedBlobStore, MemoryCache, PrefixedBlobStore, keeps_reads, phase_stat
 from .pack import PackedBlobStore, PrefetchStore, is_pack_header, store_at
 from .revision import base_keys_of, get_required, head_revision, load_rev_state, resolve_target, snapshot_keys
 from .warm import WarmPrefixStore, WarmPackStats, fetch_warm_pack, revision_slab_keys, seed_warm_pack
@@ -746,11 +746,11 @@ class ThreadIndex:
         store so its cache holds them: slabs as a `fill` read of their scan prefix (the cache's miss policy decides
         whether the whole slab is cached now or in the background), every other object whole. Keys already cached are
         skipped; slab prefixes and delta / lexical segments stop at `budget` bytes (default `prefetch_bytes`, 64 MB).
-        A store without a cache in front (a local directory) is not read. A revision switch runs this on the keys the
-        new revision adds. Returns `{objects, bytes, skipped}`."""
+        Without a cache to fill (`keeps_reads`: `cache=False`, the "range" miss policy, a local directory) nothing is
+        read. A revision switch runs this on the keys the new revision adds. Returns `{objects, bytes, skipped}`."""
         rev = self._rev
         out = {"objects": 0, "bytes": 0, "skipped": 0}
-        if not self.store.remote and not isinstance(self.store, CachedBlobStore):
+        if not keeps_reads(self.store):
             return out
         left = [self._prefetch_bytes if budget is None else budget]
         # A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy).
@@ -1522,7 +1522,8 @@ def open_index(
       False = none; default on for remote stores);
     - `cold_policy`: `{"nprobe", "rerank", "threshold"}` applied to queries whose probed slabs are mostly not cached
       (off by default);
-    - `prefetch_bytes`: slab prefixes / delta and lexical segments a revision switch prefetches into the cache;
+    - `prefetch_bytes`: slab prefixes / delta and lexical segments a revision switch prefetches into the cache
+      (0 = none; without a cache nothing is prefetched);
     - `routing`: the routing table to load: "f32" (default, `fine.f32`), "f16" / "i8" (the compact copies, half and a
       quarter of the bytes, decoded to f32 on load) or "auto" (the smallest the revision has); a revision without the
       table falls back to f32. It only picks which cells to probe: slabs are scored with their own f32 means;

@@ -529,7 +529,7 @@ bench/cold/run_baseline.sh` repeats the baseline runs (proxy and pack, three pro
 | 4 | `chunkBytes` / `chunk_bytes` on `S3BlobStore` | 8 MiB, 4 at a time | a whole-object GET above this becomes parallel range GETs (the 25 MB routing table) |
 | 5 | `DiskCache` (`thread-sdk/node`, Python) | - | whole objects on disk in the bucket layout (shared by both SDKs, LRU by mtime, size-bounded); a `FileBlobStore`, so `copyObjects(s3, disk, snapshotKeys(rev))` pre-warms it |
 | 6 | `coldPolicy` / `cold_policy` | off | `{nprobe, rerank, threshold}` for queries whose probed slabs are mostly (> 50%) not cached |
-| 7 | prefetch on refresh, `warm(keys?)` | on (`prefetchBytes` 64 MB) | a new revision's manifest, slabs table, tombstones, base files (if changed) and deltas are loaded before the switch, the rest of `snapshotKeys(new) - snapshotKeys(old)` warmed afterwards; the periodic `current.json` check runs in the background |
+| 7 | prefetch on refresh, `warm(keys?)` | on (`prefetchBytes` 64 MB) | a new revision's manifest, slabs table, tombstones, base files (if changed) and deltas are loaded before the switch, the rest of `snapshotKeys(new) - snapshotKeys(old)` warmed afterwards when a cache keeps the reads; the periodic `current.json` check runs in the background |
 
 How to read the tables: `process-cold` includes the open (e2e = spawn to hits); `slab-cold` is a new query in the
 same process; `warm` repeats the `slab-cold` query right away, so under `range+warm` it usually runs while the

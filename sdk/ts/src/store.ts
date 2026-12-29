@@ -134,6 +134,12 @@ export interface BlobStore {
 	readonly coalesceBytes?: number;
 	readonly spanBytes?: number;
 	/**
+	 * Whether a later read finds what a whole-object or `fill` read got here (a cache). `index.warm` and the prefetch
+	 * of a revision switch read nothing otherwise. A wrapper that does not say is asked through its `inner`
+	 * (`keepsReads`); a wrapper around a cache without a readable `inner` sets it. Optional.
+	 */
+	readonly keepsReads?: boolean;
+	/**
 	 * Whether `key` (with `range`: that range of it) can be read without an origin request (in a local cache, a
 	 * seeded prefix, or a local store): `undefined` when the store cannot tell. Without a range it means the whole
 	 * object. Used by the cold-path query policy and by `index.warm`. Optional.
@@ -141,6 +147,12 @@ export interface BlobStore {
 	contains?(key: string, range?: BlobRange): boolean | undefined;
 	/** Opens `n` connections ahead of the first query (cheap HEADs); remote stores only. Optional. */
 	warmup?(n: number): Promise<void>;
+}
+
+/** Whether `store` or a store under it (`inner`) keeps what it reads: the outermost one that says decides, no = none does. */
+export function keepsReads(store: BlobStore): boolean {
+	for (let s: BlobStore | undefined = store; s; s = (s as { inner?: BlobStore }).inner) if (s.keepsReads !== undefined) return s.keepsReads;
+	return false;
 }
 
 /** One object of a `listObjects` listing. */
@@ -908,6 +920,11 @@ export class CachedBlobStore implements BlobStore {
 	/** Resolves once no background warm fetch, whole-object fill or block fill is queued or running (tests, benchmarks). */
 	async drain(): Promise<void> {
 		while (this.warmActive || this.warmQ.length || this.fills.size || this.activeBlocks.size) await new Promise<void>((r) => this.idleWaiters.push(r));
+	}
+
+	/** The `"range"` policy caches nothing: then only a cache further in keeps a read. */
+	get keepsReads(): boolean {
+		return this.missPolicy !== "range" || keepsReads(this.inner);
 	}
 
 	contains(key: string, range?: BlobRange): boolean | undefined {

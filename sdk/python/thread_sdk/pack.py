@@ -152,6 +152,8 @@ class PackedBlobStore(BlobStore):
     pack on a miss, which is why `fill` is never forwarded."""
 
     supports_list = True
+    #: Reads are plain ranges of the pack, which a cache behind this store does not keep.
+    keeps_reads = False
 
     def __init__(self, inner: BlobStore, key: str, tail_bytes: int = PACK_TAIL_READ) -> None:
         self.inner = inner

@@ -132,6 +132,10 @@ class BlobStore:
     #: Preferred phase-2 range merging (a query's `coalesce_bytes` / `span_bytes` defaults when not None).
     coalesce_bytes: int | None = None
     span_bytes: int | None = None
+    #: Whether a later read finds what a whole-object or `fill` read got here (a cache). `index.warm` and the prefetch
+    #: of a revision switch read nothing otherwise. None = ask the store under this one (`inner`, see `keeps_reads`);
+    #: a wrapper around a cache that has no `inner` sets it.
+    keeps_reads: bool | None = None
 
     def contains(self, key: str, range: BlobRange | None = None) -> bool | None:
         """Whether `key` (with `range`: that range of it) can be read without an origin request (in a local cache, a
@@ -175,6 +179,18 @@ class BlobStore:
     def list(self, prefix: str) -> list[str]:
         """Keys under `prefix`."""
         raise ThreadError("this store cannot list objects", 400)
+
+
+def keeps_reads(store: BlobStore) -> bool:
+    """Whether `store` or a store under it (`inner`) keeps what it reads: the outermost one that says decides, False
+    when none does."""
+    s: Any = store
+    while s is not None:
+        k = getattr(s, "keeps_reads", None)
+        if k is not None:
+            return bool(k)
+        s = getattr(s, "inner", None)
+    return False
 
 
 def _encode(data: Bytes | str) -> bytes:
@@ -741,6 +757,8 @@ class CachedBlobStore(BlobStore):
         self.inflight = inflight if inflight is not None else inner.inflight
         self.coalesce_bytes = coalesce_bytes if coalesce_bytes is not None else inner.coalesce_bytes
         self.span_bytes = span_bytes if span_bytes is not None else inner.span_bytes
+        # The "range" policy caches nothing: then only a cache further in keeps a read.
+        self.keeps_reads = self.miss_policy != "range" or keeps_reads(inner)
         self.warm_concurrency = warm_concurrency
         self.warm_queue = warm_queue
         #: Background warm fetches: queued, fetched, bytes, failed, dropped (queue full).

@@ -129,7 +129,7 @@ once. `thread.resets` counts resets; `stats.attempt` is 2 on a retried query.
 | `coldPolicy` | off | `{ nprobe?, rerank?, threshold? }` for queries whose probed slabs are mostly not cached (see `query`) |
 | `embed` | - | how texts are embedded when the generation names its model (`manifest.embedding`): `{ ai: env.AI }` (Workers AI binding), `{ accountId, apiToken }` (Workers AI REST), `{ apiKey, headers?, fetch? }` (OpenAI-compatible), or a function `(texts, kind) => vectors`; without it `search` needs a `vector` and `upsert` needs `vectors` or `embed` (see [docs/embedding.md](../../docs/embedding.md)) |
 | `refreshInterval` | 30 000 ms | how often a query checks `current.json` for a new revision, in the background (0 = only `refresh()`) |
-| `prefetchBytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache |
+| `prefetchBytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache (0 = none; without a cache nothing is prefetched) |
 | `deltaCacheBytes` | 40 MB | delta segments kept in memory across queries (per index) |
 | `routing` | `"f32"` | routing table to load: `"f32"` (`fine.f32`, 25 MB at 4096 x 1536), `"f16"` (`fine.f16`, half), `"i8"` (`fine.i8`, a quarter) or `"auto"` (the smallest the revision has); decoded to f32 on load, a revision without the table falls back to f32 |
 | `coldRouting` | `"off"` | `"tree"`: the open waits only for the centroid tree and the codebook; until the full table has loaded (in the background) queries route over the tree's best `coldBeam` groups, range-reading just those groups' means from the tree-grouped table |
@@ -336,6 +336,7 @@ did). Before switching it loads what the first query on the new revision would o
 slabs table and tombstone sets, the routing table/codebook when the revision names other base files, and the new
 delta segments; then it warms the rest of what the new revision adds (`snapshotKeys(new)` minus `snapshotKeys(old)`:
 new slab revisions as scan prefixes, lexical segments) into the cache in the background, within `prefetchBytes`.
+Without a cache that keeps those reads (`cache: false`, `missPolicy: "range"`, a local directory) it does not warm.
 Revisions are immutable, so everything is cached per index. The periodic check (`refreshInterval`) runs this in the
 background: the query that notices a new revision answers from the current one instead of waiting (on g4 through a
 25 ms-RTT S3, ~120 ms saved on that query), and the next queries read the new one. New data is visible within
@@ -346,7 +347,7 @@ background: the query that notices a new revision answers from the current one i
 Reads `keys` (default: every object of the current revision) through the store so its cache holds them: slabs as a
 `fill` read of their scan prefix (the miss policy decides whether the whole slab is cached now or in the
 background), everything else whole, skipping cached keys and stopping slab prefixes / segments at `budget` bytes.
-Returns `{ objects, bytes, skipped }`. To fill a `DiskCache` with a whole revision ahead of time, copy instead:
+Returns `{ objects, bytes, skipped }`. Without a cache that keeps the reads it reads nothing. To fill a `DiskCache` with a whole revision ahead of time, copy instead:
 `copyObjects(s3, diskCache, snapshotKeys(index.revision))`.
 
 ### `index.close()`
@@ -491,8 +492,13 @@ interface BlobStore {
 	head(key): Promise<{ size; etag } | null>;
 	put?(key, data, opts?: { ifAbsent?; ifMatch?; contentType? }): Promise<{ size; etag } | null>;  // null = condition failed
 	list?(prefix): Promise<string[]>;
+	readonly keepsReads?: boolean;  // a cache: a later read finds what a read got here
 }
 ```
+
+`index.warm` and the prefetch of a revision switch run only when a store keeps what it reads. `CachedBlobStore` sets
+`keepsReads`. For a wrapper that does not set it, the SDK looks at its `inner` store. If your wrapper has a cache under
+it and no readable `inner` property, set `keepsReads: true`.
 
 - `R2BlobStore(bucket)`: the binding (`R2BucketLike`, structural). Conditional puts use `onlyIf`.
 - `S3BlobStore({ endpoint, bucket, region, accessKeyId, secretAccessKey, sessionToken?, pathStyle?, fetch?, inflight?,
