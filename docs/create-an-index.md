@@ -55,7 +55,9 @@ The options that matter:
 | `attrs` | A [filter schema](filtering.md), if you know it now. You can add it later. |
 | `setCurrent` | `true` (the default) makes this generation the live one. `false` builds it beside the live one. |
 
-`createGeneration` fails with a 409 error if a generation with that name exists.
+`createGeneration` fails with a 409 error if a generation with that name exists. There is one exception: if a creation
+stopped before its end (the process died), make the same call again with the same options, and it finishes the
+generation.
 
 ## A text index
 

@@ -15,6 +15,7 @@ import { chunkIndexOf, chunkKey, chunkText, resolveChunkOptions, type ChunkOptio
 import type { EmbedKind } from "./embed.js";
 import { getRequired } from "./revision.js";
 import { buildTombState, currentBody, hasDense, idUnion, keys, manifestFiles, parseCurrent, parseManifest, resolveLexConfig, tombForSegment, ThreadError, type CurrentPointer, type IndexFiles, type LexConfig, type Manifest, type ResolvedLexConfig, type SegmentRef, type TombRef, type TombScope, FEATURE_SCOPED_TOMBSTONES } from "./wire.js";
+import { claimGeneration, publishGeneration } from "./create.js";
 export { CREATE_DEFAULTS, createGeneration, type CreateGenerationOptions, type CreateGenerationResult, type SlabWasm } from "./create.js";
 
 export interface UpsertInput {
@@ -1034,20 +1035,16 @@ async function headHasDense(ctx: WriterContext): Promise<boolean> {
 
 /**
  * Publishes a lexical-only generation (no dense index: `k2 0, dim 0, vectors 0`) with the given configuration as
- * rev 0, so documents can be upserted with texts and searched by text alone.
+ * rev 0, so documents can be upserted with texts and searched by text alone. A name that exists is a 409, except when
+ * its creation stopped before `idx/current.json`: the same call then finishes it.
  */
 export async function createLexicalGeneration(opts: CreateLexicalOptions): Promise<{ gen: string; rev: number; manifest: Manifest }> {
 	const { store, gen } = opts;
 	writable(store);
 	if (!/^[A-Za-z0-9_.-]+$/.test(gen)) throw new ThreadError(`bad generation name ${JSON.stringify(gen)}`, 400);
-	const manifest: Manifest = { gen, k1: 1, k2: 0, dim: 0, m: 0, vectors: 0, format: 1, profile: "lexical", createdAt: new Date().toISOString(), lex: opts.lex, segments: [], deltas: [], tombstones: [], nextSeq: 1, ...(opts.notes !== undefined ? { notes: opts.notes } : {}) };
-	if (!(await putIfAbsent(store, keys.manifest(gen, 0), JSON.stringify(manifest), "application/json"))) throw new ThreadError(`generation ${gen} already exists`, 409);
-	if (opts.setCurrent !== false) {
-		const cur = await readCurrent(store);
-		const body = currentBody(gen, 0, manifest);
-		if (!cur) await putIfAbsent(store, keys.current(), body, "application/json");
-		else await writable(store).put(keys.current(), body, { ifMatch: cur.etag, contentType: "application/json" });
-	}
+	const asked: Manifest = { gen, k1: 1, k2: 0, dim: 0, m: 0, vectors: 0, format: 1, profile: "lexical", createdAt: new Date().toISOString(), lex: opts.lex, segments: [], deltas: [], tombstones: [], nextSeq: 1, ...(opts.notes !== undefined ? { notes: opts.notes } : {}) };
+	const { manifest } = await claimGeneration(store, asked, [], opts.setCurrent !== false);
+	if (opts.setCurrent !== false) await publishGeneration(store, manifest);
 	return { gen, rev: 0, manifest };
 }
 

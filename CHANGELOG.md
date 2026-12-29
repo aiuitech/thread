@@ -4,6 +4,15 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## Unreleased
+
+- **A creation that stopped before its end is finished by the next one** (TypeScript and Python). `createGeneration`
+  and `createLexicalGeneration` write the manifest first, as the lock on the name. When the process died before the
+  other objects or `idx/current.json` were there, each later try failed with a 409 and an open with a 404. Now the same
+  call with the same options writes what is missing, also for a generation that an older version left like this. With
+  other options or other `means` it is a 409, as is a generation that is complete. `bulkBuild` resumes at its create
+  phase in the same way.
+
 ## 0.2.16 (2026-12-23)
 
 - **`listKeys` pages in UTF-8 byte order** (TypeScript), the order of the key sections and of `after`. Before, it

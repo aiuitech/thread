@@ -1083,6 +1083,49 @@ def _head_has_dense(ctx: WriterContext) -> bool:
     return has_dense(inline)
 
 
+def _asked_for(manifest: dict[str, Any]) -> dict[str, Any]:
+    """What a creator asked for: the date and the notes can differ between two tries."""
+    return {k: v for k, v in manifest.items() if k not in ("createdAt", "notes")}
+
+
+def _claim_generation(store: BlobStore, manifest: dict[str, Any], last: list[str], set_current: bool) -> tuple[dict[str, Any], bool]:
+    """Takes the generation's name for a creator: the create-only put of rev 0's manifest is the lock. A creator that
+    stopped after that put leaves a name that is taken and an index that does not open, so the next one with the same
+    options finishes it. Returns the manifest to go on with, and whether it is an earlier creator's. Everything else
+    is a 409: a later revision exists, the options are not the same, or nothing is missing. `last`: the objects a
+    creator writes last. The TypeScript SDK's `claimGeneration`."""
+    gen = manifest["gen"]
+    if _put_if_absent(store, keys.manifest(gen, 0), dumps(manifest), "application/json"):
+        return manifest, False
+    exists = ThreadError(f"generation {gen} already exists", 409)
+    b = store.get(keys.manifest(gen, 0))
+    # Revisions have no gaps and their manifests stay, so without rev 1 there is no later one.
+    if b is None or store.head(keys.manifest(gen, 1)) is not None:
+        raise exists
+    if not (set_current and store.head(keys.current()) is None) and all(store.head(k) is not None for k in last):
+        raise exists
+    theirs = json.loads(bytes(b))
+    if _asked_for(theirs) != _asked_for(json.loads(dumps(manifest))):
+        raise ThreadError(f"generation {gen} already exists: its creation did not finish, and it had other options "
+                          "(create it with those, or drop it)", 409)
+    return theirs, True
+
+
+def _publish_generation(store: BlobStore, manifest: dict[str, Any]) -> None:
+    """Points `idx/current.json` at rev 0 of a new generation, unless another writer moves the pointer first."""
+    gen = manifest["gen"]
+    cur = _read_current(store)
+    body = current_body(gen, 0, manifest)
+    if cur is None:
+        _put_if_absent(store, keys.current(), body, "application/json")
+        return
+    (cgen, crev), etag = cur
+    # Two creators can finish one generation, and the first can have writes already: never back to rev 0.
+    if cgen == gen and crev > 0 and store.head(keys.manifest(gen, crev)) is not None:
+        return
+    store.put(keys.current(), body, if_match=etag, content_type="application/json")
+
+
 def create_generation(store: BlobStore, gen: str, *, embedding: dict[str, Any] | None = None, dim: int | None = None,
                       lex: dict[str, Any] | None | Literal[False] = None, attrs: Mapping[str, Any] | None = None,
                       profile: str = "edge", defaults: Mapping[str, int] | None = None,
@@ -1095,7 +1138,8 @@ def create_generation(store: BlobStore, gen: str, *, embedding: dict[str, Any] |
     overrides fields, `False` = no automatic compaction). Vectors (or texts, with `embedding` and an embedder) are
     then added with ordinary upserts: they go to delta segments, the Worker's automatic compaction folds them into
     the cell and splits it in two when it passes `maxCellEntries`, so the cell count grows with the data. No k-means
-    build, no PQ codebook: the scan tier is 4-bit (`sq4+sq8`). Returns the manifest."""
+    build, no PQ codebook: the scan tier is 4-bit (`sq4+sq8`). A name that exists is a 409, except when its creation
+    stopped before the end: the same call then finishes it. Returns the manifest."""
     _writable(store)
     if not _GEN_NAME.match(gen):
         raise ThreadError(f"bad generation name {json.dumps(gen)}", 400)
@@ -1136,29 +1180,28 @@ def create_generation(store: BlobStore, gen: str, *, embedding: dict[str, Any] |
     if policy is not None:
         manifest["compaction"] = policy
     manifest.update({"deltas": [], "tombstones": [], "segments": [], "nextSeq": 1, "nextId": 0})
-    # The manifest is the create-only lock: written first, so two creators of the same name cannot both succeed.
-    if not _put_if_absent(store, keys.manifest(gen, 0), dumps(manifest), "application/json"):
-        raise ThreadError(f"generation {gen} already exists", 409)
+    coarse, fine = f"idx/{gen}/coarse.f32", f"idx/{gen}/fine.f32"
     mean_bytes = mean.tobytes()
-    store.put(f"idx/{gen}/coarse.f32", mean_bytes)
-    store.put(f"idx/{gen}/fine.f32", mean_bytes)
+    manifest, resumed = _claim_generation(store, manifest, [coarse, fine, keys.slab(gen, 0), keys.slabs_table(gen, 0)], set_current)
+    theirs = store.get(fine) if resumed else None
+    if theirs is not None and bytes(theirs) != mean_bytes:
+        raise ThreadError(f"generation {gen} already exists: its creation did not finish, and it had other means "
+                          "(create it with those, or drop it)", 409)
+    store.put(coarse, mean_bytes)
+    store.put(fine, mean_bytes)
     store.put(keys.slab(gen, 0), slab)
     store.put(keys.slabs_table(gen, 0), dumps([[int(info[5]), int(info[6]), 0, len(slab)]]), content_type="application/json")
     if set_current:
-        cur = _read_current(store)
-        body = current_body(gen, 0, manifest)
-        if cur is None:
-            _put_if_absent(store, keys.current(), body, "application/json")
-        else:
-            store.put(keys.current(), body, if_match=cur[1], content_type="application/json")
+        _publish_generation(store, manifest)
     return manifest
 
 
 def create_lexical_generation(store: BlobStore, gen: str, lex: dict[str, Any] | None = None, *,
                               set_current: bool = True, notes: Any = None) -> dict[str, Any]:
     """Publishes a lexical-only generation (no dense index: `k2 0, dim 0, vectors 0`) with the given `manifest.lex`
-    configuration as rev 0, so documents can be upserted with texts and searched by text alone. Returns the
-    manifest."""
+    configuration as rev 0, so documents can be upserted with texts and searched by text alone. A name that exists
+    is a 409, except when its creation stopped before `idx/current.json`: the same call then finishes it. Returns
+    the manifest."""
     _writable(store)
     if not _GEN_NAME.match(gen):
         raise ThreadError(f"bad generation name {json.dumps(gen)}", 400)
@@ -1167,15 +1210,9 @@ def create_lexical_generation(store: BlobStore, gen: str, lex: dict[str, Any] | 
                                 "deltas": [], "tombstones": [], "nextSeq": 1}
     if notes is not None:
         manifest["notes"] = notes
-    if not _put_if_absent(store, keys.manifest(gen, 0), dumps(manifest), "application/json"):
-        raise ThreadError(f"generation {gen} already exists", 409)
+    manifest, _ = _claim_generation(store, manifest, [], set_current)
     if set_current:
-        cur = _read_current(store)
-        body = current_body(gen, 0, manifest)
-        if cur is None:
-            _put_if_absent(store, keys.current(), body, "application/json")
-        else:
-            store.put(keys.current(), body, if_match=cur[1], content_type="application/json")
+        _publish_generation(store, manifest)
     return manifest
 
 

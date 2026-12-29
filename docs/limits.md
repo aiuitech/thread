@@ -80,7 +80,7 @@ has one, and a few KB for each text segment. Everything else streams through.
 | The bucket grows after deletes | Files are never changed in place. [Garbage collection](production.md#delete-old-files) removes old ones. |
 | A hybrid score looks tiny, such as 0.03 | It is a rank score, `1 / (60 + rank)` for each list. Use it for order only. |
 | Results differ a little from an exact search | The index is approximate: 95% recall on the 1M benchmark at the default settings. Raise `nprobe` for more. |
-| `createGeneration` fails with 409 | The generation exists. Create is not idempotent by design, so that two creators cannot both succeed. |
+| `createGeneration` fails with 409 | The generation exists. Create is not idempotent by design. Only a creation that stopped before its end is finished by the same call with the same options. |
 | A tokenizer option cannot be changed | The tokenizer is fixed after the first write, because old and new documents must be cut the same way. Build a new generation. |
 
 ## Where to ask
