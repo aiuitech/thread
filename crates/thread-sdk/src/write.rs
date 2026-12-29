@@ -108,7 +108,8 @@ fn system_nonce() -> String {
 pub type Clock = Arc<dyn Fn() -> String + Send + Sync>;
 /// A source of short random strings for the unique sibling of a taken key (8 hex characters by default).
 pub type Nonce = Arc<dyn Fn() -> String + Send + Sync>;
-/// Waits before attempt `n` (from 1) of a commit that lost the race. No wait by default (no runtime is assumed).
+/// Waits after attempt `n` (from 1) of a commit that lost the race, before the next one. Not called after the last attempt.
+/// No wait by default (no runtime is assumed).
 pub type Backoff = Arc<dyn Fn(u32) -> BoxFuture<'static, ()> + Send + Sync>;
 /// Produces one vector per text, for a chunked upsert. The SDK runs no model: this is where an embedding call goes.
 pub type Embedder = Arc<dyn Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync>;
@@ -1926,11 +1927,18 @@ impl Writer {
         }))
     }
 
-    pub(crate) fn lost(&self, conflicts: u32) -> Error {
-        Error::conflict(format!(
-            "{}: lost the manifest race {conflicts} times",
-            self.gen
-        ))
+    /// A commit lost the race: counts it, and waits before the caller builds the revision again on the new head. The
+    /// last attempt gives the error at once, as nothing comes after it to wait for.
+    pub(crate) async fn lost_race(&self, conflicts: &mut u32) -> Result<()> {
+        *conflicts += 1;
+        if *conflicts >= COMMIT_ATTEMPTS {
+            return Err(Error::conflict(format!(
+                "{}: lost the manifest race {conflicts} times",
+                self.gen
+            )));
+        }
+        self.opts.backoff(*conflicts).await;
+        Ok(())
     }
 
     /// Writes an immutable object at `key`, or at a unique sibling `{stem}.{nonce}{ext}` if the key is taken.
@@ -2116,9 +2124,8 @@ impl Writer {
         let mut stale_rev: Option<u64> = None;
         let mut attrs_rev: Option<u64> = None;
         let mut conflicts = 0;
-        let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
-            let mut head = self.read_head(use_list).await?;
+        loop {
+            let mut head = self.read_head(conflicts > 0).await?;
             let rev = head.rev;
             let lex = lex_cfg(&head.json);
             if batch.is_none() {
@@ -2275,12 +2282,12 @@ impl Writer {
             if b.vectors.is_some() && delta.as_ref().is_none_or(|d| d.files_key != files_key) {
                 let routing = self.routing(&head.manifest).await?;
                 let (mut e, mut bytes) = self.encode_delta(&head.manifest, &routing, b, seq)?;
-                if attempt == 1 && !self.put_new(&e.key, &bytes).await? {
+                if conflicts == 0 && !self.put_new(&e.key, &bytes).await? {
                     // A crashed writer's object has the name: a free seq, which the delta holds.
                     seq = self.alloc_seq(seq).await?;
                     (e, bytes) = self.encode_delta(&head.manifest, &routing, b, seq)?;
                     e.key = self.put_unique(&e.key, &bytes).await?;
-                } else if attempt > 1 {
+                } else if conflicts > 0 {
                     e.key = self.put_unique(&e.key, &bytes).await?;
                 }
                 delta = Some(e);
@@ -2295,7 +2302,7 @@ impl Writer {
             if want_seg && seg.as_ref().is_none_or(|s| s.lex_key != lex_key) {
                 let bytes = encode_segment(lex.as_ref().expect("lex"), b)?;
                 let mut key = key_segment(&gen, seq);
-                if attempt > 1 || delta.is_some() {
+                if conflicts > 0 || delta.is_some() {
                     key = self.put_unique(&key, &bytes).await?;
                 } else if !self.put_new(&key, &bytes).await? {
                     seq = self.alloc_seq(seq).await?;
@@ -2431,11 +2438,8 @@ impl Writer {
                     live_count: live,
                 });
             }
-            conflicts += 1;
-            use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(conflicts))
     }
 
     /// Deletes documents by key: the keys that resolve in the head are tombstoned (one set). Nothing is written when
@@ -2451,9 +2455,8 @@ impl Writer {
             return Err(Error::invalid("no keys"));
         }
         let mut conflicts = 0;
-        let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
-            let mut head = self.read_head(use_list).await?;
+        loop {
+            let mut head = self.read_head(conflicts > 0).await?;
             if lex_cfg(&head.json).is_none() {
                 return Err(Error::invalid(
                     "this generation has no lexical configuration (no keys)",
@@ -2526,11 +2529,8 @@ impl Writer {
                     live_count: live,
                 });
             }
-            conflicts += 1;
-            use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(conflicts))
     }
 
     /// Deletes documents by id: one tombstone set.
@@ -2541,9 +2541,8 @@ impl Writer {
         let tb = tomb_bytes(ids);
         let count = tb.len() / 4;
         let mut conflicts = 0;
-        let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
-            let mut head = self.read_head(use_list).await?;
+        loop {
+            let mut head = self.read_head(conflicts > 0).await?;
             let live = if self.tracking() {
                 let hidden: HashSet<u32> = ids.iter().copied().collect();
                 let ix = self.index(&mut head).await?;
@@ -2585,11 +2584,8 @@ impl Writer {
                     live_count: live,
                 });
             }
-            conflicts += 1;
-            use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(conflicts))
     }
 
     /// Merges the segments of the head into one base segment (`seg/base.{rev}.thread`) and commits a revision that
@@ -2611,9 +2607,8 @@ impl Writer {
         let mut held: HashMap<String, Vec<u8>> = HashMap::new();
         let mut read = 0u64;
         let mut conflicts = 0;
-        let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
-            let mut head = self.read_head(use_list).await?;
+        loop {
+            let mut head = self.read_head(conflicts > 0).await?;
             let rev = head.rev;
             let lex = lex_cfg(&head.json)
                 .ok_or_else(|| Error::invalid("this generation has no lexical configuration"))?;
@@ -2839,11 +2834,8 @@ impl Writer {
                     live_count: live,
                 });
             }
-            conflicts += 1;
-            use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(conflicts))
     }
 
     /// Commits a revision whose only change is one manifest field.
@@ -2854,9 +2846,8 @@ impl Writer {
         mut make: impl FnMut(&Head) -> Result<JsonValue>,
     ) -> Result<ConfigureResult> {
         let mut conflicts = 0;
-        let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
-            let mut head = self.read_head(use_list).await?;
+        loop {
+            let mut head = self.read_head(conflicts > 0).await?;
             let config = make(&head)?;
             let mut next = head.inherit();
             next.set(field, config.clone());
@@ -2877,11 +2868,8 @@ impl Writer {
                     current_updated: c.current_updated,
                 });
             }
-            conflicts += 1;
-            use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(conflicts))
     }
 
     /// Commits the attribute schema (`manifest.attrs`) from a schema or a field spec map. A schema only grows.

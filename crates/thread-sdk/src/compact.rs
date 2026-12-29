@@ -33,7 +33,7 @@ use crate::json::JsonValue;
 use crate::revision::get_required;
 use crate::store::{BlobStore, BoxFuture, ByteRange, PutOptions};
 use crate::wire::{keys, parse_slabs_table, IndexFiles, Manifest, SlabRow};
-use crate::write::{json_to_serde, num, Head, Writer, COMMIT_ATTEMPTS};
+use crate::write::{json_to_serde, num, Head, Writer};
 
 // ---- policy and pressure ----
 
@@ -2079,7 +2079,9 @@ impl Writer {
             .collect();
         let mut routing: Option<Routing> = None;
         let mut use_list = false;
-        for attempt in 1..=COMMIT_ATTEMPTS {
+        // Of this commit: a compaction can make several, and `r.conflicts` is of all of them.
+        let mut conflicts = 0;
+        loop {
             let mut head = self.read_head(use_list).await?;
             if head.rev < s.base_rev {
                 // The pointer is behind the manifest that the slice was planned on: its writer stopped between the two.
@@ -2272,9 +2274,8 @@ impl Writer {
             }
             r.conflicts += 1;
             use_list = true;
-            self.opts.backoff(attempt).await;
+            self.lost_race(&mut conflicts).await?;
         }
-        Err(self.lost(r.conflicts))
     }
 
     /// Writes the slab table. A call that stopped before its commit can have left the same one: then it is taken.

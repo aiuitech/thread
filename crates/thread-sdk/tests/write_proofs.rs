@@ -24,7 +24,7 @@ use thread_sdk::{
     BoxFuture, ByteRange, ChunkOptions, Commit, CommitOutcome, Committer, CompactOptions,
     CreateGenerationOptions, CreateLexicalOptions, DeriveOptions, Index, JsonValue,
     LexSearchOptions, MemoryBlobStore, ObjectHead, OpenOptions, PutOptions, StoreCommitter,
-    StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
+    StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions, COMMIT_ATTEMPTS,
 };
 
 // ---- a store that only creates ----
@@ -196,6 +196,87 @@ fn a_commit_that_loses_the_race_is_built_again_and_loses_nothing() {
         block_on(ix.lexical_search("alpha bravo", 10, &LexSearchOptions::default())).unwrap();
     assert_eq!(hits.hits.len(), 5);
     assert_eq!(exact_count(store, "g"), 5);
+}
+
+/// A committer that loses every race before it takes the commits.
+struct Losing(AtomicU64);
+
+impl Committer for Losing {
+    fn commit<'a>(
+        &'a self,
+        store: &'a dyn BlobStore,
+        commit: &'a Commit,
+    ) -> BoxFuture<'a, thread_sdk::Result<CommitOutcome>> {
+        let left = self.0.load(Ordering::SeqCst);
+        if left > 0 {
+            self.0.store(left - 1, Ordering::SeqCst);
+            return Box::pin(async { Ok(CommitOutcome::default()) });
+        }
+        StoreCommitter.commit(store, commit)
+    }
+}
+
+/// Every kind of write has the same rule for a lost race: it builds again after a wait, which gets the number of the
+/// attempt, and it gives up after [`COMMIT_ATTEMPTS`] without a last wait that nothing comes after.
+#[test]
+fn every_write_waits_between_its_attempts_and_not_after_the_last() {
+    type Write = fn(&Writer) -> thread_sdk::Result<u32>;
+    let writes: [(&str, Write); 6] = [
+        ("upsert", |w| {
+            block_on(w.upsert(keyed(&["n/9"], &["note nine"]))).map(|r| r.conflicts)
+        }),
+        ("delete_keys", |w| {
+            block_on(w.delete_keys(&["n/1".into()])).map(|r| r.conflicts)
+        }),
+        ("delete_ids", |w| {
+            block_on(w.delete_ids(&[0])).map(|r| r.conflicts)
+        }),
+        ("compact_segments", |w| {
+            block_on(w.compact_segments(None)).map(|r| r.conflicts)
+        }),
+        ("configure_attrs", |w| {
+            block_on(w.configure_attrs(&json(r#"{"year":{"type":"int","bits":16}}"#)))
+                .map(|r| r.conflicts)
+        }),
+        ("configure_lexical", |w| {
+            block_on(w.configure_lexical(&json(r#"{"text":true,"k1":1.5}"#))).map(|r| r.conflicts)
+        }),
+    ];
+    let last = u64::from(COMMIT_ATTEMPTS) - 1;
+    for (name, write) in writes {
+        for lost in [0, 1, last, last + 1] {
+            let (_, store) = strict();
+            lexical_gen(&store, "g");
+            let w = Writer::new(store.clone(), "g", fixed_options());
+            for i in 0..3 {
+                let k = format!("n/{i}");
+                block_on(w.upsert(keyed(&[k.as_str()], &["a note"]))).unwrap();
+            }
+            let waits: Arc<Mutex<Vec<u32>>> = Arc::default();
+            let seen = waits.clone();
+            let w = Writer::new(
+                store,
+                "g",
+                WriterOptions {
+                    committer: Some(Arc::new(Losing(AtomicU64::new(lost)))),
+                    backoff: Some(Arc::new(move |n| {
+                        seen.lock().unwrap().push(n);
+                        Box::pin(async {})
+                    })),
+                    ..fixed_options()
+                },
+            );
+            let done = write(&w);
+            if lost <= last {
+                assert_eq!(done.unwrap(), lost as u32, "{name}");
+            } else {
+                let e = done.unwrap_err().to_string();
+                assert!(e.contains("lost the manifest race 12 times"), "{name}: {e}");
+            }
+            let expected: Vec<u32> = (1..=lost.min(last) as u32).collect();
+            assert_eq!(*waits.lock().unwrap(), expected, "{name}, {lost} lost");
+        }
+    }
 }
 
 /// A segment compaction builds its merged segment at the head; a delete commits before the compaction does. The

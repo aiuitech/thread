@@ -81,6 +81,8 @@ from source, runs every check and publishes.
 - **A query refuses a multi-range answer that is not what it asked for** (TypeScript and Python, as the Rust SDK does). A
   store that gave one range less left the last hit of a Python query without its payload, and one that gave a shorter
   range cut a payload in both. Rerank records, keyword segments and the cold routing have the same check.
+- **A write that lost its last race fails at once** (Rust). Every write of `Writer` tries a commit 12 times, and calls
+  `WriterOptions::backoff` between two tries. It also waited after the last one, before it gave the conflict.
 
 ## 0.2.16 (2026-12-23)
 
