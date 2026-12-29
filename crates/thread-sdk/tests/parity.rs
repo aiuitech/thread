@@ -13,11 +13,12 @@
 mod common;
 use common::*;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use thread_sdk::{
-    block_on, BlobStore, CountingBlobStore, DirBlobStore, Index, JsonValue, LexSearchOptions,
-    ListKeysOptions, OpenOptions, PrefixedBlobStore, QueryOptions, SearchRequest,
+    block_on, BlobStore, BoxFuture, ByteRange, CountingBlobStore, DirBlobStore, Index, JsonValue,
+    LexSearchOptions, ListKeysOptions, ObjectHead, OpenOptions, PrefixedBlobStore, QueryOptions,
+    SearchRequest, StoreResult,
 };
 
 #[test]
@@ -127,6 +128,65 @@ fn cold_reads_do_not_exceed_the_typescript_sdk() {
         );
         eprintln!("{name} dense: open {open} (TypeScript {ts_open}), query {query} (TypeScript {ts_query}, {ts_spec} with speculation)");
         assert!(open <= ts_open && query <= ts_query, "{name} dense: Rust open {open} query {query}, TypeScript open {ts_open} query {ts_query}");
+    }
+}
+
+/// A store whose reads wait once, and the reads that waited together.
+struct Rounds {
+    inner: DirBlobStore,
+    rounds: Mutex<(usize, Vec<Vec<String>>)>,
+}
+
+impl BlobStore for Rounds {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, StoreResult<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            {
+                let (waiting, rounds) = &mut *self.rounds.lock().unwrap();
+                if *waiting == 0 {
+                    rounds.push(Vec::new());
+                }
+                *waiting += 1;
+                rounds.last_mut().unwrap().push(key.to_string());
+            }
+            let mut waited = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut waited, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+            self.rounds.lock().unwrap().0 -= 1;
+            self.inner.get(key, range).await
+        })
+    }
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
+        self.inner.head(key)
+    }
+}
+
+/// An open waits for the pointer, for the manifest when the pointer has no copy of it, and once for all the rest.
+#[test]
+fn an_open_reads_everything_that_the_manifest_names_together() {
+    for (name, first, objects) in [
+        ("hybrid", vec!["idx/current.json"], 16),
+        ("sq4", vec!["idx/current.json"], 9),
+        ("v1", vec!["idx/current.json", "idx/v1/manifest.json"], 3),
+    ] {
+        let store = Arc::new(Rounds {
+            inner: DirBlobStore::new(root().join(name)),
+            rounds: Mutex::default(),
+        });
+        block_on(Index::open(store.clone(), OpenOptions::default())).unwrap();
+        let rounds = store.rounds.lock().unwrap().1.clone();
+        let (last, before) = rounds.split_last().unwrap();
+        assert_eq!(before.concat(), first, "{name}: {rounds:?}");
+        assert_eq!(last.len(), objects, "{name}: {rounds:?}");
     }
 }
 

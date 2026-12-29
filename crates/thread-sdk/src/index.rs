@@ -15,7 +15,7 @@ use crate::lex::{
     open_segments, DocRecord, KeyPage, LexIndex, LexSearchOptions, LexSearchResult, LexSegment,
     DEFAULT_TRANSIENT_BYTES,
 };
-use crate::revision::{get_required, load_rev_state_after, resolve_target, RevState};
+use crate::revision::{get_required, load_manifest, load_sets, resolve_target, RevState};
 use crate::store::{BlobStore, BoxFuture};
 use crate::wire::{CurrentPointer, Manifest, TombState};
 
@@ -227,21 +227,20 @@ impl Index {
         transient: u64,
         prev: Option<&Index>,
     ) -> Result<Index> {
-        let rev = load_rev_state_after(
-            store.as_ref(),
-            &target.gen,
-            target.rev,
-            target.manifest,
-            prev.map(|p| &p.rev),
-        )
-        .await?;
-        let base = if !rev.manifest.has_dense() {
-            None
-        } else if let Some(b) = prev.and_then(|p| p.base_of(&rev.manifest)) {
-            Some(b)
-        } else {
-            Some(Arc::new(load_base(store.as_ref(), &rev).await?))
-        };
+        let (gen, inline) = (&target.gen, target.manifest);
+        let manifest = load_manifest(store.as_ref(), gen, target.rev, inline).await?;
+        // The routing table is read with the slabs table and the tombstone sets, not after them: one wait less.
+        let held = prev.and_then(|p| p.base_of(&manifest));
+        let missing = (manifest.has_dense() && held.is_none()).then(|| manifest.clone());
+        let base_f: BoxFuture<'_, Result<Option<Arc<Base>>>> = Box::pin(async {
+            match &missing {
+                Some(m) => Ok(Some(Arc::new(load_base(store.as_ref(), m).await?))),
+                None => Ok(held),
+            }
+        });
+        let rev_f = load_sets(store.as_ref(), manifest, prev.map(|p| &p.rev));
+        let (rev, base) = join2(Box::pin(rev_f), base_f).await;
+        let (rev, base) = (rev?, base?);
         let schema = rev
             .manifest
             .attrs

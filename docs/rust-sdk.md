@@ -5,7 +5,7 @@ blob store and gives keyword, vector and hybrid search, documents by id, records
 the same hits, in the same order, as the TypeScript SDK on the same index.
 
 It writes too: it creates generations, upserts, deletes, and compacts the segments and the dense side, with the bytes
-the TypeScript writer gives for the same inputs. It does not yet collect garbage (see the last section).
+the TypeScript writer gives for the same inputs. It does not yet collect garbage (see [Not yet](#not-yet-in-the-rust-sdk)).
 
 ## Add it
 
@@ -126,8 +126,9 @@ requests. Give `list` if you open a generation without `idx/current.json`.
 
 ## Reads
 
-A cold open reads `idx/current.json`, the manifest (unless the pointer carries a copy), the slabs table, the
-tombstone sets and, for a vector index, the routing table and the PQ codebook. Text segments open on the first
+A cold open reads `idx/current.json`, then the manifest (unless the pointer carries a copy), then all the rest
+together: the slabs table, the tombstone sets and, for a vector index, the routing table and the PQ codebook. So it
+waits for the store two times, or three when the pointer has no manifest. Text segments open on the first
 call that needs them, and delta segments on the first vector query. After that, the index keeps what it read:
 segment headers and directories, delta segments up to 40 MB, the routing table.
 
@@ -369,11 +370,23 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 - A pool of workers for a compaction (`pool`): the cells are encoded one after another.
 - Garbage collection, `setCurrent`, `dropGeneration` and the rebuild of vectors into a new generation.
 - `commitMergedSegment` (a segment merged by another process).
-- The embedder of `manifest.embedding`: give vectors, or an `embed` callback.
-- Embedding: give the vector. A text-only `search` runs the keyword list only.
-- A background refresh. Call `refresh()` when you want a newer revision.
-- Packs (`PackedBlobStore`), warm packs, the block cache and the Cache API layer, and speculative reads.
-- Routing tables in f16 or i8 (`routing: "f16"`) and two-level routing trees that the reader loads cold
-  (`tree.bin`). The crate reads the f32 routing table.
-- `metadataPage` and `warm`.
-- Traces and timings in the results.
+- The embedder of `manifest.embedding`: give vectors, or an `embed` callback. A text-only `search` runs the keyword
+  list only.
+
+## Read-path parts of the TypeScript SDK that are not here
+
+Most of them are for a Worker, with its cache, its connection limit and its memory. Open an issue if your program needs
+one.
+
+| Part | What to do in Rust |
+|---|---|
+| Packs (`PackedBlobStore`), base packs, warm packs, and the reads across slabs of a pack | Copy the objects out of the pack |
+| The block cache and the Cache API layer | An open index keeps the segments, the deltas and the routing table that it read. For more, put a cache in your `BlobStore` |
+| The limit of reads in flight (`inflight`) | The crate starts the reads of a step together. A store that must limit or batch them does it itself |
+| Speculative rerank reads | The rerank is one more wait after the scan |
+| Routing tables in f16 or i8 (`routing`), cold tree routing (`tree.bin`), `coldPolicy` | The crate reads the f32 table: `4 * dim` bytes for each cell |
+| A background refresh | Call `refresh()` when you want a newer revision |
+| `metadataPage` | `list_keys`, then `get` of its keys: the key blocks are not read again |
+| `warm` | Run a search |
+| Traces and timings | `CountingBlobStore`, and your own clock |
+| `unpackAttrs` | `AttrSchema::from_json` gives the offset and the bits of each field |

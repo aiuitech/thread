@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::join::{join2, join_all, try_join_all};
 use crate::revision::{get_required, RevState};
 use crate::store::{BlobStore, BoxFuture, ByteRange};
-use crate::wire::{keys, LEGACY_DEFAULTS};
+use crate::wire::{keys, Manifest, LEGACY_DEFAULTS};
 
 /// A filtered query's default `max_nprobe`, as a multiple of `nprobe`.
 pub const FILTER_WIDEN: u32 = 4;
@@ -36,8 +36,7 @@ pub(crate) struct Base {
 }
 
 /// Reads `coarse.f32`, `fine.f32` and the PQ codebook (format 3) of a revision.
-pub(crate) async fn load_base(store: &dyn BlobStore, rev: &RevState) -> Result<Base> {
-    let m = &rev.manifest;
+pub(crate) async fn load_base(store: &dyn BlobStore, m: &Manifest) -> Result<Base> {
     let files = &m.files;
     let coarse_f = get_required(store, &files.coarse);
     let fine_f = get_required(store, &files.fine);
@@ -50,7 +49,7 @@ pub(crate) async fn load_base(store: &dyn BlobStore, rev: &RevState) -> Result<B
     if m.format == 3 && p.is_none() {
         return Err(Error::corrupt(format!(
             "format 3 generation {} has no PQ codebook",
-            rev.gen
+            m.gen
         )));
     }
     let (dim, k1, k2) = (m.dim as usize, m.k1 as usize, m.k2 as usize);

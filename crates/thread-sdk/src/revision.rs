@@ -116,30 +116,36 @@ pub async fn load_rev_state(
     rev: u64,
     inline: Option<Manifest>,
 ) -> Result<RevState> {
-    load_rev_state_after(store, gen, rev, inline, None).await
+    let manifest = load_manifest(store, gen, rev, inline).await?;
+    load_sets(store, manifest, None).await
 }
 
-/// [`load_rev_state`]; the slabs table and the tombstone sets that `prev` read under the same names are not read
-/// again (an object of a generation is never written twice).
-pub(crate) async fn load_rev_state_after(
+/// The manifest of (gen, rev): `inline` when it is that one, else read.
+pub(crate) async fn load_manifest(
     store: &dyn BlobStore,
     gen: &str,
     rev: u64,
     inline: Option<Manifest>,
+) -> Result<Manifest> {
+    if let Some(m) = inline.filter(|m| m.gen == gen && m.rev == rev) {
+        return Ok(m);
+    }
+    let key = keys::manifest(gen, rev);
+    let b = store
+        .get(&key, None)
+        .await?
+        .ok_or_else(|| Error::not_found(format!("no manifest {key}")))?;
+    parse_manifest(&b, gen, rev)
+}
+
+/// The revision of `manifest`: its slabs table and its tombstone sets, read together. Those that `prev` read under
+/// the same names are not read again (an object of a generation is never written twice).
+pub(crate) async fn load_sets(
+    store: &dyn BlobStore,
+    manifest: Manifest,
     prev: Option<&RevState>,
 ) -> Result<RevState> {
-    let prev = prev.filter(|p| p.gen == gen);
-    let manifest = match inline.filter(|m| m.gen == gen && m.rev == rev) {
-        Some(m) => m,
-        None => {
-            let key = keys::manifest(gen, rev);
-            let b = store
-                .get(&key, None)
-                .await?
-                .ok_or_else(|| Error::not_found(format!("no manifest {key}")))?;
-            parse_manifest(&b, gen, rev)?
-        }
-    };
+    let prev = prev.filter(|p| p.gen == manifest.gen);
     let format = manifest.format;
     let cells = manifest.cells();
     let slabs_key = manifest
@@ -214,8 +220,8 @@ pub(crate) async fn load_rev_state_after(
         )));
     }
     Ok(RevState {
-        gen: gen.to_string(),
-        rev,
+        gen: manifest.gen.clone(),
+        rev: manifest.rev,
         manifest,
         slabs,
         tomb: (!sets.is_empty()).then(|| Arc::new(TombState::new(sets))),
