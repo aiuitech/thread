@@ -213,7 +213,9 @@ put: it is the lock on the name. A creator that finds it taken gets a 409, unles
 is the newest revision, and an object is missing, or `setCurrent` is on and there is no `idx/current.json`. It then
 writes the missing objects under the stored manifest, when its own options are the same (`createdAt` and `notes` can
 differ) and `fine.f32`, if it is there, holds the same means. Two creators with the same options at the same moment can
-so both succeed, with one generation; do not run two with different `means` at the same moment.
+so both succeed, with one generation; do not run two with different `means` at the same moment. The pointer moves only
+if it still names the generation that it named at the start (a new revision of that one is fine) and the new generation
+has no write yet. Else it stays, and `currentUpdated` is `false` (TypeScript).
 
 From there the generation grows through the ordinary update path ([update-path.md](update-path.md)):
 

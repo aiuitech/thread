@@ -1088,15 +1088,19 @@ def _asked_for(manifest: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in manifest.items() if k not in ("createdAt", "notes")}
 
 
-def _claim_generation(store: BlobStore, manifest: dict[str, Any], last: list[str], set_current: bool) -> tuple[dict[str, Any], bool]:
+def _claim_generation(store: BlobStore, manifest: dict[str, Any], last: list[str],
+                      set_current: bool) -> tuple[dict[str, Any], bool, str | None]:
     """Takes the generation's name for a creator: the create-only put of rev 0's manifest is the lock. A creator that
     stopped after that put leaves a name that is taken and an index that does not open, so the next one with the same
-    options finishes it. Returns the manifest to go on with, and whether it is an earlier creator's. Everything else
-    is a 409: a later revision exists, the options are not the same, or nothing is missing. `last`: the objects a
-    creator writes last. The TypeScript SDK's `claimGeneration`."""
+    options finishes it. Returns the manifest to go on with, whether it is an earlier creator's, and the generation
+    the pointer named before the claim (for `_publish_generation`). Everything else is a 409: a later revision exists,
+    the options are not the same, or nothing is missing. `last`: the objects a creator writes last. The TypeScript
+    SDK's `claimGeneration`."""
     gen = manifest["gen"]
+    cur = _read_current(store) if set_current else None
+    live = cur[0][0] if cur is not None else None
     if _put_if_absent(store, keys.manifest(gen, 0), dumps(manifest), "application/json"):
-        return manifest, False
+        return manifest, False, live
     exists = ThreadError(f"generation {gen} already exists", 409)
     b = store.get(keys.manifest(gen, 0))
     # Revisions have no gaps and their manifests stay, so without rev 1 there is no later one.
@@ -1108,11 +1112,13 @@ def _claim_generation(store: BlobStore, manifest: dict[str, Any], last: list[str
     if _asked_for(theirs) != _asked_for(json.loads(dumps(manifest))):
         raise ThreadError(f"generation {gen} already exists: its creation did not finish, and it had other options "
                           "(create it with those, or drop it)", 409)
-    return theirs, True
+    return theirs, True, live
 
 
-def _publish_generation(store: BlobStore, manifest: dict[str, Any]) -> None:
-    """Points `idx/current.json` at rev 0 of a new generation, unless another writer moves the pointer first."""
+def _publish_generation(store: BlobStore, manifest: dict[str, Any], live: str | None) -> None:
+    """Points `idx/current.json` at rev 0 of a new generation. `live`: the generation it named when the creation
+    started. Nothing changes when another writer moved the pointer to another generation since, or wrote to this one.
+    A new revision of `live` does not count: the caller asked to replace that generation."""
     gen = manifest["gen"]
     cur = _read_current(store)
     body = current_body(gen, 0, manifest)
@@ -1120,7 +1126,12 @@ def _publish_generation(store: BlobStore, manifest: dict[str, Any]) -> None:
         _put_if_absent(store, keys.current(), body, "application/json")
         return
     (cgen, crev), etag = cur
+    if cgen not in (gen, live):
+        return
     # Two creators can finish one generation, and the first can have writes already: never back to rev 0.
+    # A copied index can hold its newest revision only, so the pointer's is looked for too.
+    if store.head(keys.manifest(gen, 1)) is not None:
+        return
     if cgen == gen and crev > 0 and store.head(keys.manifest(gen, crev)) is not None:
         return
     store.put(keys.current(), body, if_match=etag, content_type="application/json")
@@ -1182,7 +1193,7 @@ def create_generation(store: BlobStore, gen: str, *, embedding: dict[str, Any] |
     manifest.update({"deltas": [], "tombstones": [], "segments": [], "nextSeq": 1, "nextId": 0})
     coarse, fine = f"idx/{gen}/coarse.f32", f"idx/{gen}/fine.f32"
     mean_bytes = mean.tobytes()
-    manifest, resumed = _claim_generation(store, manifest, [coarse, fine, keys.slab(gen, 0), keys.slabs_table(gen, 0)], set_current)
+    manifest, resumed, live = _claim_generation(store, manifest, [coarse, fine, keys.slab(gen, 0), keys.slabs_table(gen, 0)], set_current)
     theirs = store.get(fine) if resumed else None
     if theirs is not None and bytes(theirs) != mean_bytes:
         raise ThreadError(f"generation {gen} already exists: its creation did not finish, and it had other means "
@@ -1192,7 +1203,7 @@ def create_generation(store: BlobStore, gen: str, *, embedding: dict[str, Any] |
     store.put(keys.slab(gen, 0), slab)
     store.put(keys.slabs_table(gen, 0), dumps([[int(info[5]), int(info[6]), 0, len(slab)]]), content_type="application/json")
     if set_current:
-        _publish_generation(store, manifest)
+        _publish_generation(store, manifest, live)
     return manifest
 
 
@@ -1210,9 +1221,9 @@ def create_lexical_generation(store: BlobStore, gen: str, lex: dict[str, Any] | 
                                 "deltas": [], "tombstones": [], "nextSeq": 1}
     if notes is not None:
         manifest["notes"] = notes
-    manifest, _ = _claim_generation(store, manifest, [], set_current)
+    manifest, _, live = _claim_generation(store, manifest, [], set_current)
     if set_current:
-        _publish_generation(store, manifest)
+        _publish_generation(store, manifest, live)
     return manifest
 
 

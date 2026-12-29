@@ -92,3 +92,48 @@ def test_a_slow_creator_does_not_move_the_pointer_back():
     with open_index(store, cache=False) as ix:
         assert ix.rev == 1
         assert len(ix.query(VEC, top_k=1).hits) == 1
+
+
+def creates(store, during):
+    """`during` runs while the creator is at its slab, after the lock and before the pointer."""
+    put = store.put
+
+    def slow(key, data, **kw):
+        if key == keys.slab("g", 0):
+            store.put = put
+            during()
+        return put(key, data, **kw)
+
+    store.put = slow
+    dense(store)
+
+
+def write(store, **kw):
+    with open_index(store, cache=False) as ix:
+        ix.upsert(keys=["a"], texts=["hello"], **kw)
+
+
+@pytest.mark.parametrize("before", [None, "old"])
+@pytest.mark.parametrize("finished", [False, True])
+def test_a_slow_creator_does_not_undo_a_switch(before, finished):
+    store = MemoryBlobStore()
+    if before:
+        create_lexical_generation(store, before)
+
+    def during():
+        if finished:
+            dense(store)
+            write(store, vectors=[VEC])
+        create_lexical_generation(store, "newer")
+
+    creates(store, during)
+    with open_index(store, cache=False) as ix:
+        assert (ix.gen, ix.rev) == ("newer", 0)
+
+
+def test_a_creator_replaces_a_live_generation_that_had_a_write_meanwhile():
+    store = MemoryBlobStore()
+    create_lexical_generation(store, "old", {"text": True})
+    creates(store, lambda: write(store))
+    with open_index(store, cache=False) as ix:
+        assert (ix.gen, ix.rev) == ("g", 0)

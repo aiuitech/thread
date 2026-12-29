@@ -1043,8 +1043,8 @@ export async function createLexicalGeneration(opts: CreateLexicalOptions): Promi
 	writable(store);
 	if (!/^[A-Za-z0-9_.-]+$/.test(gen)) throw new ThreadError(`bad generation name ${JSON.stringify(gen)}`, 400);
 	const asked: Manifest = { gen, k1: 1, k2: 0, dim: 0, m: 0, vectors: 0, format: 1, profile: "lexical", createdAt: new Date().toISOString(), lex: opts.lex, segments: [], deltas: [], tombstones: [], nextSeq: 1, ...(opts.notes !== undefined ? { notes: opts.notes } : {}) };
-	const { manifest } = await claimGeneration(store, asked, [], opts.setCurrent !== false);
-	if (opts.setCurrent !== false) await publishGeneration(store, manifest);
+	const { manifest, live } = await claimGeneration(store, asked, [], opts.setCurrent !== false);
+	if (opts.setCurrent !== false) await publishGeneration(store, manifest, live);
 	return { gen, rev: 0, manifest };
 }
 

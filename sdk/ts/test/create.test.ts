@@ -1,6 +1,6 @@
 /** A creation that stops before its end: the next creator with the same options finishes it. */
 import { describe, expect, it } from "vitest";
-import { createLexicalGeneration, gcGeneration, keys, MemoryBlobStore, type CreateGenerationOptions } from "../src/index.js";
+import { createLexicalGeneration, gcGeneration, keys, MemoryBlobStore, setCurrent, type CreateGenerationOptions } from "../src/index.js";
 import { rng, thread, unitRows } from "./helpers.js";
 
 const DIM = 8;
@@ -120,5 +120,45 @@ describe("a creation that stopped", () => {
 		expect(ix.rev).toBe(1);
 		expect((await ix.query(VEC, { topK: 1 })).hits).toHaveLength(1);
 		ix.close();
+	});
+
+	// `during` runs while the creator is at its slab, after the lock and before the pointer.
+	const creates = async (store: MemoryBlobStore, during: () => Promise<unknown>) => {
+		let first = true;
+		const slow = Object.assign(Object.create(store) as MemoryBlobStore, {
+			put: async (...a: Parameters<MemoryBlobStore["put"]>) => {
+				if (first && a[0] === keys.slab("g", 0)) {
+					first = false;
+					await during();
+				}
+				return store.put(...a);
+			},
+		});
+		return dense(slow);
+	};
+	const live = async (store: MemoryBlobStore) => {
+		const ix = await thread.open({ store, cache: false });
+		ix.close();
+		return [ix.gen, ix.rev];
+	};
+	const lexical = (store: MemoryBlobStore, gen: string) => createLexicalGeneration({ store, gen, lex: { text: true } });
+
+	it.each([
+		["another creator finished it, wrote to it, and switched to a newer one", null, async (s: MemoryBlobStore) => (await dense(s), await works(s, true), await lexical(s, "newer"))],
+		["another generation went live first", null, (s: MemoryBlobStore) => lexical(s, "newer")],
+		["another generation replaced the one that was live", "old", (s: MemoryBlobStore) => lexical(s, "newer")],
+		["it was finished, written to, and the old one is back", "newer", async (s: MemoryBlobStore) => (await dense(s), await works(s, true), await setCurrent(s, { gen: "newer" }))],
+	])("does not undo a switch that came while it was slow: %s", async (_, before, during) => {
+		const store = new MemoryBlobStore();
+		if (before) await lexical(store, before);
+		expect(await creates(store, () => during(store))).toMatchObject({ currentUpdated: false });
+		expect(await live(store)).toEqual(["newer", 0]);
+	});
+
+	it("replaces the live generation also when that one had a write meanwhile", async () => {
+		const store = new MemoryBlobStore();
+		await lexical(store, "old");
+		expect(await creates(store, () => works(store, false))).toMatchObject({ currentUpdated: true });
+		expect(await live(store)).toEqual(["g", 0]);
 	});
 });

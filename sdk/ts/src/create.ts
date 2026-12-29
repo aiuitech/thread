@@ -38,11 +38,13 @@ function askedFor(m: Manifest): string {
  * after that put leaves a name that is taken and an index that does not open, so the next one with the same options
  * finishes it: a rev 0 holds no documents, and its objects follow from the manifest and the means. Returns the
  * manifest to go on with, `resumed` when it is an earlier creator's. Everything else is a 409: a later revision
- * exists, the options are not the same, or nothing is missing. `last`: the objects a creator writes last.
+ * exists, the options are not the same, or nothing is missing. `last`: the objects a creator writes last. `live`: the
+ * generation the pointer named before the claim, for `publishGeneration`.
  */
-export async function claimGeneration(store: BlobStore, manifest: Manifest, last: readonly string[], setCurrent: boolean): Promise<{ manifest: Manifest; resumed: boolean }> {
+export async function claimGeneration(store: BlobStore, manifest: Manifest, last: readonly string[], setCurrent: boolean): Promise<{ manifest: Manifest; resumed: boolean; live: string | null }> {
 	const { gen } = manifest;
-	if (await putIfAbsent(store, keys.manifest(gen, 0), JSON.stringify(manifest), "application/json")) return { manifest, resumed: false };
+	const live = setCurrent ? ((await readCurrent(store))?.cur.gen ?? null) : null;
+	if (await putIfAbsent(store, keys.manifest(gen, 0), JSON.stringify(manifest), "application/json")) return { manifest, resumed: false, live };
 	const exists = new ThreadError(`generation ${gen} already exists`, 409);
 	// Revisions have no gaps and their manifests stay, so without rev 1 there is no later one.
 	const [b, next, current] = await Promise.all([store.get(keys.manifest(gen, 0)), store.head(keys.manifest(gen, 1)), store.head(keys.current())]);
@@ -50,16 +52,23 @@ export async function claimGeneration(store: BlobStore, manifest: Manifest, last
 	if (!(setCurrent && !current) && (await Promise.all(last.map((k) => store.head(k)))).every((h) => h)) throw exists;
 	const theirs = decodeJson<Manifest>(b);
 	if (askedFor(theirs) !== askedFor(manifest)) throw new ThreadError(`generation ${gen} already exists: its creation did not finish, and it had other options (create it with those, or drop it)`, 409);
-	return { manifest: theirs, resumed: true };
+	return { manifest: theirs, resumed: true, live };
 }
 
-/** Points `idx/current.json` at rev 0 of a new generation. False when another writer moved the pointer first. */
-export async function publishGeneration(store: BlobStore, manifest: Manifest): Promise<boolean> {
+/**
+ * Points `idx/current.json` at rev 0 of a new generation. `live`: the generation it named when the creation started.
+ * False when another writer moved the pointer to another generation since, or wrote to this one. A new revision of
+ * `live` does not count: the caller asked to replace that generation.
+ */
+export async function publishGeneration(store: BlobStore, manifest: Manifest, live: string | null): Promise<boolean> {
 	const { gen } = manifest;
 	const cur = await readCurrent(store);
 	const body = currentBody(gen, 0, manifest);
 	if (!cur) return putIfAbsent(store, keys.current(), body, "application/json");
+	if (cur.cur.gen !== gen && cur.cur.gen !== live) return false;
 	// Two creators can finish one generation, and the first can have writes already: never back to rev 0.
+	// A copied index can hold its newest revision only, so the pointer's is looked for too.
+	if (await store.head(keys.manifest(gen, 1))) return false;
 	if (cur.cur.gen === gen && cur.cur.rev > 0 && (await store.head(keys.manifest(gen, cur.cur.rev)))) return false;
 	return (await writable(store).put(keys.current(), body, { ifMatch: cur.etag, contentType: "application/json" })) !== null;
 }
@@ -184,13 +193,13 @@ export async function createGeneration(w: SlabWasm, opts: CreateGenerationOption
 		nextId: 0,
 	};
 	const written = [keys.manifest(gen, 0), `idx/${gen}/coarse.f32`, `idx/${gen}/fine.f32`, ...rows.map((_, cell) => keys.slab(gen, cell)), keys.slabsTable(gen, 0)];
-	const { manifest, resumed } = await claimGeneration(store, asked, [`idx/${gen}/coarse.f32`, `idx/${gen}/fine.f32`, keys.slabsTable(gen, 0), ...rows.map((_, cell) => keys.slab(gen, cell)).slice(-SLAB_BATCH)], opts.setCurrent !== false);
+	const { manifest, resumed, live } = await claimGeneration(store, asked, [`idx/${gen}/coarse.f32`, `idx/${gen}/fine.f32`, keys.slabsTable(gen, 0), ...rows.map((_, cell) => keys.slab(gen, cell)).slice(-SLAB_BATCH)], opts.setCurrent !== false);
 	const w2 = writable(store);
 	const fineKey = `idx/${gen}/fine.f32`;
 	const theirs = resumed ? await store.get(fineKey) : null;
 	if (theirs && !(theirs.byteLength === fineBytes.byteLength && theirs.every((x, i) => x === fineBytes[i]))) throw new ThreadError(`generation ${gen} already exists: its creation did not finish, and it had other means (create it with those, or drop it)`, 409);
 	await Promise.all([w2.put(`idx/${gen}/coarse.f32`, meanBytes), w2.put(fineKey, fineBytes), w2.put(keys.slabsTable(gen, 0), JSON.stringify(rows), { contentType: "application/json" })]);
 	for (let i = 0; i < slabs.length; i += SLAB_BATCH) await Promise.all(slabs.slice(i, i + SLAB_BATCH).map((slab, j) => w2.put(keys.slab(gen, i + j), slab)));
-	const currentUpdated = opts.setCurrent !== false && (await publishGeneration(store, manifest));
+	const currentUpdated = opts.setCurrent !== false && (await publishGeneration(store, manifest, live));
 	return { gen, rev: 0, manifest, keys: written, currentUpdated };
 }

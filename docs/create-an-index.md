@@ -53,7 +53,7 @@ The options that matter:
 | `embedding` | The model: `provider` (`workers-ai`, `openai` or `custom`), `model`, and `dim`, the size of its vectors. [Embedding models](embedding.md) lists every field. |
 | `lex` | The text index. `{}` (the default) indexes text for keyword search. `{ text: true }` also stores the text, so a hit can return it. `null` (Python: `False`) means no text index: ids and vectors only. |
 | `attrs` | A [filter schema](filtering.md), if you know it now. You can add it later. |
-| `setCurrent` | `true` (the default) makes this generation the live one. `false` builds it beside the live one. |
+| `setCurrent` | `true` (the default) makes this generation the live one. `false` builds it beside the live one. If another generation goes live while this one is created, that one stays live. |
 
 `createGeneration` fails with a 409 error if a generation with that name exists. There is one exception: if a creation
 stopped before its end (the process died), make the same call again with the same options, and it finishes the
