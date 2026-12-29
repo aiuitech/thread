@@ -162,7 +162,8 @@ A tombstone set at rev `r` hides every copy of its ids that was written *before*
   Rev-0 slabs (`s = 0`) are hidden by every set. A compaction that read manifest rev `R` writes slabRev
   `R + 1` and has already applied every set with rev <= R, so only newer sets apply to its slabs (this is
   what lets a deleted-then-reinserted id survive compaction). `tombFor(s)` is the union of the sets with
-  rev >= s, built in JS once per (revision, s) and passed to the scan as its skip set.
+  rev >= s, built once per (revision, s) and passed to the scan as its skip set. (The Rust SDK keeps one union for
+  all the slabs, deltas or segments that the same sets hide.)
 - **Delta hit** from a segment with `addedRev = a` is dropped iff its id is in a set with `rev > a`
   (the skip set `tombFor(a + 1)`, the same union the slab path uses). The upsert's own set has
   rev = a, so it hides older copies but not the new one.

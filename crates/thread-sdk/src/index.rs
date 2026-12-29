@@ -217,7 +217,7 @@ impl Index {
             .as_ref()
             .map(AttrSchema::from_json)
             .transpose()?;
-        let tomb = rev.tomb.clone().map(Arc::new);
+        let tomb = rev.tomb.clone();
         // Segments and delta segments are immutable under their keys: keep those the new revision still lists.
         let mut segs = HashMap::new();
         let mut deltas = HashMap::new();

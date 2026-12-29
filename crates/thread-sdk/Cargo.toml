@@ -13,3 +13,8 @@ thread-core = { path = "../thread-core" }
 [dev-dependencies]
 # The parity tests compare scores the TypeScript SDK wrote as shortest round-trip decimals: parse them exactly.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Reads and CPU time of searches on an index with updates and tombstones: `cargo bench -p thread-sdk`.
+[[bench]]
+name = "search"
+harness = false

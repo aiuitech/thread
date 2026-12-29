@@ -1,6 +1,8 @@
 //! Which revision to read, and loading it: `idx/current.json` (or a generation's newest manifest) to (gen, rev),
 //! then the manifest, the slabs table and the tombstone sets.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
 use crate::join::try_join_all;
 use crate::store::{BlobStore, BoxFuture};
@@ -96,7 +98,7 @@ pub struct RevState {
     /// The slabs table (formats 2 and 3, and format 1 when there is one); `None` for a lexical-only generation.
     pub slabs: Option<Vec<SlabRow>>,
     /// `None` when the revision lists no tombstone set.
-    pub tomb: Option<TombState>,
+    pub tomb: Option<Arc<TombState>>,
 }
 
 impl RevState {
@@ -179,6 +181,6 @@ pub async fn load_rev_state(
         rev,
         manifest,
         slabs,
-        tomb: (!sets.is_empty()).then(|| TombState::new(sets)),
+        tomb: (!sets.is_empty()).then(|| Arc::new(TombState::new(sets))),
     })
 }

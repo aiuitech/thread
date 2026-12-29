@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 
 use thread_core::container;
 use thread_core::docs::DocEntry;
+use thread_core::filter::AttrFilter;
 use thread_core::lex::{QueryTerm, Stats, TermInfo, POSTINGS_HEADER_LEN, TERMS_HEADER_LEN};
 use thread_core::segment::Segment;
 use thread_core::source::{Plan, Prefetched, Range, SourceError};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
 
-use crate::attrs::filter_matches;
 use crate::error::{Error, Result};
 use crate::join::{join_all, try_join_all};
 use crate::store::{BlobStore, BoxFuture, ByteRange};
@@ -725,8 +725,22 @@ pub(crate) struct LexIndex {
     config: LexConfig,
     /// Oldest first.
     pub segments: Vec<(SegmentRef, Arc<LexSegment>)>,
+    /// For each segment: [`replaces_older`].
+    replaces: Vec<bool>,
     tomb: Option<Arc<TombState>>,
     tokenizer: Mutex<Tokenizer>,
+}
+
+/// Whether the write of a segment hid the older copies of every document in it: the lexical tombstone set of its
+/// revision has at least as many ids as the segment has documents. An id that is live in an older segment is then not
+/// in this one. False for most merged segments and for a `replace: false` upsert. (One that writes chunks can have a
+/// set of stale chunks; when that is as long as the segment it counts as true, and its ids are new by contract.)
+fn replaces_older(r: &SegmentRef, seg: &LexSegment, tomb: Option<&TombState>) -> bool {
+    let (Some((n, _)), Some(tomb)) = (seg.meta_docs, tomb) else {
+        return false;
+    };
+    tomb.set_of_segment(r.added_rev)
+        .is_some_and(|ids| ids.len() as u64 >= n)
 }
 
 impl LexIndex {
@@ -743,8 +757,13 @@ impl LexIndex {
             .map_err(|e| Error::invalid(format!("tokenizer: {e}")))?;
         let tokenizer =
             Tokenizer::new(&cfg).map_err(|e| Error::invalid(format!("tokenizer: {e}")))?;
+        let replaces = segments
+            .iter()
+            .map(|(r, seg)| replaces_older(r, seg, tomb.as_deref()))
+            .collect();
         Ok(LexIndex {
             config,
+            replaces,
             segments,
             tomb,
             tokenizer: Mutex::new(tokenizer),
@@ -785,6 +804,7 @@ impl LexIndex {
         if opts.filter.is_empty() {
             return self.search_unfiltered(text, k, opts.ids.as_deref()).await;
         }
+        let filter = AttrFilter::from_words(&opts.filter)?;
         let mut attrs_of: HashMap<u32, u32> = HashMap::new();
         let mut depth = opts.filter_depth.unwrap_or((4 * k).max(32)).max(k);
         let max_depth = opts.max_depth.unwrap_or(1 << 16).max(depth);
@@ -801,18 +821,18 @@ impl LexIndex {
                 .filter(|id| !attrs_of.contains_key(id))
                 .collect();
             if !unknown.is_empty() {
-                let (found, dio) = self.docs(&unknown, false, None).await?;
+                let (found, dio) = self.attrs(&unknown, &raw.seg_hint).await?;
                 io.add(dio);
                 for id in unknown {
-                    attrs_of.insert(id, found.get(&id).map_or(0, |d| d.attrs));
+                    attrs_of.insert(id, found.get(&id).copied().unwrap_or(0));
                 }
             }
-            let mut hits = Vec::new();
-            for h in &raw.hits {
-                if filter_matches(&opts.filter, attrs_of[&h.id])? {
-                    hits.push(*h);
-                }
-            }
+            let mut hits: Vec<LexHit> = raw
+                .hits
+                .iter()
+                .copied()
+                .filter(|h| filter.as_ref().is_none_or(|f| f.matches(attrs_of[&h.id])))
+                .collect();
             let dropped = raw.hits.len() - hits.len();
             if hits.len() >= k || raw.hits.len() < depth || depth >= max_depth {
                 hits.truncate(k);
@@ -911,15 +931,12 @@ impl LexIndex {
         }
         let w: Vec<f32> = distinct.iter().map(|t| weights[t]).collect();
         let (k1, b) = (self.config.k1, self.config.b);
-        let tombs: Vec<Option<Tombstones>> = lex
+        let tombs: Vec<Option<Arc<Tombstones>>> = lex
             .iter()
             .map(|&i| {
-                let ids = self
-                    .tomb
-                    .as_ref()
-                    .map(|t| t.for_segment(self.segments[i].0.added_rev))
-                    .unwrap_or_default();
-                (!ids.is_empty()).then(|| Tombstones::from_ids(&ids))
+                self.tomb
+                    .as_ref()?
+                    .for_segment(self.segments[i].0.added_rev)
             })
             .collect();
         let scores: Vec<BoxFuture<'_, Result<Option<(Vec<(u32, f32)>, LexIo)>>>> = lex
@@ -928,7 +945,7 @@ impl LexIndex {
             .map(|(j, &i)| {
                 let seg = &self.segments[i].1;
                 let (inf, dfs, w, skip, allow) =
-                    (&infos[j], &dfs, &w, tombs[j].as_ref(), allow.as_ref());
+                    (&infos[j], &dfs, &w, tombs[j].as_deref(), allow.as_ref());
                 Box::pin(async move {
                     if inf.iter().all(Option::is_none) {
                         return Ok(None);
@@ -996,23 +1013,12 @@ impl LexIndex {
         if unique.is_empty() {
             return Ok((out, io));
         }
-        let mut reqs: Vec<(usize, Vec<u32>)> = Vec::new();
-        for (i, (r, seg)) in self.segments.iter().enumerate() {
-            if !seg.has_docs {
-                continue;
+        let reqs = self.docs_requests(&unique, |i, id, added_rev| {
+            match hint.and_then(|h| h.get(&id)) {
+                Some(&h) => i == h,
+                None => !self.hides(id, added_rev),
             }
-            let want: Vec<u32> = unique
-                .iter()
-                .copied()
-                .filter(|id| match hint.and_then(|h| h.get(id)) {
-                    Some(&h) => i == h,
-                    None => !self.hides(*id, r.added_rev),
-                })
-                .collect();
-            if !want.is_empty() {
-                reqs.push((i, want));
-            }
-        }
+        });
         self.docs_pass(&reqs, with_text, &mut out, &mut io).await?;
         if let Some(hint) = hint.filter(|h| !h.is_empty()) {
             let missed: Vec<u32> = unique
@@ -1021,25 +1027,68 @@ impl LexIndex {
                 .filter(|id| !out.contains_key(id) && hint.contains_key(id))
                 .collect();
             if !missed.is_empty() {
-                let mut fallback = Vec::new();
-                for (i, (r, seg)) in self.segments.iter().enumerate() {
-                    if !seg.has_docs {
-                        continue;
-                    }
-                    let want: Vec<u32> = missed
-                        .iter()
-                        .copied()
-                        .filter(|id| i > hint[id] && !self.hides(*id, r.added_rev))
-                        .collect();
-                    if !want.is_empty() {
-                        fallback.push((i, want));
-                    }
-                }
+                let fallback = self.docs_requests(&missed, |i, id, added_rev| {
+                    i > hint[&id] && !self.hides(id, added_rev)
+                });
                 self.docs_pass(&fallback, with_text, &mut out, &mut io)
                     .await?;
             }
         }
         Ok((out, io))
+    }
+
+    /// The attribute words of the hits `ids`: of the newest live copy of each, as [`Self::docs`] without a hint finds
+    /// it; an id without a live entry is absent. A hit is live in the segment its score came from (`hint`), so only
+    /// that segment is read, and the newer ones that can hold another copy ([`replaces_older`]). The others are read
+    /// for an id with no entry there.
+    async fn attrs(
+        &self,
+        ids: &[u32],
+        hint: &HashMap<u32, usize>,
+    ) -> Result<(HashMap<u32, u32>, LexIo)> {
+        let mut io = LexIo::default();
+        let mut out = HashMap::new();
+        let first = |i: usize, id: u32| {
+            hint.get(&id)
+                .is_none_or(|&h| i == h || (i > h && !self.replaces[i]))
+        };
+        let reqs = self.docs_requests(ids, |i, id, added_rev| {
+            first(i, id) && !self.hides(id, added_rev)
+        });
+        self.docs_pass(&reqs, false, &mut out, &mut io).await?;
+        let missed: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|id| !out.contains_key(id))
+            .collect();
+        let rest = self.docs_requests(&missed, |i, id, added_rev| {
+            !first(i, id) && !self.hides(id, added_rev)
+        });
+        self.docs_pass(&rest, false, &mut out, &mut io).await?;
+        Ok((out.into_iter().map(|(id, d)| (id, d.attrs)).collect(), io))
+    }
+
+    /// For each segment with a `docs` section: the ids that `wants(segment position, id, added_rev)` asks of it.
+    fn docs_requests(
+        &self,
+        ids: &[u32],
+        wants: impl Fn(usize, u32, u64) -> bool,
+    ) -> Vec<(usize, Vec<u32>)> {
+        let mut reqs = Vec::new();
+        for (i, (r, seg)) in self.segments.iter().enumerate() {
+            if !seg.has_docs {
+                continue;
+            }
+            let want: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|&id| wants(i, id, r.added_rev))
+                .collect();
+            if !want.is_empty() {
+                reqs.push((i, want));
+            }
+        }
+        reqs
     }
 
     /// Reads every request concurrently and takes the results newest segment first (the first copy wins).

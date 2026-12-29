@@ -17,6 +17,18 @@ from source, runs every check and publishes.
   and dropped them. Now it reads only what the switch needs, and `index.warm()` reads nothing there. A cache under a
   wrapper is found through the wrapper's `inner`. **A custom store that keeps reads itself, or that hides a cache, must
   set the new optional `keepsReads` (TypeScript) / `keeps_reads` (Python)**, or it is not warmed.
+- **A filtered keyword search reads fewer segments** (TypeScript, Python and Rust). For the attribute words of its
+  candidates it reads the segment that each was scored in, and a newer one only when that can hold another live copy
+  (a `replace: false` upsert, most merged segments). Before, it asked every segment. The results are the same. On a
+  base of 20,000 documents with four upserts of 4,000, a search whose hits are all in the base makes 3 requests
+  (before: 7), and a warm search for 1,000 hits takes about half the time.
+- **Tombstone unions are kept in a snapshot** (Rust). Before, each probed slab, delta segment and text segment sorted
+  all the matching sets again. With 100,000 tombstones in 48 sets, a query with `nprobe` 32 takes 6.5 ms on a new
+  snapshot and 0.13 ms after that (before: 47 ms each time). The Rust SDK also parses the filter of a keyword search
+  once, not per candidate.
+- **Rust API**: `wire::TombState::for_slab`, `for_delta` and `for_segment` return `Option<Arc<Tombstones>>`, its
+  sets are read with `sets()`, it is not `Clone`, and `RevState::tomb` is an `Option<Arc<TombState>>`. A keyword
+  search with filter words that do not parse is an error also when nothing matches the text.
 
 ## 0.2.16 (2026-12-23)
 

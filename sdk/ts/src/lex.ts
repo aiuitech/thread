@@ -17,7 +17,7 @@ import { newTrace, nowMs, phaseStat, snapTrace } from "./store.js";
 import { envelope, ioOf, Kernels, mergeKernels, phaseSpan, shiftSpans, type TraceEnvelope, type TraceSpan } from "./trace.js";
 import type * as W from "./wasm/thread.js";
 import { filterMatches } from "./attrs.js";
-import { parseHits, tombForSegment, tombHides, ThreadError, type ResolvedLexConfig, type SegmentRef, type TombState } from "./wire.js";
+import { hidesLexical, parseHits, tombForSegment, tombHides, ThreadError, type ResolvedLexConfig, type SegmentRef, type TombState } from "./wire.js";
 
 export interface Range {
 	offset: number;
@@ -562,11 +562,23 @@ export interface DocRecord {
 }
 
 /**
+ * For each segment: whether its write hid the older copies of every document in it: the lexical tombstone set of its
+ * revision has at least as many ids as the segment has documents. An id that is live in an older segment is then not
+ * in this one. False for a `replace: false` upsert and for most merged segments.
+ */
+const replacesOlder = (segments: readonly { ref: SegmentRef; seg: LexSegment }[], tomb: TombState | null): boolean[] => {
+	const setLen = new Map(tomb?.sets.filter(hidesLexical).map((s) => [s.rev, s.ids.length]));
+	return segments.map(({ ref, seg }) => (setLen.get(ref.addedRev) ?? -1) >= (seg.info?.docs?.n ?? Infinity));
+};
+
+/**
  * The lexical index of one revision: its segments, tokenizer and tombstones. Built by `ThreadIndex` per revision;
  * segment handles are shared across revisions by key.
  */
 export class LexIndex {
 	readonly tokenizer: W.LexTokenizer;
+	/** `replacesOlder` of the segments. */
+	private readonly replaces: boolean[];
 	constructor(
 		readonly w: typeof W,
 		readonly config: ResolvedLexConfig,
@@ -575,6 +587,7 @@ export class LexIndex {
 		readonly tomb: TombState | null,
 	) {
 		this.tokenizer = new w.LexTokenizer(JSON.stringify(config.tokenizer ?? {}));
+		this.replaces = replacesOlder(segments, tomb);
 	}
 
 	get hasLex(): boolean {
@@ -634,7 +647,7 @@ export class LexIndex {
 			if (unknown.length) {
 				const tA = nowMs();
 				const trA = snapTrace(trace);
-				const found = await this.attrs(unknown, trace, raw.stats.io);
+				const found = await this.attrs(unknown, trace, raw.stats.io, segHintOf(raw));
 				for (const id of unknown) attrsOf.set(id, found.get(id) ?? 0);
 				spans.push(phaseSpan("attrs", tA - tt0, phaseStat(nowMs() - tA, trace, trA)));
 			}
@@ -670,10 +683,13 @@ export class LexIndex {
 		}
 	}
 
-	/** The attrs words of `ids` through the `docs` sections (newest live copy); ids without an entry are absent. */
-	async attrs(ids: readonly number[], trace?: BlobTrace, io?: LexIo): Promise<Map<number, number>> {
+	/**
+	 * The attrs words of `ids` through the `docs` sections (newest live copy); ids without an entry are absent.
+	 * `segHint`: the segment of a live copy of an id (it saves reads and does not change the result).
+	 */
+	async attrs(ids: readonly number[], trace?: BlobTrace, io?: LexIo, segHint?: ReadonlyMap<number, number>): Promise<Map<number, number>> {
 		const out = new Map<number, number>();
-		const r = await this.docs(ids, { trace });
+		const r = await this.docs(ids, { trace, segHint, newest: true });
 		if (io) {
 			io.rounds += r.io.rounds;
 			io.ranges += r.io.ranges;
@@ -756,9 +772,10 @@ export class LexIndex {
 	/**
 	 * Resolves ids through the `docs` sections, newest segment first (the live copy of a replaced id is the newest
 	 * one not hidden by a later tombstone set). Runs candidate segments concurrently while preserving newest-wins
-	 * semantics. Ids with no live entry are absent from the result.
+	 * semantics. Ids with no live entry are absent from the result. A `segHint` names the segment to read for an id;
+	 * with `newest`, the newer segments that can hold another live copy are read too, and the newest copy wins.
 	 */
-	async docs(ids: readonly number[], opts: { text?: boolean; drain?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number> } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
+	async docs(ids: readonly number[], opts: { text?: boolean; drain?: boolean; trace?: BlobTrace; segHint?: ReadonlyMap<number, number>; newest?: boolean } = {}): Promise<{ docs: Map<number, DocRecord>; io: LexIo }> {
 		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
 		const out = new Map<number, DocRecord>();
 		const unique = [...new Set(ids)];
@@ -805,14 +822,15 @@ export class LexIndex {
 		};
 		// Query candidate segments concurrently. When a lexical segHint identifies the live segment holding an id
 		// (with `hasDocs`), query that segment directly so multi-segment indexes avoid reading `docs` from every
-		// newer segment that does not hold the id. Fall back to newer live segments if a hinted id is missing.
+		// newer segment that does not hold the id. Fall back to the other live segments if a hinted id is missing: the
+		// newer ones, and with `newest` the older ones too.
 		const primary: { want: number[]; signal: { aborted: boolean }; p: Promise<{ want: number[]; got: ({ id: number; meta: string; text: string | null; attrs: number } | null)[]; segIo: LexIo }> }[] = [];
 		for (let i = 0; i < this.segments.length; i++) {
 			const { ref, seg } = this.segments[i];
 			if (!seg.hasDocs) continue;
 			const want = unique.filter((id) => {
 				const hinted = hint?.get(id);
-				if (hinted !== undefined) return i === hinted;
+				if (hinted !== undefined && (!opts.newest || i <= hinted || this.replaces[i])) return i === hinted;
 				return !tombHides(this.tomb, id, ref.addedRev);
 			});
 			if (want.length) {
@@ -828,7 +846,7 @@ export class LexIndex {
 				for (let i = 0; i < this.segments.length; i++) {
 					const { ref, seg } = this.segments[i];
 					if (!seg.hasDocs) continue;
-					const want = missed.filter((id) => i > hint.get(id)! && !tombHides(this.tomb, id, ref.addedRev));
+					const want = missed.filter((id) => (opts.newest || i > hint.get(id)!) && !tombHides(this.tomb, id, ref.addedRev));
 					if (want.length) {
 						const signal = { aborted: false };
 						fallback.push({ want, signal, p: querySeg(i, want, signal) });

@@ -249,11 +249,16 @@ matching candidates.
 
 Postings carry no attrs (that would cost bytes on every posting of every term), so a text query filters after
 scoring: the BM25 list is taken deeper than `k` (first `max(4 k, 32)`), each candidate's word is resolved through
-the `docs` store (one bucket read per hit, coalesced, newest live copy, the same lookup `docs: true` does), the
+the `docs` store (one bucket read per hit, coalesced, newest live copy), the
 non-matching candidates are dropped, and the list deepens by 4x until `k` match, the postings are exhausted or
 `maxDepth` (65 536) is reached. Deeper lists cost heap size and docs lookups only: the posting lists of the query's
 terms are read whole in any case. A hybrid search compiles the filter once and applies it to both lists before
 fusion, so the fused result holds matching ids only.
+
+The lookup of the words reads the segment that a candidate was scored in, and not the older ones. It reads a newer
+segment only when that segment can hold another live copy of the candidate: when it has no tombstone set of its own
+revision that is at least as long as the segment. So the segments of `replace: false` upserts and most merged
+segments are read too, and the segments of other upserts are not.
 
 `DocRecord` carries the word (`attrs`), so a hit resolved with `docs: true` can be decoded with `unpackAttrs`
 without another read.

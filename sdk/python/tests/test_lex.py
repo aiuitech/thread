@@ -20,6 +20,7 @@ from thread_sdk import (
     keys,
     open_index,
 )
+from thread_sdk.attrs import filter_matches
 from thread_sdk.lex import LexIo, LexSegment
 from thread_sdk.store import BlobTrace
 
@@ -473,3 +474,92 @@ def test_compaction_checks_the_winning_delete_on_retry(mode):
             with pytest.raises(ThreadError) as e:
                 ix.compact_segments(max_input_bytes=1 << 20)
             assert e.value.status == (404 if mode == "missing" else 500)
+
+
+# ---------- the filter of a keyword search ----------
+
+
+def _put(ix, word: str, ids, dead=(), **kw):
+    """Documents `ids` with a word of their own set, a shared word, and `deleted` for the ids in `dead`."""
+    ids = list(ids)
+    kw.setdefault("attrs", [{"deleted": i in dead} for i in ids])
+    ix.upsert(ids, texts=[f"{word} shared common{i % 3}" for i in ids], **kw)
+
+
+def _filter_index(gen: str):
+    store = MemoryBlobStore()
+    create_lexical_generation(store, gen, {"docs": True, "text": True})
+    ix = open_index(store, cache=False, refresh_interval=0)
+    ix.configure_attrs(deleted="bool")
+    return store, ix
+
+
+def test_a_filter_reads_a_newer_segment_only_when_it_can_hold_another_copy():
+    store, ix = _filter_index("fr")
+    # The ids interleave: the directory of a `docs` section does not exclude the ids of another segment.
+    _put(ix, "oldest", range(0, 200, 4))
+    _put(ix, "middle", range(1, 200, 4))
+    _put(ix, "newest", range(2, 200, 4))
+    _put(ix, "appended", range(3, 200, 4), replace=False)
+    segments = [s["key"] for s in ix.segments]
+    ix.close()
+
+    class Spy(MemoryBlobStore):
+        def get(self, key, *a, **kw):
+            seen.append(key)
+            return super().get(key, *a, **kw)
+
+        def get_ranges(self, key, *a, **kw):
+            seen.append(key)
+            return super().get_ranges(key, *a, **kw)
+
+    spy = Spy()
+    spy.objects = store.objects
+    seen: list[str] = []
+
+    def reads(text: str, flt):
+        """The reads of each segment by one search on a new handle that keeps no bytes."""
+        with open_index(spy, cache=False, refresh_interval=0, lex_transient_bytes=0) as reader:
+            seen.clear()
+            assert len(reader.lexical_search(text, 100, filter=flt).hits) == 50
+            return [seen.count(k) for k in segments]
+
+    def read_for_filter(text: str):
+        return [n > p for n, p in zip(reads(text, {"deleted": False}), reads(text, None))]
+
+    # The last segment has no tombstone set (`replace=False`), so it can hold a newer copy of any id.
+    assert read_for_filter("oldest") == [True, False, False, True]
+    assert read_for_filter("newest") == [False, False, True, True]
+    assert read_for_filter("appended") == [False, False, False, True]
+
+
+def test_a_filter_gives_what_the_newest_live_copies_say_after_updates_across_segments():
+    _, ix = _filter_index("fe")
+    live_filter = {"deleted": False}
+
+    def check():
+        words = ix.compile_filter(live_filter)
+        for text in ["w0", "w2", "w5 shared", "shared", "common1", "w1 w3 w8", "none"]:
+            every = ix.lexical_search(text, 1000).hits
+            docs = ix.docs([h.id for h in every])
+            live = [h for h in every if filter_matches(words, docs[h.id].attrs if h.id in docs else 0)]
+            for k in (5, 20, 1000):
+                assert ix.lexical_search(text, k, filter=live_filter).hits == live[:k]
+
+    steps = [
+        lambda: _put(ix, "w0", range(0, 60), range(0, 40)),
+        lambda: _put(ix, "w1", range(60, 90)),
+        lambda: _put(ix, "w2", range(5, 25), [20, 21]),  # new copies, some deleted and some live again
+        lambda: _put(ix, "w3", range(90, 120), [95], replace=False),
+        # Known ids without tombstones: two live copies, and the newest one decides.
+        lambda: _put(ix, "w4", [1, 30, 31, 61], [30, 61], replace=False),
+        lambda: ix.delete([40, 41, 100]),
+        lambda: _put(ix, "w5", [42, 62, 96], scope="lexical", attrs=None),
+        lambda: ix.compact_segments(sum(s["bytes"] for s in ix.segments[:3]) + 4 * 400),
+        lambda: _put(ix, "w8", [1, *range(28, 34), 61], [33]),  # one live copy of each again
+        lambda: ix.compact_segments(),
+        lambda: _put(ix, "w0", [2, 200], [2]),
+    ]
+    for step in steps:
+        step()
+        check()

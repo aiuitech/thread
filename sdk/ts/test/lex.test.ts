@@ -4,6 +4,7 @@
  * compaction, refresh on another handle and a wasm reset.
  */
 import { describe, expect, it } from "vitest";
+import { filterMatches } from "../src/attrs.js";
 import { createLexicalGeneration, isMissingRanges, keys, LexSegment, MemoryBlobStore, ThreadError, type Manifest } from "../src/index.js";
 import { buildGen, rng, thread, unitRows, w } from "./helpers.js";
 
@@ -785,5 +786,91 @@ describe("LexSegment paging", () => {
 		await expect(reader.docs([1])).rejects.toThrow("newest segment failed");
 		releaseOld();
 		reader.close();
+	});
+
+	describe("the filter of a keyword search", () => {
+		/** Documents `ids` with a word of their own set (`w`), a shared word, and `deleted` for the ids in `dead`. */
+		const put = (w: string, ids: number[], dead: number[] = []) => ({
+			ids,
+			texts: ids.map((id) => `${w} shared common${id % 3}`),
+			attrs: ids.map((id) => ({ deleted: dead.includes(id) })),
+		});
+		const seq = (a: number, b: number) => Array.from({ length: b - a }, (_, i) => a + i);
+		const create = async (gen: string) => {
+			const store = new MemoryBlobStore();
+			await createLexicalGeneration({ store, gen, lex: { docs: true, text: true } });
+			const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+			await ix.configureAttrs({ deleted: "bool" });
+			return { store, ix };
+		};
+
+		it("reads the segment of the hits, and a newer one only when it can hold another copy", async () => {
+			const { store, ix } = await create("fr");
+			await ix.upsert(put("oldest", seq(0, 50)));
+			await ix.upsert(put("middle", seq(50, 100)));
+			await ix.upsert(put("newest", seq(100, 150)));
+			await ix.upsert({ ...put("appended", seq(150, 200)), replace: false });
+			const keys = ix.segments.map((s) => s.key);
+			ix.close();
+			/** The reads of each segment by one search on a new handle that keeps no bytes. */
+			const reads = async (text: string, filtered: boolean) => {
+				const n = keys.map(() => 0);
+				const seen = (key: string) => {
+					if (keys.includes(key)) n[keys.indexOf(key)]++;
+				};
+				const spy = Object.assign(Object.create(store) as MemoryBlobStore, {
+					get: (...a: Parameters<MemoryBlobStore["get"]>) => (seen(a[0]), store.get(...a)),
+					getRanges: (...a: Parameters<MemoryBlobStore["getRanges"]>) => (seen(a[0]), store.getRanges(...a)),
+				});
+				const reader = await thread.open({ store: spy, cache: false, refreshInterval: 0, lexTransientBytes: 0 });
+				const r = await reader.lexicalSearch(text, 100, filtered ? { filter: reader.compileFilter({ deleted: false }) } : {});
+				expect(r.hits.length).toBe(50);
+				reader.close();
+				return n;
+			};
+			const readForFilter = async (text: string) => {
+				const plain = await reads(text, false);
+				return (await reads(text, true)).map((n, i) => n > plain[i]);
+			};
+			// The last segment has no tombstone set (`replace: false`), so it can hold a newer copy of any id.
+			expect(await readForFilter("oldest")).toEqual([true, false, false, true]);
+			expect(await readForFilter("newest")).toEqual([false, false, true, true]);
+			expect(await readForFilter("appended")).toEqual([false, false, false, true]);
+		});
+
+		it("gives what the newest live copies say, after updates across segments", async () => {
+			const { ix } = await create("fe");
+			const check = async () => {
+				const filter = ix.compileFilter({ deleted: false });
+				for (const text of ["w0", "w2", "w5 shared", "shared", "common1", "w1 w3 w8", "none"]) {
+					const all = await ix.lexicalSearch(text, 1000);
+					const docs = (await ix.docs(all.hits.map((h) => h.id))).docs;
+					const live = all.hits.filter((h) => filterMatches(filter, docs.get(h.id)?.attrs ?? 0));
+					for (const [k, filterDepth] of [[5, 5], [20, undefined], [1000, undefined]] as const) {
+						const got = await ix.lexicalSearch(text, k, { filter, filterDepth });
+						expect(got.hits).toEqual(live.slice(0, k));
+					}
+				}
+			};
+			const steps: (() => Promise<unknown>)[] = [
+				() => ix.upsert(put("w0", seq(0, 60), seq(0, 10))),
+				() => ix.upsert(put("w1", seq(60, 90))),
+				() => ix.upsert(put("w2", seq(5, 25), [20, 21])), // new copies, some deleted and some live again
+				() => ix.upsert({ ...put("w3", seq(90, 120), [95]), replace: false }),
+				// Known ids without tombstones: two live copies, and the newest one decides.
+				() => ix.upsert({ ...put("w4", [1, 30, 31, 61], [30, 61]), replace: false }),
+				() => ix.delete([40, 41, 100]),
+				() => ix.upsert({ ...put("w5", [40, 62, 96]), scope: "lexical", attrs: undefined }),
+				() => ix.compactSegments({ maxInputBytes: ix.segments.slice(0, 3).reduce((n, s) => n + s.bytes, 4 * 400) }),
+				() => ix.upsert(put("w8", [1, ...seq(28, 34), 61], [33])), // one live copy of each again
+				() => ix.compactSegments(),
+				() => ix.upsert(put("w0", [2, 200], [2])),
+			];
+			for (const step of steps) {
+				await step();
+				await check();
+			}
+			ix.close();
+		});
 	});
 });

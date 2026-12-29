@@ -20,7 +20,7 @@ import time
 from array import array
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
 from . import _native
 from ._native import MissingRanges
@@ -196,6 +196,8 @@ class LexSearchResult:
     found: int
     #: `{segments, num_docs, total_len, df: {token: corpus df}, io: {rounds, ranges, bytes}, ms}`.
     stats: dict[str, Any]
+    #: For each hit, the position of the segment its score came from (internal).
+    seg_hint: dict[int, int] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass
@@ -220,6 +222,14 @@ class DocRecord:
     attrs: int = 0
 
 
+def _replaces_older(segments: list[LexSegment], tomb: TombState | None) -> list[bool]:
+    """For each segment: whether its write hid the older copies of every document in it: the lexical tombstone set of its
+    revision has at least as many ids as the segment has documents. An id that is live in an older segment is then
+    not in this one. False for a `replace=False` upsert and for most merged segments."""
+    set_len = {rev: len(ids) for rev, ids in tomb.lexical()} if tomb else {}
+    return [set_len.get(s.ref["addedRev"], -1) >= s.ref.get("count", float("inf")) for s in segments]
+
+
 class LexIndex:
     """The lexical index of one revision: its segments (oldest first), tokenizer and tombstones."""
 
@@ -229,6 +239,7 @@ class LexIndex:
         self.segments = segments
         self.tomb = tomb
         self.io_pool = io_pool
+        self._replaces = _replaces_older(segments, tomb)
         self.tokenizer = _native.LexTokenizer(json.dumps(config.tokenizer or {}, separators=(",", ":")))
 
     @property
@@ -289,7 +300,7 @@ class LexIndex:
             if unknown:
                 t_a = time.perf_counter()
                 tr_a = trace.as_dict()
-                found, io = self.docs(unknown, trace=trace)
+                found, io = self.docs(unknown, trace=trace, seg_hint=raw.seg_hint)
                 raw.stats["io"] = {k_: raw.stats["io"][k_] + v for k_, v in io.as_dict().items()}
                 for i in unknown:
                     attrs_of[i] = found[i].attrs if i in found else 0
@@ -376,13 +387,18 @@ class LexIndex:
         spans.append(phase_span("score", (t_s - t0) * 1000, phase_stat((time.perf_counter() - t_s) * 1000, trace, tr_s)))
         # Ids are unique across live segments (older copies of a replaced id are tombstoned); keep the best anyway.
         best: dict[int, float] = {}
-        for p in packed:
+        hint: dict[int, int] = {}
+        positions = [i for i, s in enumerate(self.segments) if s.has_lex]
+        for i, p in zip(positions, packed):
             if p:
                 for h in parse_hits(p):
                     if best.get(h.id, float("-inf")) < h.score:
                         best[h.id] = h.score
+                        hint[h.id] = i
         hits = sorted((LexHit(i, s) for i, s in best.items()), key=lambda h: (-h.score, h.id))[:k]
-        return result(hits, found, df_record)
+        res = result(hits, found, df_record)
+        res.seg_hint = hint
+        return res
 
     def resolve_keys(self, keys: Iterable[str], trace: BlobTrace | None = None,
                      before: int | None = None) -> tuple[dict[str, int], LexIo]:
@@ -449,19 +465,23 @@ class LexIndex:
             more, nxt = True, entries[-1][0]
         return KeyPage(entries, more, nxt if more else None), io
 
-    def docs(self, ids: Iterable[int], *, text: bool = False, trace: BlobTrace | None = None) -> tuple[dict[int, DocRecord], LexIo]:
+    def docs(self, ids: Iterable[int], *, text: bool = False, trace: BlobTrace | None = None,
+             seg_hint: Mapping[int, int] | None = None) -> tuple[dict[int, DocRecord], LexIo]:
         """Resolves ids through the `docs` sections, newest segment first (the live copy of a replaced id is the
-        newest one not hidden by a later tombstone set). Ids with no live entry are absent."""
+        newest one not hidden by a later tombstone set). Ids with no live entry are absent. `seg_hint`: the segment
+        of a live copy of an id; a newer segment that cannot hold another copy is not read for it."""
         io = LexIo()
         out: dict[int, DocRecord] = {}
         pending = list(dict.fromkeys(ids))
-        for seg in reversed(self.segments):
+        hint = seg_hint or {}
+        for at, seg in reversed(list(enumerate(self.segments))):
             if not pending:
                 break
             if not seg.has_docs:
                 continue
             added = seg.ref["addedRev"]
-            want = [i for i in pending if not tomb_hides(self.tomb, i, added)]
+            want = [i for i in pending
+                    if not (self._replaces[at] and at > hint.get(i, at)) and not tomb_hides(self.tomb, i, added)]
             if not want:
                 continue
             got = seg.run(functools.partial(seg.reader.docs_get, array("I", want), text), io, trace)

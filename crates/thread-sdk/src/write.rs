@@ -837,11 +837,11 @@ async fn read_run(
 fn merge_inputs<'a>(
     segs: &[JsonValue],
     held: &'a HashMap<String, Vec<u8>>,
-    skips: &'a [Option<Tombstones>],
+    skips: &'a [Option<Arc<Tombstones>>],
 ) -> Vec<(&'a [u8], Option<&'a Tombstones>)> {
     segs.iter()
         .zip(skips)
-        .map(|(s, skip)| (held[segment_key(s)].as_slice(), skip.as_ref()))
+        .map(|(s, skip)| (held[segment_key(s)].as_slice(), skip.as_deref()))
         .collect()
 }
 
@@ -2566,12 +2566,9 @@ impl Writer {
                     .join("|");
                 let applied = tsets.iter().filter(|t| t.rev as f64 <= added_rev);
                 let tomb = TombState::new(applied.cloned().collect());
-                let skips: Vec<Option<Tombstones>> = segs
+                let skips: Vec<Option<Arc<Tombstones>>> = segs
                     .iter()
-                    .map(|s| {
-                        let ids = tomb.for_segment(f(s, "addedRev") as u64);
-                        (!ids.is_empty()).then(|| Tombstones::from_ids(&ids))
-                    })
+                    .map(|s| tomb.for_segment(f(s, "addedRev") as u64))
                     .collect();
                 // A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and
                 // nothing says any more that it is absent: do not merge the run when an older copy before it is live. A

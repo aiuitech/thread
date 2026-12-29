@@ -156,6 +156,11 @@ THREAD_BENCH_SLAB=data/fixtures/slab.bin THREAD_BENCH_PQ=data/fixtures/pq.bin ca
 
 Criterion keeps the previous run in `target/criterion`, so a second run after a change prints the difference.
 
+`cargo bench -p thread-sdk` measures searches of the Rust SDK on synthetic indexes with updates: filtered keyword
+searches, and dense and keyword queries on a revision with many tombstones. It prints the store reads, the time of the
+first call on a new snapshot and the time of a repeat. The reads are the same in each run. `THREAD_BENCH_DOCS` and
+`THREAD_BENCH_TOMBS` change the sizes, and an argument (`-- tombstones`) selects lines by name.
+
 **Native is not wasm.** The dot products in `math.rs` have a SIMD path only for wasm32 + simd128; native builds (the
 benches, the CLI, the Python extension) run scalar fallbacks. Use the benches to compare a kernel with its own
 previous version, and Node's envelope `kernels` for wasm costs. Measured on an Apple M2 Pro:

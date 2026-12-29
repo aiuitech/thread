@@ -16,7 +16,6 @@ use thread_core::pq::{Codebook, QueryTable};
 use thread_core::route::Router;
 use thread_core::search::{rerank_records, scan_delta, scan_slab, scan_slab_pq};
 use thread_core::slab::{Entry, SlabView};
-use thread_core::tomb::Tombstones;
 use thread_core::topk::TopK;
 
 use crate::error::{Error, Result};
@@ -294,10 +293,6 @@ fn check_ranges(key: &str, ranges: &[ByteRange], got: Vec<Vec<u8>>) -> Result<Ve
     Ok(got)
 }
 
-fn tombstones(ids: Vec<u32>) -> Option<Tombstones> {
-    (!ids.is_empty()).then(|| Tombstones::from_ids(&ids))
-}
-
 /// Runs a dense query against a loaded revision (`deltas`: the delta segments, whole, in manifest order).
 pub(crate) async fn execute_query(
     store: &dyn BlobStore,
@@ -429,7 +424,7 @@ pub(crate) async fn execute_query(
                     view.dim
                 )));
             }
-            let skip = tombstones(tomb.map(|t| t.for_slab(slab_rev)).unwrap_or_default());
+            let skip = tomb.and_then(|t| t.for_slab(slab_rev));
             let mut top = TopK::with_floor(t, st.global_floor);
             if view.is_v3() {
                 let table = table.as_ref().ok_or_else(|| {
@@ -438,9 +433,9 @@ pub(crate) async fn execute_query(
                         rev.gen
                     ))
                 })?;
-                scan_slab_pq(&view, table, &q, &mut top, skip.as_ref(), filter.as_ref())?;
+                scan_slab_pq(&view, table, &q, &mut top, skip.as_deref(), filter.as_ref())?;
             } else {
-                scan_slab(&view, &q, &mut top, skip.as_ref(), filter.as_ref());
+                scan_slab(&view, &q, &mut top, skip.as_deref(), filter.as_ref());
             }
             let h = view.header;
             if !st.versions.contains(&h.version) {
@@ -540,9 +535,9 @@ pub(crate) async fn execute_query(
     let dots = cell_dots.as_deref().unwrap_or(&[]);
     for (d, bytes) in rev.manifest.deltas.iter().zip(&deltas) {
         let view = DeltaView::parse(bytes)?;
-        let skip = tombstones(tomb.map(|t| t.for_delta(d.added_rev)).unwrap_or_default());
+        let skip = tomb.and_then(|t| t.for_delta(d.added_rev));
         let mut top = TopK::with_floor(t, f32::NEG_INFINITY);
-        scan_delta(&view, &q, dots, &mut top, skip.as_ref(), filter.as_ref())?;
+        scan_delta(&view, &q, dots, &mut top, skip.as_deref(), filter.as_ref())?;
         for h in top.into_sorted() {
             let e = view.entry(h.idx as usize);
             delta_hits.push(DeltaHit {
