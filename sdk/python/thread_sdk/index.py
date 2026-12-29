@@ -19,7 +19,7 @@ from .chunk import ChunkOptions
 from .embed import Rows, normalize_rows, resolve_embedder
 from .lex import MAX_LIST_KEYS, DocRecord, KeyPage, LexIndex, LexIo, LexSearchResult, LexSegment
 from .query import Base, QueryContext, QueryResult, RevState, execute_query
-from .store import BlobCache, BlobStore, BlobTrace, CachedBlobStore, MemoryCache, PrefixedBlobStore, keeps_reads, phase_stat
+from .store import BlobCache, BlobStore, BlobTrace, CachedBlobStore, MemoryCache, PrefixedBlobStore, keeping_caches, keeps_reads, phase_stat
 from .pack import PackedBlobStore, PrefetchStore, is_pack_header, store_at
 from .revision import base_keys_of, get_required, head_revision, load_rev_state, resolve_target, snapshot_keys
 from .warm import WarmPrefixStore, WarmPackStats, fetch_warm_pack, revision_slab_keys, seed_warm_pack
@@ -745,7 +745,8 @@ class ThreadIndex:
         """Reads `keys_` (default: every object of the current revision, `snapshot_keys(index.revision)`) through the
         store so its cache holds them: slabs as a `fill` read of their scan prefix (the cache's miss policy decides
         whether the whole slab is cached now or in the background), every other object whole. Keys already cached are
-        skipped; slab prefixes and delta / lexical segments stop at `budget` bytes (default `prefetch_bytes`, 64 MB).
+        skipped; slab prefixes and delta / lexical segments take at most `budget` bytes (default `prefetch_bytes`,
+        64 MB): one that does not fit in the rest of it is skipped, and so is one that no cache would keep for its size.
         Without a cache to fill (`keeps_reads`: `cache=False`, the "range" miss policy, a local directory) nothing is
         read. A revision switch runs this on the keys the new revision adds. Returns `{objects, bytes, skipped}`."""
         rev = self._rev
@@ -753,17 +754,26 @@ class ThreadIndex:
         if not keeps_reads(self.store):
             return out
         left = [self._prefetch_bytes if budget is None else budget]
-        # A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy).
-        whole = isinstance(self.store, CachedBlobStore) and self.store.miss_policy == "whole"
-        prefix_of: dict[str, int] = {}
-        cost_of: dict[str, int] = {}
-        if rev.slabs is not None:
-            for cell, row in enumerate(rev.slabs):
-                if row:
-                    k = keys.slab(rev.gen, cell, slab_rev_of(row))
-                    prefix_of[k] = row[0]
-                    cost_of[k] = row[3] if whole else row[0]
-        budgeted = {d["key"] for d in rev.deltas} | {s["key"] for s in rev.segments}
+        caches = keeping_caches(self.store)
+
+        def kept(size: int) -> bool:
+            limits = [getattr(c.cache, "max_object_bytes", None) for c in caches]
+            return not limits or any(m is None or size <= m for m in limits)
+
+        # A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy) or may do so
+        # (a store that hides its cache).
+        whole = not caches or caches[0].miss_policy == "whole"
+        # What the manifest says of an object: its size, what a read costs if the budget holds for it, a slab's prefix.
+        m = rev.manifest
+        sized: dict[str, tuple[int, int | None, int | None]] = {
+            rev.files["coarse"]: (m["k1"] * m["dim"] * 4, None, None),
+            rev.files["fine"]: (m["k1"] * m["k2"] * m["dim"] * 4, None, None),
+            **{t["key"]: (t["count"] * 4, None, None) for t in m.get("tombstones") or []}}
+        for cell, row in enumerate(rev.slabs or ()):
+            if row:
+                sized[keys.slab(rev.gen, cell, slab_rev_of(row))] = (row[3], row[3] if whole else row[0], row[0])
+        for d in [*rev.deltas, *rev.segments]:
+            sized[d["key"]] = (d.get("bytes", 0), d.get("bytes", 0), None)
         todo = list(keys_ if keys_ is not None else snapshot_keys(rev))
         lock = threading.Lock()
         trace = BlobTrace()
@@ -775,27 +785,25 @@ class ThreadIndex:
                     if not todo:
                         return
                     k = todo.pop(0)
-                if self.store.contains(k):
-                    with lock:
-                        out["skipped"] += 1
-                    continue
-                scan_len = prefix_of.get(k)
-                is_budgeted = scan_len is not None or k in budgeted
+                size, cost, prefix = sized.get(k, (0, None, None))
+                skip = self.store.contains(k) or not kept(size)
                 with lock:
-                    if is_budgeted and left[0] <= 0:
+                    if skip or (cost is not None and (left[0] <= 0 or cost > left[0])):
                         out["skipped"] += 1
                         continue
-                if scan_len is not None:
-                    b = self.store.get(k, BlobRange(0, scan_len), trace=trace, fill=True)
+                    left[0] -= cost or 0  # before the read: the other workers see it
+                if prefix is not None:
+                    b = self.store.get(k, BlobRange(0, prefix), trace=trace, fill=True)
                 else:
                     b = self.store.get(k, trace=trace)
-                if b is None:
-                    continue
                 with lock:
+                    if b is None:
+                        left[0] += cost or 0
+                        continue
+                    if cost == 0:
+                        left[0] -= len(b)  # a manifest that does not give the size
                     out["objects"] += 1
                     out["bytes"] += len(b)
-                    if is_budgeted:
-                        left[0] -= cost_of[k] if scan_len is not None else len(b)
 
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, workers))]
         for t in threads:

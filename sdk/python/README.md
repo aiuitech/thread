@@ -139,7 +139,7 @@ rest starts as soon as the first response's headers give the size, so the split 
 | `warm_concurrency` | 2 | `"range+warm"`: background whole-slab fetches at once |
 | `warmup` | on for remote stores | open connections while opening: `True` = the store's `inflight` (32 for S3), an int, `False` |
 | `cold_policy` | None | `{"nprobe", "rerank", "threshold"}` for queries whose probed slabs are mostly not cached (see `query`) |
-| `prefetch_bytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache (0 = none; without a cache nothing is prefetched) |
+| `prefetch_bytes` | 64 MB | the most a revision switch reads of slab prefixes / delta and lexical segments into the cache (whole slabs count with the `"whole"` miss policy; 0 = none; without a cache nothing is prefetched) |
 | `warm_pack` | - | key of a warm pack (hot slab prefixes in one object): fetched with one GET on a background thread at open; its prefixes go into the `MemoryCache` (else a prefix layer in front of the store) and are served from memory (`index.warm_ready`, `index.warm_stats`). Opt-in; measured no gain on our workload (docs/cold-start.md, "Warm packs") |
 
 `gen` without `rev` reads the generation's head (the current rev when `current.json` names that generation, else
@@ -367,7 +367,12 @@ speculative phase-2 reads); local stores are read on the calling thread.
 
 `index.warm` and the prefetch of a revision switch run only when a store keeps what it reads. `CachedBlobStore` sets
 `keeps_reads`. For a wrapper that leaves it `None`, the SDK looks at its `inner` store. If your wrapper has a cache
-under it and no `inner` attribute, set `keeps_reads = True`.
+under it and no `inner` attribute, set `keeps_reads = True`. The budget then counts whole slabs, because the SDK cannot
+see the miss policy.
+
+A cache of your own (`BlobCache`) that drops large objects can give its limit as `max_object_bytes`: the prefetch then
+does not read an object that no cache would keep. `MemoryCache` keeps an object of up to a quarter of its `max_bytes`,
+and `DiskCache` one of up to all of it.
 
 Stores: `S3BlobStore`, `FileBlobStore(root)` (atomic puts, create-only via hard link, CAS under an advisory lock),
 `MemoryBlobStore`, `PrefixedBlobStore(inner, prefix)`, `PackedBlobStore(inner, key)` (the objects of a pack under

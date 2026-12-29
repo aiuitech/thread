@@ -517,6 +517,57 @@ describe("prefetch on refresh", () => {
 		}
 	});
 
+	/** What `warm` with `budget` read of the slabs or segments from the remote store, and the sizes of all of them. */
+	const warmReads = async (wrap: (s: BlobStore) => BlobStore, budget: number, want: "slabs" | "segments", cache: false | MemoryCache = false) => {
+		const b = await buildGen("gwb", 2, { n: 400 });
+		const writer = await thread.open({ store: b.store, cache: false, warmup: false });
+		await writer.configureLexical({ text: true });
+		for (let i = 0; i < 4; i++) await writer.upsert({ ids: [7000 + i], texts: ["a new document ".repeat(500 + i)] });
+		const remote = new RemoteStore(b.store);
+		const ix = await thread.open({ store: wrap(remote), refreshInterval: 0, warmup: false, cache });
+		const objects = snapshotKeys(ix.revision).filter((k) => k.includes(want === "slabs" ? "/slab/" : "/seg/"));
+		remote.reads = [];
+		remote.delayMs = 2; // so that the workers overlap
+		const r = await ix.warm(objects, { budget });
+		const size = (k: string) => b.store.objects.get(k)!.bytes.byteLength;
+		const bytes = remote.reads.reduce((n, x) => n + (x.range?.length ?? size(x.key)), 0);
+		const reads = remote.reads.length;
+		ix.close();
+		writer.close();
+		return { bytes, reads, skipped: r.skipped, sizes: objects.map(size) };
+	};
+
+	it("warm() reads nothing that the cache would drop for its size", async () => {
+		const plain = (s: BlobStore) => s;
+		const { sizes } = await warmReads(plain, 0, "segments", new MemoryCache());
+		const largest = Math.max(...sizes);
+		expect(await warmReads(plain, 1 << 30, "segments", new MemoryCache(4 * largest))).toMatchObject({ reads: 4, skipped: 0 });
+		const some = await warmReads(plain, 1 << 30, "segments", new MemoryCache(4 * (largest - 1)));
+		expect(some.reads).toBe(sizes.filter((n) => n < largest).length);
+		expect(await warmReads(plain, 1 << 30, "segments", new MemoryCache(4))).toMatchObject({ reads: 0, skipped: 4 });
+		const slabs = await warmReads(plain, 1 << 30, "slabs", new MemoryCache(4));
+		expect(slabs).toMatchObject({ reads: 0, skipped: slabs.sizes.length });
+		// A cache further in keeps it.
+		expect((await warmReads((s) => new CachedBlobStore(s, new MemoryCache()), 1 << 30, "segments", new MemoryCache(4))).reads).toBe(4);
+	});
+
+	it("warm() does not pass its budget, with several workers and with a cache that reads whole slabs under a wrapper", async () => {
+		const whole = (s: BlobStore) => new CachedBlobStore(s, new FakeCache());
+		const hidden = (s: BlobStore): BlobStore => {
+			const c = whole(s);
+			return { get: (k, r, o) => c.get(k, r, o), head: (k) => c.head(k), keepsReads: true };
+		};
+		for (const [name, wrap] of Object.entries<(s: BlobStore) => BlobStore>({ whole, "warm prefixes": (s) => new WarmPrefixStore(whole(s)), wrapper: (s) => new Wrapper(whole(s)), hidden }))
+			for (const want of ["slabs", "segments"] as const) {
+				const { sizes } = await warmReads(wrap, 0, want);
+				const budget = Math.max(...sizes) * 2;
+				const r = await warmReads(wrap, budget, want);
+				expect(r.bytes, `${name}, ${want}`).toBeLessThanOrEqual(budget);
+				expect(r.reads, `${name}, ${want}`).toBeGreaterThanOrEqual(1);
+				expect(r.reads + r.skipped).toBe(sizes.length);
+			}
+	});
+
 	it("keepsReads: the outermost store that says decides", async () => {
 		const m = new MemoryBlobStore();
 		const cached = new CachedBlobStore(m, new MemoryCache());

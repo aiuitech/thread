@@ -366,6 +366,10 @@ export class DiskCache extends FileBlobStore implements BlobCache {
 		}
 	}
 
+	get maxObjectBytes(): number {
+		return this.maxBytes;
+	}
+
 	has(key: string): boolean {
 		return this.lru.has(key);
 	}

@@ -155,6 +155,17 @@ export function keepsReads(store: BlobStore): boolean {
 	return false;
 }
 
+/**
+ * The caches under `store` that keep whole objects, from the outside in: `store` itself, or found through `inner`.
+ * Empty when `keepsReads` holds for a store that hides its cache.
+ */
+export function keepingCaches(store: BlobStore): CachedBlobStore[] {
+	const out: CachedBlobStore[] = [];
+	// A store that keeps nothing (a pack, which reads by ranges) hides the caches behind it.
+	for (let s: BlobStore | undefined = store; s && s.keepsReads !== false; s = (s as { inner?: BlobStore }).inner) if (s instanceof CachedBlobStore && s.missPolicy !== "range") out.push(s);
+	return out;
+}
+
 /** One object of a `listObjects` listing. */
 export interface ObjectInfo {
 	key: string;
@@ -365,6 +376,8 @@ export interface BlobCache {
 	has(key: string): boolean;
 	/** The miss policy a `CachedBlobStore` over this cache uses by default (`"range+warm"` when absent). */
 	readonly defaultMissPolicy?: MissPolicy;
+	/** `put` drops an object larger than this (bytes): a prefetch then does not read it. Absent = no limit. Optional. */
+	readonly maxObjectBytes?: number;
 	/**
 	 * Optional prefix seeding (`PrefixSeed`, warm packs): hold the first `bytes.byteLength` bytes of `key` only.
 	 * `getRanges` then serves ranges inside a held prefix; `get`/`has` still mean the whole object.
@@ -400,6 +413,10 @@ export class MemoryCache implements BlobCache {
 	private readonly items = new Map<string, Uint8Array>();
 	private readonly prefixes = new Map<string, Uint8Array>();
 	constructor(readonly maxBytes = 256 * 1024 * 1024) {}
+
+	get maxObjectBytes(): number {
+		return this.maxBytes / 4;
+	}
 
 	has(key: string): boolean {
 		return this.items.has(key);
@@ -460,7 +477,7 @@ export class MemoryCache implements BlobCache {
 	}
 
 	async put(key: string, bytes: Uint8Array): Promise<void> {
-		if (bytes.byteLength > this.maxBytes / 4) return;
+		if (bytes.byteLength > this.maxObjectBytes) return;
 		const own = ownBuffer(bytes);
 		const old = this.items.get(key);
 		if (old) {

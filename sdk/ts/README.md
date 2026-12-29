@@ -129,7 +129,7 @@ once. `thread.resets` counts resets; `stats.attempt` is 2 on a retried query.
 | `coldPolicy` | off | `{ nprobe?, rerank?, threshold? }` for queries whose probed slabs are mostly not cached (see `query`) |
 | `embed` | - | how texts are embedded when the generation names its model (`manifest.embedding`): `{ ai: env.AI }` (Workers AI binding), `{ accountId, apiToken }` (Workers AI REST), `{ apiKey, headers?, fetch? }` (OpenAI-compatible), or a function `(texts, kind) => vectors`; without it `search` needs a `vector` and `upsert` needs `vectors` or `embed` (see [docs/embedding.md](../../docs/embedding.md)) |
 | `refreshInterval` | 30 000 ms | how often a query checks `current.json` for a new revision, in the background (0 = only `refresh()`) |
-| `prefetchBytes` | 64 MB | slab prefixes / delta and lexical segments a revision switch prefetches into the cache (0 = none; without a cache nothing is prefetched) |
+| `prefetchBytes` | 64 MB | the most a revision switch reads of slab prefixes / delta and lexical segments into the cache (whole slabs count with the `"whole"` miss policy; 0 = none; without a cache nothing is prefetched) |
 | `deltaCacheBytes` | 40 MB | delta segments kept in memory across queries (per index) |
 | `routing` | `"f32"` | routing table to load: `"f32"` (`fine.f32`, 25 MB at 4096 x 1536), `"f16"` (`fine.f16`, half), `"i8"` (`fine.i8`, a quarter) or `"auto"` (the smallest the revision has); decoded to f32 on load, a revision without the table falls back to f32 |
 | `coldRouting` | `"off"` | `"tree"`: the open waits only for the centroid tree and the codebook; until the full table has loaded (in the background) queries route over the tree's best `coldBeam` groups, range-reading just those groups' means from the tree-grouped table |
@@ -498,7 +498,12 @@ interface BlobStore {
 
 `index.warm` and the prefetch of a revision switch run only when a store keeps what it reads. `CachedBlobStore` sets
 `keepsReads`. For a wrapper that does not set it, the SDK looks at its `inner` store. If your wrapper has a cache under
-it and no readable `inner` property, set `keepsReads: true`.
+it and no readable `inner` property, set `keepsReads: true`. The budget then counts whole slabs, because the SDK
+cannot see the miss policy.
+
+A cache of your own (`BlobCache`) that drops large objects can give its limit as `maxObjectBytes`: the prefetch then
+does not read an object that no cache would keep. `MemoryCache` keeps an object of up to a quarter of its `maxBytes`,
+and `DiskCache` one of up to all of it.
 
 - `R2BlobStore(bucket)`: the binding (`R2BucketLike`, structural). Conditional puts use `onlyIf`.
 - `S3BlobStore({ endpoint, bucket, region, accessKeyId, secretAccessKey, sessionToken?, pathStyle?, fetch?, inflight?,

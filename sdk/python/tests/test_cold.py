@@ -430,6 +430,70 @@ def test_a_switch_prefetches_into_a_cache_also_under_a_wrapper():
         assert seg_reads == 1 and warmed > 0
 
 
+def warm_reads(wrap, budget, kind, cache=False):
+    """What `warm` with `budget` read of the slabs or segments: (bytes, reads, skipped, the sizes of all of them)."""
+    b = build_gen("gwb", 2, n=400)
+    with open_index(b.store, cache=False) as writer:
+        writer.configure_lexical(text=True)
+        for i in range(4):
+            writer.upsert([7000 + i], texts=["a new document " * (500 + i)])
+    remote = RemoteStore(b.store)
+    with open_index(wrap(remote), refresh_interval=0, warmup=False, cache=cache) as ix:
+        objects = [k for k in snapshot_keys(ix.revision) if f"/{kind}/" in k]
+        remote.reads.clear()
+        remote.delay = 0.002  # so that the workers overlap
+        skipped = ix.warm(objects, budget=budget)["skipped"]
+        reads = list(remote.reads)
+    size = {k: len(b.store.get(k)) for k in objects}
+    return sum(r.length if r else size[k] for k, r in reads), len(reads), skipped, list(size.values())
+
+
+def test_warm_reads_nothing_that_the_cache_would_drop_for_its_size():
+    def plain(s):
+        return s
+
+    largest = max(warm_reads(plain, 0, "seg", MemoryCache())[3])
+    assert warm_reads(plain, 1 << 30, "seg", MemoryCache(4 * largest))[1:3] == (4, 0)
+    _, reads, _, sizes = warm_reads(plain, 1 << 30, "seg", MemoryCache(4 * (largest - 1)))
+    assert reads == sum(n < largest for n in sizes)
+    assert warm_reads(plain, 1 << 30, "seg", MemoryCache(4))[1:3] == (0, 4)
+    _, reads, skipped, sizes = warm_reads(plain, 1 << 30, "slab", MemoryCache(4))
+    assert (reads, skipped) == (0, len(sizes))
+    # A cache further in keeps it.
+    assert warm_reads(lambda s: CachedBlobStore(s, MemoryCache()), 1 << 30, "seg", MemoryCache(4))[1] == 4
+
+
+def _whole(s):
+    return CachedBlobStore(s, MemoryCache(), miss_policy="whole")
+
+
+class Hidden(BlobStore):
+    """A wrapper that keeps reads and does not show its cache."""
+
+    remote = True
+    keeps_reads = True
+
+    def __init__(self, store: BlobStore) -> None:
+        self._store = store
+
+    def get(self, key, range=None, *, trace=None, fill=False):
+        return self._store.get(key, range, trace=trace, fill=fill)
+
+    def head(self, key):
+        return self._store.head(key)
+
+
+@pytest.mark.parametrize("kind", ["slab", "seg"])
+@pytest.mark.parametrize("wrap", [_whole, lambda s: WarmPrefixStore(_whole(s)), lambda s: Wrapper(_whole(s)),
+                                  lambda s: Hidden(_whole(s))], ids=["whole", "warm prefixes", "wrapper", "hidden"])
+def test_warm_does_not_pass_its_budget(wrap, kind):
+    sizes = warm_reads(wrap, 0, kind)[3]
+    budget = 2 * max(sizes)
+    n, reads, skipped, _ = warm_reads(wrap, budget, kind)
+    assert n <= budget
+    assert reads >= 1 and reads + skipped == len(sizes)
+
+
 def test_keeps_reads_asks_the_outermost_store_that_says():
     m = MemoryBlobStore()
     cached = CachedBlobStore(m, MemoryCache())

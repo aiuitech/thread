@@ -193,6 +193,19 @@ def keeps_reads(store: BlobStore) -> bool:
     return False
 
 
+def keeping_caches(store: BlobStore) -> list[CachedBlobStore]:
+    """The caches under `store` that keep whole objects, from the outside in: `store` itself, or found through `inner`.
+    Empty when `keeps_reads` holds for a store that hides its cache."""
+    out = []
+    s: Any = store
+    # A store that keeps nothing (a pack, which reads by ranges) hides the caches behind it.
+    while s is not None and getattr(s, "keeps_reads", None) is not False:
+        if isinstance(s, CachedBlobStore) and s.miss_policy != "range":
+            out.append(s)
+        s = getattr(s, "inner", None)
+    return out
+
+
 def _encode(data: Bytes | str) -> bytes:
     return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
@@ -467,6 +480,8 @@ class BlobCache:
     #: The miss policy a `CachedBlobStore` over this cache uses by default. In-process caches warm in the background;
     #: a cache shared by many processes (an edge cache) may prefer "whole".
     default_miss_policy = "range+warm"
+    #: `put` drops an object larger than this (bytes): a prefetch then does not read it. None = no limit.
+    max_object_bytes: int | None = None
 
     def get(self, key: str) -> Bytes | None:
         raise NotImplementedError
@@ -508,6 +523,7 @@ class MemoryCache(BlobCache):
 
     def __init__(self, max_bytes: int = 256 * 1024 * 1024) -> None:
         self.max_bytes = max_bytes
+        self.max_object_bytes = max_bytes // 4
         self.held = 0
         self._items: OrderedDict[str, bytes] = OrderedDict()
         self._prefixes: dict[str, bytes] = {}
@@ -580,7 +596,7 @@ class MemoryCache(BlobCache):
             return b
 
     def put(self, key, data):
-        if len(data) > self.max_bytes // 4:
+        if len(data) > self.max_object_bytes:
             return
         with self._lock:
             old = self._items.pop(key, None)
@@ -610,7 +626,7 @@ class DiskCache(FileBlobStore, BlobCache):
                  miss_policy: str = "range+warm") -> None:
         super().__init__(directory)
         self.dir = self.root
-        self.max_bytes = max_bytes
+        self.max_bytes = self.max_object_bytes = max_bytes
         self.default_miss_policy = miss_policy
         os.makedirs(self.dir, exist_ok=True)
         self._lru_lock = threading.Lock()

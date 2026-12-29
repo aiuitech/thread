@@ -23,6 +23,11 @@ from source, runs every check and publishes.
   and dropped them. Now it reads only what the switch needs, and `index.warm()` reads nothing there. A cache under a
   wrapper is found through the wrapper's `inner`. **A custom store that keeps reads itself, or that hides a cache, must
   set the new optional `keepsReads` (TypeScript) / `keeps_reads` (Python)**, or it is not warmed.
+- **A prefetch stays within its budget and reads only what a cache keeps** (TypeScript and Python). An object takes its
+  part of `prefetchBytes` before its read, so the four workers together do not pass it, and one that does not fit is
+  skipped. A `"whole"` cache under a wrapper counts whole slabs, not prefixes. An object that every cache would drop for
+  its size (over a quarter of a `MemoryCache`) is not read. A custom cache gives that limit with the new optional
+  `maxObjectBytes` / `max_object_bytes`.
 - **A filtered keyword search reads fewer segments** (TypeScript, Python and Rust). For the attribute words of its
   candidates it reads the segment that each was scored in, and a newer one only when that can hold another live copy.
   Before, it asked every segment. The results are the same. An upsert that replaces says so in the manifest with the

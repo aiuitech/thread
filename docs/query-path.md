@@ -114,7 +114,8 @@ fill read of it queues the whole slab on the same `range+warm` queue. An opt-in 
 a query whose probed slabs are mostly not cached. When `refresh()` (or the periodic `current.json` check, which now
 runs in the background) sees a new revision, it loads the new manifest, slabs table, tombstones, base files (if they
 changed) and delta segments before switching, then warms the rest of `snapshotKeys(new) - snapshotKeys(old)` into the
-cache (slabs as prefixes, within `prefetchBytes`; not when no cache keeps the reads). Measurements of every option against the baseline:
+cache (slabs as prefixes, within `prefetchBytes`; not when no cache keeps the reads, and not an object that every cache
+would drop for its size). Measurements of every option against the baseline:
 [cold-start.md](cold-start.md#store-level-optimizations).
 
 ## Recovering from a wasm trap

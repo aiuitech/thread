@@ -17,7 +17,7 @@ import { join } from "./join.js";
  *   const { hits } = await index.search({ text: "deploy failed", topK: 10, docs: true }); // embedded as a query, fused with BM25
  */
 import init, * as W from "./wasm/thread.js";
-import { CachedBlobStore, inWorkers, keepsReads, MemoryCache, newTrace, nowMs, phaseStat, PrefixedBlobStore, R2BlobStore, roundMs, type BlobCache, type BlobStore, type BlobTrace, type CacheLike, type MissPolicy, type PhaseStat, type R2BucketLike } from "./store.js";
+import { CachedBlobStore, inWorkers, keepingCaches, keepsReads, MemoryCache, newTrace, nowMs, phaseStat, PrefixedBlobStore, R2BlobStore, roundMs, type BlobCache, type BlobStore, type BlobTrace, type CacheLike, type MissPolicy, type PhaseStat, type R2BucketLike } from "./store.js";
 import { executeQuery, safeFree, type Base, type BaseStat, type ColdPolicy, type QueryOptions, type QueryResult, type RevState } from "./query.js";
 import { dropGeneration, gcGeneration, setCurrent, type DropGenerationOptions, type DropGenerationResult, type GcOptions, type GcResult, type SetCurrentOptions, type SetCurrentResult } from "./generations.js";
 import { openBulkBuild, type BulkBuild, type BulkBuildOptions } from "./build.js";
@@ -733,7 +733,8 @@ export class ThreadIndex {
 	 * Reads `keys` (default: every object of the current revision, `snapshotKeys(index.revision)`) through the
 	 * store so its cache holds them: slabs as a `fill` read of their scan prefix (the cache's miss policy decides
 	 * whether the whole slab is cached now or in the background), every other object whole. Keys already cached are
-	 * skipped; slab prefixes and delta / lexical segments stop at `budget` bytes (default `prefetchBytes`, 64 MB).
+	 * skipped; slab prefixes and delta / lexical segments take at most `budget` bytes (default `prefetchBytes`, 64 MB):
+	 * one that does not fit in the rest of it is skipped, and so is one that no cache would keep for its size.
 	 * Without a cache to fill (`keepsReads`: `cache: false`, the `"range"` miss policy, a local directory) nothing is
 	 * read. A revision switch runs this on the keys the new revision adds. Returns what was read.
 	 */
@@ -742,30 +743,38 @@ export class ThreadIndex {
 		const out = { objects: 0, bytes: 0, skipped: 0 };
 		if (!keepsReads(this.store)) return out;
 		let budget = opts.budget ?? this.opts.prefetchBytes ?? DEFAULT_PREFETCH_BYTES;
-		// A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy).
-		const whole = this.store instanceof CachedBlobStore && this.store.missPolicy === "whole";
-		const slabPrefix = new Map<string, [number, number]>();
-		if (rev.slabs) rev.slabs.forEach((row, cell) => row && slabPrefix.set(keys.slab(rev.gen, cell, slabRevOf(row)), [row[0], whole ? row[3] : row[0]]));
-		const budgeted = new Set([...rev.deltas.map((d) => d.key), ...rev.segments.map((s) => s.key)]);
+		const caches = keepingCaches(this.store);
+		const kept = (size: number) => !caches.length || caches.some((c) => size <= (c.blobCache?.maxObjectBytes ?? Infinity));
+		// A slab costs its scan prefix, or the whole slab when a miss reads it whole (the "whole" policy) or may do so
+		// (a store that hides its cache).
+		const whole = !caches.length || caches[0].missPolicy === "whole";
+		/** What the manifest says of an object: its size, a slab's prefix, and what a read costs if the budget holds for it. */
+		const sized = new Map<string, { size: number; cost?: number; prefix?: number }>();
+		const { k1, k2, dim, tombstones = [] } = rev.manifest;
+		sized.set(rev.files.coarse, { size: k1 * dim * 4 }).set(rev.files.fine, { size: k1 * k2 * dim * 4 });
+		for (const t of tombstones) sized.set(t.key, { size: t.count * 4 });
+		if (rev.slabs) rev.slabs.forEach((row, cell) => row && sized.set(keys.slab(rev.gen, cell, slabRevOf(row)), { size: row[3], cost: whole ? row[3] : row[0], prefix: row[0] }));
+		for (const { key, bytes = 0 } of [...rev.deltas, ...rev.segments]) sized.set(key, { size: bytes, cost: bytes });
 		const todo = [...(want ?? snapshotKeys(rev))];
 		const trace = newTrace();
 		const worker = async () => {
 			for (let k = todo.shift(); k !== undefined; k = todo.shift()) {
-				if (this.store.contains?.(k)) {
+				const known = sized.get(k);
+				const cost = known?.cost;
+				if (this.store.contains?.(k) || (known && !kept(known.size)) || (cost !== undefined && (budget <= 0 || cost > budget))) {
 					out.skipped++;
 					continue;
 				}
-				const [scanLen, cost] = slabPrefix.get(k) ?? [undefined, undefined];
-				const isBudgeted = scanLen !== undefined || budgeted.has(k);
-				if (isBudgeted && budget <= 0) {
-					out.skipped++;
+				// Taken before the read: the other workers see it.
+				if (cost) budget -= cost;
+				const b = known?.prefix !== undefined ? await this.store.get(k, { offset: 0, length: known.prefix }, { trace, fill: true }) : await this.store.get(k, undefined, { trace });
+				if (!b) {
+					if (cost) budget += cost;
 					continue;
 				}
-				const b = scanLen !== undefined ? await this.store.get(k, { offset: 0, length: scanLen }, { trace, fill: true }) : await this.store.get(k, undefined, { trace });
-				if (!b) continue;
+				if (cost === 0) budget -= b.byteLength; // a manifest that does not give the size
 				out.objects++;
 				out.bytes += b.byteLength;
-				if (isBudgeted) budget -= cost ?? b.byteLength;
 			}
 		};
 		await Promise.all(Array.from({ length: Math.max(1, opts.concurrency ?? 4) }, worker));
