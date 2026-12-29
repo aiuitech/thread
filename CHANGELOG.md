@@ -16,7 +16,8 @@ from source, runs every check and publishes.
 - **A dense generation from a keyword-only one, without a second write of the documents** (Rust).
   `derive_generation` copies the segments and the tombstone sets of the current generation under the names of a new
   one, with an empty dense part, and moves `idx/current.json` to it in one commit. Ids stay. The vectors come later, with
-  upserts of `scope` `Dense`. A call can have a deadline, and a call that stopped goes on
+  upserts of `scope` `Dense`. A call can have a deadline, and a call that stopped goes on: many short calls make as
+  many requests for the copies as one long call, and a listing each
   ([docs/rust-sdk.md](docs/rust-sdk.md)). Every SDK reads the result. **For a custom `Committer`**: `Commit` has the new
   field `replaces`, the generation that the commit takes the place of.
 - **A small write reads less** (Rust). A `Writer` keeps the head that it opened: the next write does not read the

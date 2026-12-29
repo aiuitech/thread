@@ -313,7 +313,10 @@ that `addedRev` and the revisions of the sets stay right.
   and builds the commit again.
 - A call that stops, at any point, leaves the old generation current. The next call copies what is missing. It also
   does that when `deadline` passed: `committed` is then false, and `done` of `objects` says how far it is.
-  Each call lists the new generation once, so the store must be able to list.
+  Each call lists the new generation once, so the store must be able to list. The sizes of the copies are read once, in
+  the call that comes to the commit: for N objects that is at most N requests, 32 at a time, however many calls copied
+  them. A call that stops before asks for none. (A commit that another writer beat, with no time left, makes the next call
+  read them again.)
 - A copy has the name of the object and a hash of its source (`seg/3.1f0c22ab.thread`). When another generation became
   the current one between two calls, the copies of the first one are not taken.
 - The old generation stays in the store, for readers that have it open. Delete it when they are gone. A writer that
