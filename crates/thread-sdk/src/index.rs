@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use thread_core::delta::DeltaView;
 use thread_core::fusion::{self, FusionParams, RankedList, SearchInput, SearchMode};
 
 use crate::attrs::{compile_filter, AttrSchema};
@@ -14,7 +15,7 @@ use crate::lex::{
     open_segments, DocRecord, KeyPage, LexIndex, LexSearchOptions, LexSearchResult, LexSegment,
     DEFAULT_TRANSIENT_BYTES,
 };
-use crate::revision::{load_rev_state, resolve_target, RevState};
+use crate::revision::{get_required, load_rev_state, resolve_target, RevState};
 use crate::store::{BlobStore, BoxFuture};
 use crate::wire::{CurrentPointer, Manifest, TombState};
 
@@ -338,6 +339,24 @@ impl Index {
             })
             .collect();
         Box::pin(try_join_all(futs))
+    }
+
+    /// The ids whose vector the deltas added after revision `rev` hold, without those that a later write replaced
+    /// or deleted: what the writes since `rev` gave a vector. A compaction since then folded its deltas into the
+    /// slabs, and their ids are not here. Reads the deltas after `rev`, whole.
+    pub async fn vectors_since(&self, rev: u64) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        for d in (self.rev.manifest.deltas.iter()).filter(|d| d.added_rev > rev) {
+            let bytes = get_required(self.store.as_ref(), &d.key).await?;
+            let view = DeltaView::parse(&bytes)?;
+            let hidden = self.tomb.as_ref().and_then(|t| t.for_delta(d.added_rev));
+            ids.extend(
+                (0..view.count)
+                    .map(|i| view.id(i))
+                    .filter(|&id| !hidden.as_ref().is_some_and(|h| h.contains(id))),
+            );
+        }
+        Ok(ids)
     }
 
     /// The nearest vectors to `vector` (any norm; it is normalized).

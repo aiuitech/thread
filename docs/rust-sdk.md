@@ -58,6 +58,7 @@ calls instead: they work on any executor.
 | `index.get(keys, with_text)` | Records by key | `get` |
 | `index.resolve_keys(keys)` | The id of each key | `resolveKeys` |
 | `index.list_keys(opts)` | Keys in key order, by prefix, paged | `listKeys` |
+| `index.vectors_since(rev)` | The ids that got a vector after revision `rev`, from the delta segments | |
 | `index.compile_filter(expr)` | A filter expression (JSON) to the words a query takes | `compileFilter` |
 | `index.tokenize(text)` | The tokens of a text under the index's tokenizer | `tokenize` |
 

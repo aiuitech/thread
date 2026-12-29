@@ -6,6 +6,8 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+- **`Index::vectors_since(rev)`** (Rust) gives the live ids whose vector is in a delta segment added after `rev`. A
+  program that keeps its own list of documents to embed can see, after a stop, which of them the last commit covered.
 - **A creation that stopped before its end is finished by the next one** (TypeScript and Python). `createGeneration`
   and `createLexicalGeneration` write the manifest first, as the lock on the name. When the process died before the
   other objects or `idx/current.json` were there, each later try failed with a 409 and an open with a 404. Now the same

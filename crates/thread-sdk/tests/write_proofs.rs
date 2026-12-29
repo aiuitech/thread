@@ -1294,3 +1294,48 @@ fn a_bounded_retry_checks_a_new_set_even_when_it_reuses_the_merge() {
     let e = block_on(c.compact_segments(Some(1 << 20))).unwrap_err();
     assert!(e.message.contains("not a list of u32 ids"), "{e}");
 }
+
+#[test]
+fn the_vectors_since_a_revision_are_the_live_ones_of_its_later_deltas() {
+    let (_, store) = strict();
+    block_on(create_generation(
+        store.as_ref(),
+        &CreateGenerationOptions {
+            gen: "g1".into(),
+            dim: Some(8),
+            lex: Some(json("{}")),
+            ..CreateGenerationOptions::default()
+        },
+        &fixed_options(),
+    ))
+    .unwrap();
+    let w = Writer::new(store.clone(), "g1", fixed_options());
+    let put = |keys: &[&str], from: usize, dense: bool| {
+        let texts: Vec<&str> = keys.to_vec();
+        block_on(w.upsert(UpsertInput {
+            vectors: dense.then(|| (0..keys.len()).map(|i| Some(vector(from + i, 8))).collect()),
+            ..keyed(keys, &texts)
+        }))
+        .unwrap()
+        .rev
+    };
+    let first = put(&["a", "b"], 0, true);
+    let second = put(&["b", "c", "d"], 2, true);
+    put(&["e"], 0, false);
+    put(&["d"], 9, true);
+    let ix = open(store);
+    let ids = |keys: &[&str]| {
+        let mut ids: Vec<u32> = resolves(&ix, keys).into_iter().flatten().collect();
+        ids.sort_unstable();
+        ids
+    };
+    let since = |rev: u64| {
+        let mut ids = block_on(ix.vectors_since(rev)).unwrap();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(since(0), ids(&["a", "b", "c", "d"]), "`e` has no vector");
+    assert_eq!(since(first), ids(&["b", "c", "d"]));
+    assert_eq!(since(second), ids(&["d"]));
+    assert_eq!(since(ix.rev()), [0u32; 0]);
+}
