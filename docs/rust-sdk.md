@@ -309,10 +309,10 @@ that `addedRev` and the revisions of the sets stay right.
 - One commit makes the new generation current: `Commit::replaces` names the old one, and the commit is good only while
   `idx/current.json` is still the one that the call read. When another writer moved it, the call copies the new objects
   and builds the commit again.
-- A call that stops, at any point, leaves the old generation current. The next call copies what is missing. A copy has the name of
-  the object and a hash of its source (`seg/3.1f0c22ab.thread`), so copies of a generation that is no longer the
-  current one are not taken. It also
+- A call that stops, at any point, leaves the old generation current. The next call copies what is missing. It also
   does that when `deadline` passed: `committed` is then false, and `done` of `objects` says how far it is.
+- A copy has the name of the object and a hash of its source (`seg/3.1f0c22ab.thread`). When another generation became
+  the current one between two calls, the copies of the first one are not taken.
 - The old generation stays in the store, for readers that have it open. Delete it when they are gone. A writer that
   still has it open must stop: its commits do not move the pointer.
 - This is not in the TypeScript and Python SDKs. Each SDK reads the result.
