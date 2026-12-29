@@ -15,18 +15,19 @@ use crate::lex::{
     open_segments, DocRecord, KeyPage, LexIndex, LexSearchOptions, LexSearchResult, LexSegment,
     DEFAULT_TRANSIENT_BYTES,
 };
-use crate::revision::{get_required, load_rev_state, resolve_target, RevState};
+use crate::revision::{get_required, load_rev_state_after, resolve_target, RevState};
 use crate::store::{BlobStore, BoxFuture};
 use crate::wire::{CurrentPointer, Manifest, TombState};
 
 /// Whether two revisions of a generation share the routing table and the PQ codebook.
-fn same_base(a: &RevState, b: &RevState) -> bool {
-    let (fa, fb) = (&a.manifest.files, &b.manifest.files);
+fn same_base(a: &Manifest, b: &Manifest) -> bool {
+    let (fa, fb) = (&a.files, &b.files);
     fa.coarse == fb.coarse
         && fa.fine == fb.fine
         && fa.pq == fb.pq
-        && a.manifest.k1 == b.manifest.k1
-        && a.manifest.k2 == b.manifest.k2
+        && a.dim == b.dim
+        && a.k1 == b.k1
+        && a.k2 == b.k2
 }
 
 /// Delta segments of the open revision are kept in memory up to this total size.
@@ -156,9 +157,10 @@ pub struct Index {
     gen_opt: Option<String>,
     pinned: bool,
     transient: u64,
-    seg_cache: Mutex<HashMap<String, Arc<LexSegment>>>,
-    lex: Mutex<Option<Arc<LexIndex>>>,
-    delta_cache: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// Shared with the copies of [`Index::share`].
+    seg_cache: Arc<Mutex<HashMap<String, Arc<LexSegment>>>>,
+    lex: Arc<Mutex<Option<Arc<LexIndex>>>>,
+    delta_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
 }
 
 impl Index {
@@ -170,10 +172,35 @@ impl Index {
         Index::load(store, target, opts.gen, pinned, transient, None).await
     }
 
-    /// Opens the revision of a manifest the caller has read already (the writer's head), pinned.
+    /// The same open revision, for a second owner: the two hold one copy of what they read.
+    pub(crate) fn share(&self) -> Index {
+        Index {
+            store: self.store.clone(),
+            rev: self.rev.clone(),
+            base: self.base.clone(),
+            tomb: self.tomb.clone(),
+            schema: self.schema.clone(),
+            gen_opt: self.gen_opt.clone(),
+            pinned: self.pinned,
+            transient: self.transient,
+            seg_cache: self.seg_cache.clone(),
+            lex: self.lex.clone(),
+            delta_cache: self.delta_cache.clone(),
+        }
+    }
+
+    /// The routing table and the PQ codebook, when they are those of `manifest`.
+    pub(crate) fn base_of(&self, manifest: &Manifest) -> Option<Arc<Base>> {
+        let same = self.rev.gen == manifest.gen && same_base(&self.rev.manifest, manifest);
+        self.base.clone().filter(|_| same)
+    }
+
+    /// Opens the revision of a manifest the caller has read already (the writer's head), pinned. What `prev` holds of
+    /// it is not read again.
     pub(crate) async fn open_manifest(
         store: Arc<dyn BlobStore>,
         manifest: Manifest,
+        prev: Option<&Index>,
     ) -> Result<Index> {
         let gen = manifest.gen.clone();
         let target = CurrentPointer {
@@ -187,7 +214,7 @@ impl Index {
             Some(gen),
             true,
             DEFAULT_TRANSIENT_BYTES,
-            None,
+            prev,
         )
         .await
     }
@@ -200,14 +227,17 @@ impl Index {
         transient: u64,
         prev: Option<&Index>,
     ) -> Result<Index> {
-        let rev = load_rev_state(store.as_ref(), &target.gen, target.rev, target.manifest).await?;
+        let rev = load_rev_state_after(
+            store.as_ref(),
+            &target.gen,
+            target.rev,
+            target.manifest,
+            prev.map(|p| &p.rev),
+        )
+        .await?;
         let base = if !rev.manifest.has_dense() {
             None
-        } else if let Some(b) = prev.and_then(|p| {
-            p.base
-                .clone()
-                .filter(|_| p.rev.gen == rev.gen && same_base(&p.rev, &rev))
-        }) {
+        } else if let Some(b) = prev.and_then(|p| p.base_of(&rev.manifest)) {
             Some(b)
         } else {
             Some(Arc::new(load_base(store.as_ref(), &rev).await?))
@@ -256,9 +286,9 @@ impl Index {
             gen_opt,
             pinned,
             transient,
-            seg_cache: Mutex::new(segs),
-            lex: Mutex::default(),
-            delta_cache: Mutex::new(deltas),
+            seg_cache: Arc::new(Mutex::new(segs)),
+            lex: Arc::default(),
+            delta_cache: Arc::new(Mutex::new(deltas)),
         })
     }
 

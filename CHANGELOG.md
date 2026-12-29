@@ -18,6 +18,12 @@ from source, runs every check and publishes.
   upserts of `scope` `Dense`. A call can have a deadline, and a call that stopped goes on
   ([docs/rust-sdk.md](docs/rust-sdk.md)). Every SDK reads the result. **For a custom `Committer`**: `Commit` has the new
   field `replaces`, the generation that the commit takes the place of.
+- **A small write reads less** (Rust). A `Writer` keeps the head that it opened: the next write does not read the
+  segments, the tombstone sets, the slabs table and the routing table again. It takes the manifest from the pointer, and
+  looks for a crashed writer's objects only when a name is taken. A keyed upsert after another one is 6 reads,
+  whatever the number of revisions. `Index::refresh` keeps the tombstone sets and the slabs table that did not change.
+  `Writer::read_through(&index)` shares the memory of an index that the program has open
+  ([docs/rust-sdk.md](docs/rust-sdk.md)).
 - **`Index::vectors_since(rev)`** (Rust) gives the live ids whose vector is in a delta segment added after `rev`. A
   program that keeps its own list of documents to embed can see, after a stop, which of them the last commit covered.
 - **A creation that stopped before its end is finished by the next one** (TypeScript and Python). `createGeneration`

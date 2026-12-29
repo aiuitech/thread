@@ -176,8 +176,21 @@ block_on(w.upsert(UpsertInput {
 | `Writer::compact_tombstone_sets` | Drops and merges tombstone sets, of any generation, without a compaction of the cells |
 | `Writer::configure_attrs`, `configure_lexical` | A revision that changes `manifest.attrs` or `manifest.lex` |
 | `Writer::live_count` | The keys that resolve in the head revision |
+| `Writer::read_through` | Reads keys and documents through an index that the caller has open (see below) |
 
 The crate does not embed texts. Give the vectors, or an `embed` callback for chunked upserts.
+
+### What a write reads
+
+Keep one `Writer` for successive writes. It keeps the head that it opened, so the next write reads only what is new: the
+pointer with its etag, and the segment and the tombstone set of the write before. The manifest comes with the pointer
+when it is at most 16 KiB. `StoreCommitter` reads the pointer again before it moves it. So a keyed upsert after another
+one is 6 reads, whatever the number of revisions. A new `Writer` opens every segment, every tombstone set and the
+routing table first.
+
+The writer always reads the pointer first, and uses what it keeps only for the revision that it came from: a write of
+another writer is seen. The memory is that of an open `Index`. If your program has the same index open, call
+`Writer::read_through(&index)` after each `Index::refresh`: the two then hold one copy.
 
 ### Objects are never replaced
 

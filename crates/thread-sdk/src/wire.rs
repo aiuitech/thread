@@ -153,6 +153,10 @@ impl Manifest {
     pub fn has_dense(&self) -> bool {
         self.k2 > 0 && self.dim > 0
     }
+    /// Whether `other` is this revision, with the same content.
+    pub(crate) fn same(&self, other: &Manifest) -> bool {
+        self.rev == other.rev && self.gen == other.gen && self.json == other.json
+    }
     /// Cells: `k1 * k2`.
     pub fn cells(&self) -> usize {
         self.k1 as usize * self.k2 as usize

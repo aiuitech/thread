@@ -1,6 +1,7 @@
 //! Which revision to read, and loading it: `idx/current.json` (or a generation's newest manifest) to (gen, rev),
 //! then the manifest, the slabs table and the tombstone sets.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -115,6 +116,19 @@ pub async fn load_rev_state(
     rev: u64,
     inline: Option<Manifest>,
 ) -> Result<RevState> {
+    load_rev_state_after(store, gen, rev, inline, None).await
+}
+
+/// [`load_rev_state`]; the slabs table and the tombstone sets that `prev` read under the same names are not read
+/// again (an object of a generation is never written twice).
+pub(crate) async fn load_rev_state_after(
+    store: &dyn BlobStore,
+    gen: &str,
+    rev: u64,
+    inline: Option<Manifest>,
+    prev: Option<&RevState>,
+) -> Result<RevState> {
+    let prev = prev.filter(|p| p.gen == gen);
     let manifest = match inline.filter(|m| m.gen == gen && m.rev == rev) {
         Some(m) => m,
         None => {
@@ -134,10 +148,25 @@ pub async fn load_rev_state(
         .clone()
         .filter(|_| manifest.has_dense());
     let may_lack = format < 2 && !manifest.has_files;
+    let held_slabs = prev
+        .filter(|p| p.manifest.files.slabs == slabs_key)
+        .and_then(|p| p.slabs.clone())
+        .filter(|s| s.len() == cells);
+    let held_sets: HashMap<&str, &TombSet> = prev
+        .and_then(|p| Some((p, p.tomb.as_ref()?.sets())))
+        .filter(|(p, sets)| sets.len() == p.manifest.tombstones.len())
+        .map(|(p, sets)| {
+            let keys = p.manifest.tombstones.iter().map(|t| t.key.as_str());
+            keys.zip(sets).collect()
+        })
+        .unwrap_or_default();
     let slabs_fut: BoxFuture<'_, Result<Option<Vec<SlabRow>>>> = Box::pin(async move {
         let Some(key) = slabs_key else {
             return Ok(None);
         };
+        if held_slabs.is_some() {
+            return Ok(held_slabs);
+        }
         match store.get(&key, None).await? {
             Some(b) => Ok(Some(parse_slabs_table(&b, cells, &key)?)),
             // Format-1 generations may predate slabs tables: their slabs are read whole.
@@ -150,7 +179,15 @@ pub async fn load_rev_state(
         .iter()
         .map(|t| {
             let t = t.clone();
+            let held = held_sets.get(t.key.as_str()).map(|s| s.ids.clone());
             Box::pin(async move {
+                if let Some(ids) = held {
+                    return Ok(TombSet {
+                        rev: t.rev,
+                        ids,
+                        scope: t.scope,
+                    });
+                }
                 let b = get_required(store, &t.key).await?;
                 if b.len() % 4 != 0 {
                     return Err(Error::corrupt(format!("{} is not u32-aligned", t.key)));

@@ -25,6 +25,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::index::{Index, ListKeysOptions};
 use crate::json::JsonValue;
 use crate::lex::MAX_LIST_KEYS;
+use crate::revision::get_required;
 use crate::store::{BlobStore, BoxFuture, PutOptions};
 use crate::wire::{self, keys, Manifest, TombScope, TombSet, TombState};
 
@@ -255,6 +256,13 @@ impl Committer for StoreCommitter {
 
 /// Reads `idx/current.json` (head first: if it changes between the two reads, the compare-and-swap fails).
 pub async fn read_current(store: &dyn BlobStore) -> Result<Option<SeenCurrent>> {
+    Ok(read_pointer(store).await?.map(|(seen, _)| seen))
+}
+
+/// `idx/current.json` with the copy of the manifest that it carries, when it has a valid one.
+async fn read_pointer(
+    store: &dyn BlobStore,
+) -> Result<Option<(SeenCurrent, Option<(Manifest, JsonValue)>)>> {
     let Some(h) = store.head(CURRENT_KEY).await? else {
         return Ok(None);
     };
@@ -262,11 +270,19 @@ pub async fn read_current(store: &dyn BlobStore) -> Result<Option<SeenCurrent>> 
         return Ok(None);
     };
     let p = wire::parse_current(&b)?;
-    Ok(Some(SeenCurrent {
+    let inline = match p.manifest {
+        Some(m) => utf8_json(&b, CURRENT_KEY)?
+            .get("manifest")
+            .cloned()
+            .map(|json| (m, json)),
+        None => None,
+    };
+    let seen = SeenCurrent {
         etag: h.etag,
         gen: p.gen,
         rev: p.rev,
-    }))
+    };
+    Ok(Some((seen, inline)))
 }
 
 async fn advance_current(
@@ -601,7 +617,7 @@ pub(crate) struct Head {
     legacy_files: bool,
     pub(crate) manifest: Manifest,
     seen: Option<SeenCurrent>,
-    index: Option<Index>,
+    index: Option<Arc<Index>>,
 }
 
 impl Head {
@@ -1668,6 +1684,42 @@ struct EncodedSegment {
     lex_key: String,
 }
 
+fn encode_segment(lex: &LexCfg, b: &Batch) -> Result<Vec<u8>> {
+    let opts = lex.options(b.keys.is_some())?;
+    let mut job = SegmentBuilder::new(&opts).map_err(|e| Error::invalid(e.to_string()))?;
+    for (i, &id) in b.ids.iter().enumerate() {
+        job.add_keyed(
+            id,
+            b.keys.as_ref().map(|k| k[i].as_str()),
+            b.texts.as_ref().and_then(|t| t[i].as_deref()),
+            b.metas.as_ref().and_then(|m| m[i].as_deref()),
+            b.attrs.as_ref().map_or(0, |a| a[i]),
+        )
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    }
+    job.finish().map_err(|e| Error::invalid(e.to_string()))
+}
+
+/// The manifest's entry of a segment of `encode_segment`.
+fn segment_ref(lex: &LexCfg, b: &Batch, seq: u64, key: &str, bytes: usize) -> JsonValue {
+    let mut r = JsonValue::object([
+        ("seq", num(seq as f64)),
+        ("key", JsonValue::string(key)),
+        ("count", num(b.ids.len() as f64)),
+        ("bytes", num(bytes as f64)),
+        ("lex", JsonValue::Bool(true)),
+        ("docs", JsonValue::Bool(lex.docs)),
+        ("text", JsonValue::Bool(lex.docs && lex.text)),
+    ]);
+    if b.keys.is_some() {
+        r.set("keys", JsonValue::Bool(true));
+    }
+    r
+}
+
+/// The routing means of the cells, and the PQ codebook of a format-3 generation.
+type Routing = (Vec<f32>, Option<Codebook>);
+
 // ---- the writer ----
 
 /// Writes one generation of an index. Each call commits one revision (or none, when there is nothing to do).
@@ -1678,6 +1730,8 @@ pub struct Writer {
     live: Mutex<Live>,
     /// A dense compaction of this writer is running (`compact.rs`).
     pub(crate) compacting: AtomicBool,
+    /// The last head that was open for reading ([`Writer::read_through`]).
+    kept: Mutex<Option<Arc<Index>>>,
 }
 
 impl Writer {
@@ -1688,6 +1742,7 @@ impl Writer {
             opts,
             live: Mutex::new(Live::Off),
             compacting: AtomicBool::new(false),
+            kept: Mutex::default(),
         }
     }
 
@@ -1762,18 +1817,25 @@ impl Writer {
     pub(crate) async fn read_head(&self, use_list: bool) -> Result<Head> {
         let store = self.store.as_ref();
         let gen = self.gen.as_str();
-        let seen = read_current(store).await?;
+        let (seen, inline) = match read_pointer(store).await? {
+            Some((seen, inline)) => (Some(seen), inline),
+            None => (None, None),
+        };
         let rev = match &seen {
             Some(c) if !use_list && c.gen == gen => c.rev,
             _ => latest_rev(store, gen).await?,
         };
-        let key = keys::manifest(gen, rev);
-        let b = store
-            .get(&key, None)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("no manifest {key}")))?;
-        let manifest = wire::parse_manifest(&b, gen, rev)?;
-        let json = utf8_json(&b, &key)?;
+        let (manifest, json) = match inline.filter(|(m, _)| m.gen == gen && m.rev == rev) {
+            Some(both) => both,
+            None => {
+                let key = keys::manifest(gen, rev);
+                let b = store
+                    .get(&key, None)
+                    .await?
+                    .ok_or_else(|| Error::not_found(format!("no manifest {key}")))?;
+                (wire::parse_manifest(&b, gen, rev)?, utf8_json(&b, &key)?)
+            }
+        };
         let legacy_files = json.get("files").is_none()
             && manifest.has_dense()
             && manifest.format == 1
@@ -1788,13 +1850,35 @@ impl Writer {
         })
     }
 
-    /// The head revision open for reading (keys, docs), opened once per head.
+    /// The head revision open for reading (keys, docs), opened once per head. The writer keeps it: the next head
+    /// reads only what it does not share with this one.
     async fn index<'h>(&self, head: &'h mut Head) -> Result<&'h Index> {
         if head.index.is_none() {
-            head.index =
-                Some(Index::open_manifest(self.store.clone(), head.manifest.clone()).await?);
+            let kept = self.kept();
+            let index = match kept {
+                Some(k) if k.manifest().same(&head.manifest) => k,
+                k => Arc::new(
+                    Index::open_manifest(self.store.clone(), head.manifest.clone(), k.as_deref())
+                        .await?,
+                ),
+            };
+            *self.kept.lock().unwrap() = Some(index.clone());
+            head.index = Some(index);
         }
         Ok(head.index.as_ref().expect("opened"))
+    }
+
+    fn kept(&self) -> Option<Arc<Index>> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    /// Gives the writer a revision that the caller has open: the writer reads keys and documents through it, and the
+    /// two hold one copy of what they read. Call it after [`Index::refresh`], when the caller reads and writes one
+    /// index. Without it the writer keeps the last head that it opened itself.
+    pub fn read_through(&self, index: &Index) {
+        if index.gen() == self.gen {
+            *self.kept.lock().unwrap() = Some(Arc::new(index.share()));
+        }
     }
 
     /// Commits `next` as revision `head.rev + 1`. `None`: another writer took the revision.
@@ -1850,13 +1934,14 @@ impl Writer {
     }
 
     /// Writes an immutable object at `key`, or at a unique sibling `{stem}.{nonce}{ext}` if the key is taken.
+    /// A create-only put; false when the name is taken.
+    async fn put_new(&self, key: &str, data: &[u8]) -> Result<bool> {
+        let put = self.store.put(key, data, PutOptions::if_absent()).await?;
+        Ok(put.is_some())
+    }
+
     pub(crate) async fn put_unique(&self, key: &str, data: &[u8]) -> Result<String> {
-        if self
-            .store
-            .put(key, data, PutOptions::if_absent())
-            .await?
-            .is_some()
-        {
+        if self.put_new(key, data).await? {
             return Ok(key.to_string());
         }
         let dot = key.rfind('.').unwrap_or(key.len());
@@ -1894,69 +1979,15 @@ impl Writer {
         Ok(seq)
     }
 
-    async fn encode_segment(&self, seq: u64, lex: &LexCfg, b: &Batch) -> Result<EncodedSegment> {
-        let opts = lex.options(b.keys.is_some())?;
-        let mut job = SegmentBuilder::new(&opts).map_err(|e| Error::invalid(e.to_string()))?;
-        for (i, &id) in b.ids.iter().enumerate() {
-            job.add_keyed(
-                id,
-                b.keys.as_ref().map(|k| k[i].as_str()),
-                b.texts.as_ref().and_then(|t| t[i].as_deref()),
-                b.metas.as_ref().and_then(|m| m[i].as_deref()),
-                b.attrs.as_ref().map_or(0, |a| a[i]),
-            )
-            .map_err(|e| Error::invalid(e.to_string()))?;
+    /// What routes and packs the vectors of `m`: from the head that is open, or read.
+    async fn routing(&self, m: &Manifest) -> Result<Routing> {
+        if let Some(base) = self.kept().and_then(|k| k.base_of(m)) {
+            return Ok((base.router.fine_mean_all().to_vec(), base.pq.clone()));
         }
-        let bytes = job.finish().map_err(|e| Error::invalid(e.to_string()))?;
-        let key = self
-            .put_unique(&key_segment(&self.gen, seq), &bytes)
-            .await?;
-        let mut r = JsonValue::object([
-            ("seq", num(seq as f64)),
-            ("key", JsonValue::string(&key)),
-            ("count", num(b.ids.len() as f64)),
-            ("bytes", num(bytes.len() as f64)),
-            ("lex", JsonValue::Bool(true)),
-            ("docs", JsonValue::Bool(lex.docs)),
-            ("text", JsonValue::Bool(lex.docs && lex.text)),
-        ]);
-        if b.keys.is_some() {
-            r.set("keys", JsonValue::Bool(true));
-        }
-        Ok(EncodedSegment {
-            key,
-            reference: r,
-            lex_key: String::new(),
-        })
-    }
-
-    async fn encode_delta(&self, m: &Manifest, b: &Batch, seq: u64) -> Result<EncodedDelta> {
         let store = self.store.as_ref();
         let files = &m.files;
-        let vectors = b.vectors.as_ref().expect("a batch with vectors");
-        let rows: Vec<usize> = match &b.vec_at {
-            Some(at) => at.clone(),
-            None => (0..b.ids.len()).collect(),
-        };
-        if m.format == 3 && files.pq.is_none() {
-            return Err(Error::corrupt(format!(
-                "format 3 generation {} has no PQ codebook",
-                self.gen
-            )));
-        }
-        let files_key = format!(
-            "{}|{}|{}|{}",
-            self.gen,
-            files.coarse,
-            files.fine,
-            files.pq.as_deref().unwrap_or("-")
-        );
-        let mb = store
-            .get(&files.fine, None)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("missing {}", files.fine)))?;
-        let k = m.cells();
-        let dim = m.dim as usize;
+        let mb = get_required(store, &files.fine).await?;
+        let (k, dim) = (m.cells(), m.dim as usize);
         if mb.len() % 4 != 0 || mb.len() / 4 != k * dim {
             return Err(Error::corrupt(format!(
                 "{} has {} means, expected {k}",
@@ -1964,19 +1995,51 @@ impl Writer {
                 mb.len() / 4 / dim.max(1)
             )));
         }
-        let means: Vec<f32> = mb
+        let means = mb
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let mut enc = DeltaEncoder::new(dim, k, means, seq as u32)
+        let pq = match &files.pq {
+            Some(key) if m.format == 3 => {
+                Some(Codebook::from_bytes(&get_required(store, key).await?)?)
+            }
+            _ => None,
+        };
+        Ok((means, pq))
+    }
+
+    /// The delta of a batch and its bytes, not stored yet. Its key is the plain name of `seq`.
+    fn encode_delta(
+        &self,
+        m: &Manifest,
+        (means, pq): &Routing,
+        b: &Batch,
+        seq: u64,
+    ) -> Result<(EncodedDelta, Vec<u8>)> {
+        let files = &m.files;
+        let vectors = b.vectors.as_ref().expect("a batch with vectors");
+        let rows: Vec<usize> = match &b.vec_at {
+            Some(at) => at.clone(),
+            None => (0..b.ids.len()).collect(),
+        };
+        let files_key = format!(
+            "{}|{}|{}|{}",
+            self.gen,
+            files.coarse,
+            files.fine,
+            files.pq.as_deref().unwrap_or("-")
+        );
+        let (k, dim) = (m.cells(), m.dim as usize);
+        let mut enc = DeltaEncoder::new(dim, k, means.clone(), seq as u32)
             .map_err(|e| Error::corrupt(e.to_string()))?;
         if m.format == 3 {
-            let key = files.pq.as_deref().expect("checked");
-            let pb = store
-                .get(key, None)
-                .await?
-                .ok_or_else(|| Error::not_found(format!("missing {key}")))?;
-            enc.set_codebook(Codebook::from_bytes(&pb)?)
+            let cb = pq.clone().ok_or_else(|| {
+                Error::corrupt(format!(
+                    "format 3 generation {} has no PQ codebook",
+                    self.gen
+                ))
+            })?;
+            enc.set_codebook(cb)
                 .map_err(|e| Error::corrupt(e.to_string()))?;
         }
         let mut cells = Vec::with_capacity(rows.len());
@@ -1987,16 +2050,16 @@ impl Writer {
         }
         let bytes = enc.finish();
         let n_cells = DeltaView::parse(&bytes)?.cell_counts().len();
-        let key = self.put_unique(&key_delta(&self.gen, seq), &bytes).await?;
-        Ok(EncodedDelta {
+        let delta = EncodedDelta {
             seq,
-            key,
+            key: key_delta(&self.gen, seq),
             bytes: bytes.len() as u64,
             count: rows.len(),
             cells,
             n_cells,
             files_key,
-        })
+        };
+        Ok((delta, bytes))
     }
 
     /// The ids of the parents' chunk keys the batch no longer writes.
@@ -2091,7 +2154,7 @@ impl Writer {
                     .get("nextSeq")
                     .and_then(JsonValue::as_f64)
                     .unwrap_or(1.0) as u64;
-                seq = self.alloc_seq(from).await?;
+                seq = from.max(1);
             }
             if let Some(ch) = &chunked {
                 if stale_rev != Some(rev) {
@@ -2210,7 +2273,17 @@ impl Writer {
                 s => Some(s.name()),
             };
             if b.vectors.is_some() && delta.as_ref().is_none_or(|d| d.files_key != files_key) {
-                delta = Some(self.encode_delta(&head.manifest, b, seq).await?);
+                let routing = self.routing(&head.manifest).await?;
+                let (mut e, mut bytes) = self.encode_delta(&head.manifest, &routing, b, seq)?;
+                if attempt == 1 && !self.put_new(&e.key, &bytes).await? {
+                    // A crashed writer's object has the name: a free seq, which the delta holds.
+                    seq = self.alloc_seq(seq).await?;
+                    (e, bytes) = self.encode_delta(&head.manifest, &routing, b, seq)?;
+                    e.key = self.put_unique(&e.key, &bytes).await?;
+                } else if attempt > 1 {
+                    e.key = self.put_unique(&e.key, &bytes).await?;
+                }
+                delta = Some(e);
             }
             // A segment is reused across attempts unless the ids or the lexical configuration changed (another
             // writer may configure the tokenizer before the first segment commits).
@@ -2220,11 +2293,19 @@ impl Writer {
                 .map(JsonValue::to_json)
                 .unwrap_or_default();
             if want_seg && seg.as_ref().is_none_or(|s| s.lex_key != lex_key) {
-                let mut e = self
-                    .encode_segment(seq, lex.as_ref().expect("lex"), b)
-                    .await?;
-                e.lex_key = lex_key;
-                seg = Some(e);
+                let bytes = encode_segment(lex.as_ref().expect("lex"), b)?;
+                let mut key = key_segment(&gen, seq);
+                if attempt > 1 || delta.is_some() {
+                    key = self.put_unique(&key, &bytes).await?;
+                } else if !self.put_new(&key, &bytes).await? {
+                    seq = self.alloc_seq(seq).await?;
+                    key = self.put_unique(&key_segment(&gen, seq), &bytes).await?;
+                }
+                seg = Some(EncodedSegment {
+                    reference: segment_ref(lex.as_ref().expect("lex"), b, seq, &key, bytes.len()),
+                    key,
+                    lex_key,
+                });
             }
             let mut tomb_key = None;
             if !tomb_ids.is_empty() {
