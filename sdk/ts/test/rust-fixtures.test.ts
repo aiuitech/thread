@@ -13,11 +13,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { MemoryBlobStore, type BlobStore } from "../src/index.js";
 import { FileBlobStore } from "../src/node.js";
+import { buildRoutingObjects } from "../src/routing.js";
 import { answer, type Req } from "./fixture-answers.js";
 import { thread } from "./helpers.js";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
-const BASES: Record<string, string | undefined> = { "lexical-continued": "lexical", "sq4-continued": "sq4", "dense-rust": undefined };
+const BASES: Record<string, string | undefined> = { "lexical-continued": "lexical", "sq4-continued": "sq4", "sq4-routed": "sq4", "dense-rust": undefined };
 
 interface RustFixture {
 	name: string;
@@ -75,4 +76,27 @@ describe("Rust-written fixtures (crates/thread-sdk/tests/write_proofs.rs)", () =
 			expect(fx.cases.length).toBeGreaterThan(10);
 		});
 	}
+
+	it("sq4-routed: the tree and the routing tables of a Rust compaction are the ones this SDK builds", async () => {
+		const store = await storeOf("sq4-routed");
+		const ix = await thread.open({ store, cache: false, refreshInterval: 0 });
+		const m = ix.manifest;
+		ix.close();
+		expect(m.change).toMatchObject({ op: "compact", splits: expect.any(Array) });
+		expect(m.k2).toBeGreaterThan(5);
+		const fine = (await store.get(m.files!.fine))!;
+		const means = new Float32Array(new Uint8Array(fine).buffer);
+		expect(means.length).toBe(m.k2 * m.dim);
+		const t = m.tree! as unknown as { key: string; groups: number; iters: number; seed: number };
+		const tree = new Uint8Array((await store.get(t.key))!);
+		const mine = thread.wasm.build_centroid_tree(means, m.dim, t.groups, t.iters, t.seed);
+		// The same groups and members; the group means agree up to the order of the additions.
+		const words = (b: Uint8Array) => ({ u: new Uint32Array(b.slice().buffer), f: new Float32Array(b.slice().buffer) });
+		const [a, b] = [words(tree), words(mine)];
+		expect(a.u.length).toBe(b.u.length);
+		expect([...a.u].filter((x, i) => x !== b.u[i] && Math.abs(a.f[i]! - b.f[i]!) > 1e-6)).toEqual([]);
+		const { objects, routing } = buildRoutingObjects(thread.wasm, { fineKey: m.files!.fine, fine: means, dim: m.dim, grouped: { gen: ix.gen, rev: m.rev!, treeKey: t.key, tree, elem: "i8" } });
+		expect(m.routing).toEqual(routing);
+		for (const [key, bytes] of objects) expect(new Uint8Array((await store.get(key))!), key).toEqual(bytes);
+	});
 });

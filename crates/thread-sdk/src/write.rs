@@ -8,7 +8,7 @@
 //! caller can route it to another party. A commit that loses the race is built again on the new head.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use thread_core::delta::{DeltaEncoder, DeltaView};
@@ -39,7 +39,7 @@ pub const CAS_ATTEMPTS: u32 = 10;
 /// `idx/current.json` carries a copy of a manifest up to this size (UTF-8 bytes).
 pub const INLINE_MANIFEST_MAX: usize = 16 * 1024;
 /// The `writer` of every change record (the TypeScript SDK writes the same name).
-const WRITER: &str = "thread-sdk";
+pub(crate) const WRITER: &str = "thread-sdk";
 const SCOPED_TOMBSTONES: &str = "scoped-tombstones";
 const CURRENT_KEY: &str = "idx/current.json";
 
@@ -125,10 +125,10 @@ pub struct WriterOptions {
 }
 
 impl WriterOptions {
-    fn now(&self) -> String {
+    pub(crate) fn now(&self) -> String {
         self.clock.as_ref().map_or_else(system_time, |c| c())
     }
-    fn nonce(&self) -> String {
+    pub(crate) fn nonce(&self) -> String {
         self.nonce.as_ref().map_or_else(system_nonce, |n| n())
     }
     fn committer(&self) -> Arc<dyn Committer> {
@@ -136,7 +136,7 @@ impl WriterOptions {
             .clone()
             .unwrap_or_else(|| Arc::new(StoreCommitter))
     }
-    async fn backoff(&self, attempt: u32) {
+    pub(crate) async fn backoff(&self, attempt: u32) {
         if let Some(b) = &self.backoff {
             b(attempt).await;
         }
@@ -404,7 +404,7 @@ fn push(m: &mut JsonValue, key: &str, v: JsonValue) {
     m.set(key, JsonValue::Array(arr));
 }
 
-fn num(v: impl Into<f64>) -> JsonValue {
+pub(crate) fn num(v: impl Into<f64>) -> JsonValue {
     JsonValue::Number(v.into())
 }
 
@@ -505,7 +505,7 @@ fn schema_of(m: &JsonValue) -> Result<Option<AttrSchema>> {
     }
 }
 
-fn json_to_serde(v: &JsonValue) -> serde_json::Value {
+pub(crate) fn json_to_serde(v: &JsonValue) -> serde_json::Value {
     serde_json::from_str(&v.to_json()).unwrap_or(serde_json::Value::Null)
 }
 
@@ -574,19 +574,19 @@ async fn live_after(ix: &Index, hidden: &HashSet<u32>, added: &[String]) -> Resu
 
 // ---- the head of a generation ----
 
-struct Head {
-    rev: u64,
+pub(crate) struct Head {
+    pub(crate) rev: u64,
     json: JsonValue,
     /// A format-1 generation of the first layout: no `files` and no slabs table. Its revisions keep `files` absent,
     /// since readers allow the missing table only then.
     legacy_files: bool,
-    manifest: Manifest,
+    pub(crate) manifest: Manifest,
     seen: Option<SeenCurrent>,
     index: Option<Index>,
 }
 
 impl Head {
-    fn inherit(&self) -> JsonValue {
+    pub(crate) fn inherit(&self) -> JsonValue {
         let mut n = inherit(&self.json);
         if self.legacy_files {
             n.remove("files");
@@ -604,11 +604,11 @@ impl Head {
 }
 
 /// What a commit wrote.
-struct Committed {
-    rev: u64,
-    parent_rev: u64,
+pub(crate) struct Committed {
+    pub(crate) rev: u64,
+    pub(crate) parent_rev: u64,
     manifest_key: String,
-    current_updated: bool,
+    pub(crate) current_updated: bool,
     cas_conflicts: u32,
 }
 
@@ -1619,10 +1619,12 @@ struct EncodedSegment {
 
 /// Writes one generation of an index. Each call commits one revision (or none, when there is nothing to do).
 pub struct Writer {
-    store: Arc<dyn BlobStore>,
-    gen: String,
-    opts: WriterOptions,
+    pub(crate) store: Arc<dyn BlobStore>,
+    pub(crate) gen: String,
+    pub(crate) opts: WriterOptions,
     live: Mutex<Live>,
+    /// A dense compaction of this writer is running (`compact.rs`).
+    pub(crate) compacting: AtomicBool,
 }
 
 impl Writer {
@@ -1632,6 +1634,7 @@ impl Writer {
             gen: gen.to_string(),
             opts,
             live: Mutex::new(Live::Off),
+            compacting: AtomicBool::new(false),
         }
     }
 
@@ -1685,6 +1688,14 @@ impl Writer {
         Ok(all_keys(ix, "").await?.len() as u64)
     }
 
+    /// The count of a revision that changes no document: the head's, when the writer tracks it.
+    pub(crate) async fn live_unchanged(&self, head: &mut Head) -> Result<Option<u64>> {
+        if !self.tracking() {
+            return Ok(None);
+        }
+        Ok(Some(self.live_base(head).await?))
+    }
+
     fn record_live(&self, rev: u64, count: Option<u64>) {
         let mut l = self.live.lock().unwrap();
         if !matches!(*l, Live::Off) {
@@ -1695,7 +1706,7 @@ impl Writer {
         }
     }
 
-    async fn read_head(&self, use_list: bool) -> Result<Head> {
+    pub(crate) async fn read_head(&self, use_list: bool) -> Result<Head> {
         let store = self.store.as_ref();
         let gen = self.gen.as_str();
         let seen = read_current(store).await?;
@@ -1734,7 +1745,7 @@ impl Writer {
     }
 
     /// Commits `next` as revision `head.rev + 1`. `None`: another writer took the revision.
-    async fn try_commit(
+    pub(crate) async fn try_commit(
         &self,
         head: &Head,
         mut next: JsonValue,
@@ -1777,7 +1788,7 @@ impl Writer {
         }))
     }
 
-    fn lost(&self, conflicts: u32) -> Error {
+    pub(crate) fn lost(&self, conflicts: u32) -> Error {
         Error::conflict(format!(
             "{}: lost the manifest race {conflicts} times",
             self.gen
@@ -1785,7 +1796,7 @@ impl Writer {
     }
 
     /// Writes an immutable object at `key`, or at a unique sibling `{stem}.{nonce}{ext}` if the key is taken.
-    async fn put_unique(&self, key: &str, data: &[u8]) -> Result<String> {
+    pub(crate) async fn put_unique(&self, key: &str, data: &[u8]) -> Result<String> {
         if self
             .store
             .put(key, data, PutOptions::if_absent())
@@ -2678,11 +2689,7 @@ impl Writer {
             }
             change.set("writer", JsonValue::string(WRITER));
             next.set("change", change);
-            let live = if self.tracking() {
-                Some(self.live_base(&mut head).await?)
-            } else {
-                None
-            };
+            let live = self.live_unchanged(&mut head).await?;
             if let Some(c) = self.try_commit(&head, next, live).await? {
                 return Ok(CompactSegmentsResult {
                     gen: gen.clone(),
@@ -2725,11 +2732,7 @@ impl Writer {
                     ("writer", JsonValue::string(WRITER)),
                 ]),
             );
-            let live = if self.tracking() {
-                Some(self.live_base(&mut head).await?)
-            } else {
-                None
-            };
+            let live = self.live_unchanged(&mut head).await?;
             if let Some(c) = self.try_commit(&head, next, live).await? {
                 return Ok(ConfigureResult {
                     gen: self.gen.clone(),

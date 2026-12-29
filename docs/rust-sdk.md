@@ -4,8 +4,8 @@ The crate `thread-sdk` (`crates/thread-sdk`) reads and writes a thread index fro
 blob store and gives keyword, vector and hybrid search, documents by id, records by key and key listings. It gives
 the same hits, in the same order, as the TypeScript SDK on the same index.
 
-It writes too: it creates generations, upserts, deletes and compacts segments, with the bytes the TypeScript
-writer gives for the same inputs. It does not yet compact the dense side or collect garbage (see the last section).
+It writes too: it creates generations, upserts, deletes, and compacts the segments and the dense side, with the bytes
+the TypeScript writer gives for the same inputs. It does not yet collect garbage (see the last section).
 
 ## Add it
 
@@ -171,6 +171,7 @@ block_on(w.upsert(UpsertInput {
 | `Writer::upsert` | Documents by id or by key: vectors (a `None` row for a document without one), texts, metas, attribute words, payloads; `replace`, `scope` (`Both`, `Dense`, `Lexical`), `chunk` with an `embed` callback |
 | `Writer::delete_keys`, `delete_ids` | One tombstone set |
 | `Writer::compact_segments` | Merges the segments into one base segment, or with `max_input_bytes` the first run that fits |
+| `Writer::compact` | One bounded dense compaction (see below) |
 | `Writer::configure_attrs`, `configure_lexical` | A revision that changes `manifest.attrs` or `manifest.lex` |
 | `Writer::live_count` | The keys that resolve in the head revision |
 
@@ -238,10 +239,38 @@ The first rows assume one key per id, which keyed writes keep.
 `WriterOptions::clock` gives the time of `createdAt` and `updatedAt`, and `WriterOptions::nonce` the suffix of a
 unique sibling key. With a fixed clock, the writer writes the bytes of the TypeScript writer for the same calls.
 `crates/thread-sdk/tests/write_parity.rs` checks it on the keyword-only fixtures (every object, with chunks,
-deletes, a partial compaction and an attribute schema) and on the first revisions of the dense fixture (the
-generation, its slab and means, two upserts with vectors, attributes and payloads). The delta segment picks each
+deletes, a partial compaction and an attribute schema) and on every object of the dense fixture: the generation,
+upserts with vectors, attributes and payloads, scoped upserts, deletes, and four compactions that split one cell into
+five (one of them races a delete). `tests/compact.rs` does the same for a compaction of a generation with a codebook.
+The delta segment picks each
 vector's cell by the largest dot product. The wasm build adds dot products in another order than a native build, so
 a vector that is almost as near to two cells can go to another cell. The test vectors do not have such a tie.
+
+## Dense compaction
+
+`Writer::compact` is `index.compact` of the TypeScript SDK: it folds the oldest delta segments into new slabs, splits
+the cells that grew past `maxCellEntries`, and drops or merges tombstone sets
+([update-path.md](update-path.md), "Compaction"). It takes the same lock (`idx/{gen}/compact.lock`) and writes the
+same objects, so both SDKs can compact one index.
+
+```rust,ignore
+let due = compaction_status(index.manifest()).due; // the policy of the manifest, no reads
+while block_on(w.compact(&CompactOptions::default())).unwrap().cells > 0 {}
+```
+
+- Below every threshold of `manifest.compaction` a call does nothing. `force: true` compacts always.
+- A call is bounded: `max_bytes` (default 48 MiB of memory), `cells_per_run` (256), `deadline_ms` (27,000). `more` says
+  that another call has work. A call folds at least the oldest delta, or splits the cell that keeps it out.
+- The deadline uses the clock of the process. `WriterOptions::clock` gives only the times that are written.
+- `owner` names the holder of the lock. Give a stable one when the process can stop: its next call takes its own lock
+  at once. The lock of another owner is taken after 10 minutes. On a store without deletes, a call marks its lock as
+  released.
+- A call runs its encoding on the calling task.
+
+**A difference:** this SDK never replaces a slab. A call that stopped can leave slabs that no revision names. The next
+call on the same revision takes the ones with the same bytes. If one has other bytes, the call ends with `Conflict`,
+and a call after the next revision writes other keys. The TypeScript SDK replaces such a slab when no revision can
+name it. The lock and `compact.last.json` are the two objects of a compaction that a put replaces (compare-and-swap).
 
 ## How the results are checked
 
@@ -260,6 +289,13 @@ To write the fixtures again after a change to the format or the SDK:
 cd sdk/ts && THREAD_WRITE_FIXTURES=1 npx vitest run test/read-fixtures.test.ts
 ```
 
+### Compactions against a model
+
+`crates/thread-sdk/tests/compact.rs` keeps the documents that must be found next to the index. After upserts, new
+vectors, deletes and compactions in random order, with few cells, little memory or no time, each live document has its
+own vector and nothing else has one. Another test stops a compaction before each of its puts in turn: the index
+answers the same, and the next call finishes the work.
+
 ### Indexes that both SDKs write
 
 `crates/thread-sdk/tests/write_proofs.rs` runs every write through a store that fails any put to an existing key,
@@ -268,9 +304,9 @@ loses the race, a segment compaction that loses the race to a delete, and a boun
 the race to an upsert or to a rollback. It checks the tracked live count against an exact count on a keyword-only
 generation, after keyed and chunked upserts, a lexical-scoped upsert, an upsert with `ids`, deletes by key and by
 id, and a full segment compaction. It does not run a dense-scoped upsert or a configure there: the table above gives their counts.
-It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, two of them on top of a
-TypeScript fixture (the keyword-only one, and the dense one after the TypeScript SDK compacted and split it), with
-the answers of this crate. `sdk/ts/test/rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. To
+It also writes the fixtures of `sdk/ts/test/fixtures/rust`: indexes the Rust writer wrote, three of them on top of a
+TypeScript fixture (the keyword-only one, the dense one after the TypeScript SDK compacted and split it, and the dense
+one with a centroid tree and routing tables, which the Rust compaction writes again), with the answers of this crate. `sdk/ts/test/rust-fixtures.test.ts` opens them with the TypeScript SDK and compares. To
 write them again:
 
 ```sh
@@ -283,9 +319,8 @@ THREAD_WRITE_FIXTURES=1 cargo test -p thread-sdk --test write_proofs
 
 ## Not yet in the Rust SDK
 
-- The dense compaction (`compact`: folding deltas into slabs, purging tombstoned ids, splitting cells), its lock,
-  and the build of a generation from a corpus (`bulkBuild`, k-means). Compact a dense generation with the
-  TypeScript SDK.
+- The build of a generation from a corpus (`bulkBuild`, k-means).
+- A pool of workers for a compaction (`pool`): the cells are encoded one after another.
 - Garbage collection, `setCurrent`, `dropGeneration` and the rebuild into a new generation.
 - `commitMergedSegment` (a segment merged by another process).
 - The embedder of `manifest.embedding`: give vectors, or an `embed` callback.

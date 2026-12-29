@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thread_sdk::{
-    block_on, create_lexical_generation, BlobStore, ChunkOptions, CreateLexicalOptions, Index,
-    JsonValue, MemoryBlobStore, OpenOptions, UpsertInput, Writer, WriterOptions,
+    block_on, create_lexical_generation, BlobStore, BoxFuture, ChunkOptions, Commit, CommitOutcome,
+    Committer, CreateLexicalOptions, Index, JsonValue, MemoryBlobStore, OpenOptions,
+    StoreCommitter, UpsertInput, UpsertScope, Writer, WriterOptions,
 };
 
 fn root() -> PathBuf {
@@ -301,12 +302,14 @@ fn unit_rows(
     out
 }
 
-/// The dense side: `sq4` of `read-fixtures.test.ts` starts with `createGeneration` (one cell, format 2) and two
-/// keyed upserts with vectors, texts, metas, attrs and payloads. The Rust writer writes those objects with the
-/// bytes of the TypeScript writer (the manifests, the slab, the means, the delta segments, the segments).
+/// The dense side: the whole of `sq4` of `read-fixtures.test.ts`. It starts with `createGeneration` (one cell, format
+/// 2) and two keyed upserts with vectors, texts, metas, attrs and payloads; compactions split its one cell; then come
+/// more upserts, scoped ones, a delete by key, and a delete that commits while a compaction runs. The Rust writer
+/// writes every object of it with the bytes of the TypeScript writer: the manifests, the slabs and their table, the
+/// means, the delta segments, the segments and the tombstone sets.
 #[test]
-fn a_dense_generation_and_its_first_upserts_have_the_typescript_bytes() {
-    use thread_sdk::{create_generation, CreateGenerationOptions};
+fn a_dense_generation_with_its_compactions_has_the_typescript_bytes() {
+    use thread_sdk::{create_generation, CompactOptions, CompactOutcome, CreateGenerationOptions};
     const DIM: usize = 8;
     let mem = Arc::new(MemoryBlobStore::new());
     let opts = fixture_options();
@@ -327,47 +330,117 @@ fn a_dense_generation_and_its_first_upserts_have_the_typescript_bytes() {
     let mut r = rng(77);
     let centers = unit_rows(5, DIM, &mut r, None, 0.5);
     let v = unit_rows(160, DIM, &mut r, Some(&centers), 0.35);
-    let w = Writer::new(mem.clone(), "sq", opts);
-    let put = |a: usize, b: usize| {
-        block_on(
-            w.upsert(UpsertInput {
-                keys: Some((a..b).map(|i| format!("v/{i}")).collect()),
-                vectors: Some(
-                    (a..b)
-                        .map(|i| Some(v[i * DIM..(i + 1) * DIM].to_vec()))
-                        .collect(),
-                ),
-                texts: Some((a..b).map(|i| Some(text_of(i))).collect()),
-                metas: Some((a..b).map(|i| Some(format!("meta {i}"))).collect()),
-                attrs: Some(
-                    (a..b)
-                        .map(|i| json(&format!("{{\"tag\":{}}}", i % 16)))
-                        .collect(),
-                ),
-                payloads: Some((a..b).map(|i| format!("pl{i}").into_bytes()).collect()),
-                ..UpsertInput::default()
-            }),
+    let vectors = |ids: std::ops::Range<usize>| {
+        Some(
+            ids.map(|i| Some(v[i * DIM..(i + 1) * DIM].to_vec()))
+                .collect::<Vec<_>>(),
         )
+    };
+    let keys = |ids: &[usize]| Some(ids.iter().map(|i| format!("v/{i}")).collect::<Vec<_>>());
+    let tag = |i: usize| json(&format!("{{\"tag\":{}}}", i % 16));
+    let w = Writer::new(mem.clone(), "sq", opts.clone());
+    let put = |a: usize, b: usize| {
+        block_on(w.upsert(UpsertInput {
+            keys: keys(&(a..b).collect::<Vec<_>>()),
+            vectors: vectors(a..b),
+            texts: Some((a..b).map(|i| Some(text_of(i))).collect()),
+            metas: Some((a..b).map(|i| Some(format!("meta {i}"))).collect()),
+            attrs: Some((a..b).map(tag).collect()),
+            payloads: Some((a..b).map(|i| format!("pl{i}").into_bytes()).collect()),
+            ..UpsertInput::default()
+        }))
         .unwrap()
     };
     put(0, 60);
     put(60, 120);
-    let want = dir_objects(&root().join("sq4"));
+    let force = CompactOptions {
+        force: true,
+        ..CompactOptions::default()
+    };
+    let mut splits = Vec::new();
+    loop {
+        let c = block_on(w.compact(&force)).unwrap();
+        assert_eq!(c.outcome, CompactOutcome::Committed);
+        splits.push(c.splits.len());
+        if !c.more {
+            break;
+        }
+    }
+    assert_eq!(splits, [1, 2, 1], "the one cell became five");
+    put(120, 150);
+    block_on(w.upsert(UpsertInput {
+        keys: keys(&[3, 4]),
+        vectors: vectors(150..152),
+        attrs: Some(vec![tag(3), tag(4)]),
+        scope: UpsertScope::Dense,
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    let some = |t: [&str; 2]| Some(t.iter().map(|t| Some(t.to_string())).collect::<Vec<_>>());
+    block_on(w.upsert(UpsertInput {
+        keys: keys(&[5, 130]),
+        texts: some(["renamed five galaxy", "renamed one thirty galaxy"]),
+        metas: some(["m5b", "m130b"]),
+        scope: UpsertScope::Lexical,
+        ..UpsertInput::default()
+    }))
+    .unwrap();
+    block_on(w.delete_keys(&keys(&[6, 125]).unwrap())).unwrap();
+    put(152, 160);
+    // A delete that commits while the compaction runs.
+    let ids = {
+        let ix = block_on(Index::open(mem.clone(), OpenOptions::default())).unwrap();
+        let found = block_on(ix.resolve_keys(&keys(&[153, 156, 40]).unwrap())).unwrap();
+        found.into_values().collect::<Vec<u32>>()
+    };
+    let racing = Writer::new(
+        mem.clone(),
+        "sq",
+        WriterOptions {
+            committer: Some(Arc::new(DeleteFirst {
+                ids: std::sync::Mutex::new(Some(ids)),
+                on: Writer::new(mem.clone(), "sq", opts.clone()),
+            })),
+            ..opts
+        },
+    );
+    let c = block_on(racing.compact(&force)).unwrap();
+    assert_eq!((c.base_rev, c.parent_rev, c.rev), (Some(10), Some(11), 12));
+    assert_eq!(c.conflicts, 1);
+
     let mut got = mem_objects(&mem);
-    // The fixture's pointer names its last revision.
-    got.remove("idx/current.json");
-    let want: BTreeMap<String, Vec<u8>> = want
-        .into_iter()
-        .filter(|(k, _)| got.contains_key(k))
-        .collect();
-    assert_same_objects("sq4 (first revisions)", &want, &got);
-    assert_eq!(
-        want.len(),
-        got.len(),
-        "every object the Rust writer wrote is in the fixture"
-    );
-    eprintln!(
-        "write parity: sq4: {} objects of the first revisions equal",
-        got.len()
-    );
+    // The record of the runs has their times; the fixture does not have it.
+    let last = got
+        .remove("idx/sq/compact.last.json")
+        .expect("the runs are recorded");
+    let last: serde_json::Value = serde_json::from_slice(&last).unwrap();
+    assert_eq!(last["recent"].as_array().unwrap().len(), 4);
+    assert_eq!(last["last"]["outcome"], "committed");
+    // Here the delete commits after the compaction read the head for its commit, so the compaction wrote a table for
+    // the revision that it lost. In the fixture's build the delete commits before that read.
+    assert!(got.remove("idx/sq/slabs.11.json").is_some());
+    assert_same_objects("sq4", &dir_objects(&root().join("sq4")), &got);
+    eprintln!("write parity: sq4: {} objects equal", got.len());
+}
+
+/// Deletes ids on another writer just before the first commit it sees, then commits on the store.
+struct DeleteFirst {
+    ids: std::sync::Mutex<Option<Vec<u32>>>,
+    on: Writer,
+}
+
+impl Committer for DeleteFirst {
+    fn commit<'a>(
+        &'a self,
+        store: &'a dyn BlobStore,
+        commit: &'a Commit,
+    ) -> BoxFuture<'a, thread_sdk::Result<CommitOutcome>> {
+        Box::pin(async move {
+            let ids = self.ids.lock().unwrap().take();
+            if let Some(ids) = ids {
+                self.on.delete_ids(&ids).await?;
+            }
+            StoreCommitter.commit(store, commit).await
+        })
+    }
 }

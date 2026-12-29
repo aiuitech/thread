@@ -24,6 +24,7 @@
 
 mod attrs;
 mod chunk;
+mod compact;
 mod dense;
 mod error;
 mod index;
@@ -40,6 +41,11 @@ pub use attrs::{
     AttrSchema, FieldType,
 };
 pub use chunk::{chunk_index_of, chunk_key, chunk_text, Chunk, ChunkOptions};
+pub use compact::{
+    compact_last_key, compact_lock_key, compaction_limits, compaction_status, CompactOptions,
+    CompactOutcome, CompactResult, CompactionLimits, CompactionPressure, CompactionStatus,
+    SplitDone, COMPACT_DEFAULT_MAX_BYTES, COMPACT_LOCK_STALE_MS,
+};
 pub use dense::{Hit, HitSource, QueryOptions, QueryParams, QueryResult};
 pub use error::{Error, ErrorKind, Result};
 pub use index::{

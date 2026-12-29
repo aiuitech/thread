@@ -6,6 +6,11 @@ from source, runs every check and publishes.
 
 ## Unreleased
 
+- **The Rust SDK compacts the dense side.** `Writer::compact` folds delta segments into slabs, splits cells that grew
+  past `maxCellEntries`, and drops or merges tombstone sets, with the lock, the bounds and the bytes of
+  `index.compact` of the TypeScript SDK. `compaction_status` and `compaction_limits` say when it is due and what a
+  budget can do. It never replaces a slab: one with other bytes that a stopped call left makes the call end with a
+  conflict until the next revision ([docs/rust-sdk.md](docs/rust-sdk.md)).
 - **`Index::vectors_since(rev)`** (Rust) gives the live ids whose vector is in a delta segment added after `rev`. A
   program that keeps its own list of documents to embed can see, after a stop, which of them the last commit covered.
 - **A creation that stopped before its end is finished by the next one** (TypeScript and Python). `createGeneration`

@@ -21,9 +21,10 @@ use common::*;
 use serde_json::Value;
 use thread_sdk::{
     block_on, create_generation, create_lexical_generation, BlobStore, BoxFuture, ByteRange,
-    ChunkOptions, Commit, CommitOutcome, Committer, CreateGenerationOptions, CreateLexicalOptions,
-    Index, JsonValue, LexSearchOptions, MemoryBlobStore, ObjectHead, OpenOptions, PutOptions,
-    StoreCommitter, StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
+    ChunkOptions, Commit, CommitOutcome, Committer, CompactOptions, CreateGenerationOptions,
+    CreateLexicalOptions, Index, JsonValue, LexSearchOptions, MemoryBlobStore, ObjectHead,
+    OpenOptions, PutOptions, StoreCommitter, StoreError, StoreResult, UpsertInput, UpsertScope,
+    Writer, WriterOptions,
 };
 
 // ---- a store that only creates ----
@@ -808,6 +809,69 @@ fn continue_sq4() -> (MemoryBlobStore, Vec<Value>) {
     (mem, reqs)
 }
 
+/// `sq4-routed`: `sq4` with a centroid tree and the compact routing tables, then a Rust backlog and the Rust
+/// compactions of it: the cells split, so the means, the tree and each table are written again.
+fn compact_routed() -> (MemoryBlobStore, Vec<Value>) {
+    use thread_core::route::CentroidTree;
+    use thread_core::routing::{encode_grouped, encode_rows, Elem, GroupedTable};
+    const DIM: usize = 8;
+    let (mem, store) = from_dir(&root().join("sq4"));
+    let get = |k: &str| block_on(mem.get(k, None)).unwrap().unwrap();
+    let mut m: Value = serde_json::from_slice(&get("idx/sq/manifest.12.json")).unwrap();
+    let means: Vec<f32> = (get("idx/sq/fine.5.f32").chunks_exact(4))
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let k = means.len() / DIM;
+    let tree = CentroidTree::build(&means, DIM, k, 2, 10, 7);
+    let grouped = encode_grouped(&means, DIM, &tree, Elem::I8);
+    let g = GroupedTable::parse(&grouped).unwrap();
+    let tables = [
+        ("idx/sq/tree.13.bin", tree.to_bytes()),
+        ("idx/sq/fine.5.f16", encode_rows(&means, DIM, Elem::F16)),
+        ("idx/sq/fine.5.i8", encode_rows(&means, DIM, Elem::I8)),
+        ("idx/sq/fine.grouped.13.i8", grouped),
+    ];
+    let of = |i: usize| serde_json::json!({"key": tables[i].0, "bytes": tables[i].1.len()});
+    m["rev"] = 13.into();
+    m["parentRev"] = 12.into();
+    m["change"] = serde_json::json!({"op": "publish"});
+    m["tree"] = serde_json::json!({"key": tables[0].0, "groups": 2, "beam": 2, "iters": 10, "seed": 7, "bytes": tables[0].1.len()});
+    m["routing"] = serde_json::json!({
+        "fine": "idx/sq/fine.5.f32", "f16": of(1), "i8": of(2),
+        "grouped": {"key": tables[3].0, "tree": tables[0].0, "elem": "i8", "groups": g.groups, "rows": g.n_rows,
+            "dataOff": g.data_off, "rowBytes": g.row_bytes(), "bytes": tables[3].1.len()},
+    });
+    for (k, b) in &tables {
+        mem.insert(*k, b.clone());
+    }
+    mem.insert("idx/sq/manifest.13.json", m.to_string().into_bytes());
+    mem.insert("idx/current.json", br#"{"gen":"sq","rev":13}"#.to_vec());
+    let w = Writer::new(store, "sq", fixed_options());
+    for a in [0usize, 30, 60] {
+        block_on(w.upsert(UpsertInput {
+            keys: Some((a..a + 30).map(|i| format!("r/{i}")).collect()),
+            vectors: Some((a..a + 30).map(|i| Some(vector(i, DIM))).collect()),
+            texts: Some((a..a + 30).map(|i| Some(text(i))).collect()),
+            payloads: Some((a..a + 30).map(|i| format!("rp{i}").into_bytes()).collect()),
+            ..UpsertInput::default()
+        }))
+        .unwrap();
+    }
+    // This store has no compare-and-swap and no delete for a lock or a record.
+    let force = CompactOptions {
+        force: true,
+        lock: Some(false),
+        record: Some(false),
+        ..CompactOptions::default()
+    };
+    while block_on(w.compact(&force)).unwrap().more {}
+    let mut reqs = reqs_json(&root().join("sq4.json"));
+    for i in [0usize, 7, 31, 59, 88] {
+        reqs.push(serde_json::json!({"kind": "query", "vector": vector(i, DIM), "topK": 5, "nprobe": 3, "payload": true}));
+    }
+    (mem, reqs)
+}
+
 /// `dense-rust`: a dense generation the Rust writer creates, with three cells from given means, an attribute schema
 /// and a payload per vector, grown by upserts (deltas), a delete and a segment compaction.
 fn dense_rust() -> (MemoryBlobStore, Vec<Value>) {
@@ -919,9 +983,10 @@ type Build = fn() -> (MemoryBlobStore, Vec<Value>);
 fn rust_written_fixtures_are_what_the_writer_writes() {
     // A continued fixture holds only the objects the Rust writer added (and `idx/current.json`); the TypeScript
     // fixture it continues holds the others.
-    let builds: [(&str, Option<&str>, Build); 3] = [
+    let builds: [(&str, Option<&str>, Build); 4] = [
         ("lexical-continued", Some("lexical"), continue_lexical),
         ("sq4-continued", Some("sq4"), continue_sq4),
+        ("sq4-routed", Some("sq4"), compact_routed),
         ("dense-rust", None, dense_rust),
     ];
     let mut failures = Vec::new();
