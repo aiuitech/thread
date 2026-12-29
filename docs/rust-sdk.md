@@ -172,6 +172,7 @@ block_on(w.upsert(UpsertInput {
 | `Writer::delete_keys`, `delete_ids` | One tombstone set |
 | `Writer::compact_segments` | Merges the segments into one base segment, or with `max_input_bytes` the first run that fits |
 | `Writer::compact` | One bounded dense compaction (see below) |
+| `Writer::compact_tombstone_sets` | Drops and merges tombstone sets, of any generation, without a compaction of the cells |
 | `Writer::configure_attrs`, `configure_lexical` | A revision that changes `manifest.attrs` or `manifest.lex` |
 | `Writer::live_count` | The keys that resolve in the head revision |
 

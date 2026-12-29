@@ -1379,6 +1379,26 @@ struct Slice {
     pinned: HashSet<u32>,
 }
 
+impl Slice {
+    /// A slice that rewrites no cell: its commit only drops and merges tombstone sets.
+    fn empty(base_rev: u64, m: &Manifest, slabs: Vec<SlabRow>) -> Slice {
+        Slice {
+            base_rev,
+            files: m.files.clone(),
+            slabs,
+            k: m.cells(),
+            slab_rev: base_rev + 1,
+            rows: Vec::new(),
+            folded: HashSet::new(),
+            splits: Vec::new(),
+            means: HashMap::new(),
+            known: HashMap::new(),
+            cap: 0,
+            pinned: HashSet::new(),
+        }
+    }
+}
+
 /// The routing objects of a revision with splits.
 struct Routing {
     for_fine: String,
@@ -1486,6 +1506,43 @@ impl Writer {
             let _ = release_lock(store, gen, &owner, &self.opts.now()).await;
         }
         out.map(|()| r)
+    }
+
+    /// Drops the tombstone sets that no delta, slab or segment needs any more, and merges the runs of 8 or more sets
+    /// that no such object tells apart. It rewrites no cell and takes no lock, and it works on a generation without
+    /// vectors too: each write adds a set, and the manifest lists them all until something drops or merges them.
+    /// `Noop` when there is none to drop or merge.
+    pub async fn compact_tombstone_sets(&self) -> Result<CompactResult> {
+        let head = self.compaction_head().await?;
+        let m = &head.manifest;
+        let slabs = match m.files.slabs.as_ref().filter(|_| m.has_dense()) {
+            Some(key) => {
+                let table = get_required(self.store.as_ref(), key).await?;
+                parse_slabs_table(&table, m.cells(), key)?
+            }
+            None => Vec::new(),
+        };
+        let mut r = CompactResult {
+            gen: self.gen.clone(),
+            base_rev: Some(head.rev),
+            k: m.cells(),
+            remaining_deltas: Refs::of(m).deltas.len(),
+            ..CompactResult::default()
+        };
+        let mut merge = Some(MergeBudget {
+            reads: MERGE_READS,
+            until: Instant::now() + Duration::from_millis(DEFAULT_DEADLINE_MS),
+            written: HashMap::new(),
+        });
+        let mut ids = TombIds::default();
+        let slice = Slice::empty(head.rev, m, slabs);
+        let c = (self.commit_slice(&slice, &mut ids, &mut merge, &mut r)).await?;
+        if c.wrote {
+            r.outcome = CompactOutcome::Committed;
+            r.more = c.merge_more;
+        }
+        r.read_tomb_sets = ids.read;
+        Ok(r)
     }
 
     /// The head to plan on. The pointer can be behind the newest manifest when a writer stopped between the two; a
@@ -1660,20 +1717,7 @@ impl Writer {
         r.estimated_peak_bytes = slice.peak as u64;
         r.read_tomb_sets = ids.read;
         let slab_rev = head.rev + 1;
-        let mut out = Slice {
-            base_rev: head.rev,
-            files: m.files.clone(),
-            slabs: slabs.clone(),
-            k: m.cells(),
-            slab_rev,
-            rows: Vec::new(),
-            folded: HashSet::new(),
-            splits: Vec::new(),
-            means: HashMap::new(),
-            known: HashMap::new(),
-            cap,
-            pinned: HashSet::new(),
-        };
+        let mut out = Slice::empty(head.rev, m, slabs.clone());
         if slice.cells.is_empty() {
             if let Some(why) = slice.impossible.first() {
                 return Err(Error::invalid(format!(

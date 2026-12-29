@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use thread_sdk::{
-    block_on, compact_lock_key, compaction_limits, compaction_status, create_generation, BlobStore,
-    BoxFuture, ByteRange, CompactOptions, CompactOutcome, CompactResult, CreateGenerationOptions,
-    ErrorKind, Index, JsonValue, ListKeysOptions, MemoryBlobStore, ObjectHead, OpenOptions,
-    PutOptions, QueryOptions, StoreError, StoreResult, UpsertInput, UpsertScope, Writer,
-    WriterOptions,
+    block_on, compact_lock_key, compaction_limits, compaction_status, create_generation,
+    create_lexical_generation, BlobStore, BoxFuture, ByteRange, CompactOptions, CompactOutcome,
+    CompactResult, CreateGenerationOptions, CreateLexicalOptions, ErrorKind, Index, JsonValue,
+    ListKeysOptions, MemoryBlobStore, ObjectHead, OpenOptions, PutOptions, QueryOptions,
+    StoreError, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
 };
 
 mod common;
@@ -502,6 +502,71 @@ fn tombstone_sets_go_or_merge() {
     m.compact_all(&FORCE);
     assert_eq!(m.open().manifest().tombstones.len(), 0);
     m.check("dropped");
+}
+
+/// The sets of a generation without vectors, and of a dense one without a compaction of its cells: they merge where
+/// no segment, delta or slab lies between, and every document reads as before.
+#[test]
+fn tombstone_sets_merge_without_a_compaction_of_cells() {
+    let mut m = Model::new(r#"{"maxCellEntries":0}"#, 61);
+    m.put(&(0..60).collect::<Vec<_>>());
+    for _ in 0..12 {
+        m.delete();
+    }
+    m.put(&[100]);
+    for _ in 0..12 {
+        m.delete();
+    }
+    let c = block_on(m.w.compact_tombstone_sets()).unwrap();
+    // The set of the first upsert goes with nothing before it; the two runs become two sets.
+    assert_eq!(
+        (c.outcome, c.merged_tombstone_sets),
+        (CompactOutcome::Committed, 25),
+        "{c:?}"
+    );
+    assert_eq!((c.tomb_sets, c.remaining_deltas), (2, 2));
+    m.check("merged");
+    let again = block_on(m.w.compact_tombstone_sets()).unwrap();
+    assert_eq!((again.outcome, again.rev), (CompactOutcome::Noop, c.rev));
+
+    let shop = Shop::new();
+    let made = CreateLexicalOptions {
+        gen: "lx".into(),
+        lex: json("{}"),
+        set_current: Some(true),
+        notes: None,
+    };
+    block_on(create_lexical_generation(&shop, &made, &options())).unwrap();
+    let w = Writer::new(Arc::new(shop.clone()), "lx", options());
+    let put = |k: usize| {
+        block_on(w.upsert(UpsertInput {
+            keys: Some(vec![format!("k/{k}")]),
+            texts: Some(vec![Some(format!("text {k}"))]),
+            ..UpsertInput::default()
+        }))
+        .unwrap()
+    };
+    (0..12).for_each(|k| {
+        put(k);
+    });
+    for k in 0..10 {
+        block_on(w.delete_keys(&[format!("k/{k}")])).unwrap();
+    }
+    let c = block_on(w.compact_tombstone_sets()).unwrap();
+    assert_eq!(c.outcome, CompactOutcome::Committed);
+    let ix = block_on(Index::open(Arc::new(shop), OpenOptions::default())).unwrap();
+    assert!(
+        ix.manifest().tombstones.len() <= 12,
+        "{}",
+        ix.manifest().tombstones.len()
+    );
+    let live = block_on(ix.list_keys(&ListKeysOptions::default()))
+        .unwrap()
+        .entries;
+    assert_eq!(
+        live.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["k/10", "k/11"]
+    );
 }
 
 /// A slab with other bytes at a key that this call would write is never replaced: the call says so, and the next one
