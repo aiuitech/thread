@@ -10,6 +10,7 @@
 //! are there. When another generation became the current one meanwhile, its copies have other names, and what was copied
 //! before stays unused. The old generation is not deleted: a reader can still have it open.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::error::{Error, Result};
@@ -172,10 +173,21 @@ pub async fn derive_generation(
                 })
             })
             .collect::<Result<Vec<Item>>>()?;
+        // One listing, and a look only at the objects that it names: a call that goes on does not ask for each object
+        // that is still to copy.
+        let prefix = format!("idx/{gen}/");
+        let list = store.list(&prefix).ok_or_else(|| {
+            Error::invalid("this store cannot list objects, which a derivation needs")
+        })?;
+        let listed: HashSet<String> = list.await?.into_iter().collect();
+        let listed = &listed;
         let heads: Vec<BoxFuture<'_, Result<bool>>> = items
             .iter()
             .map(|i| {
                 Box::pin(async move {
+                    if !listed.contains(&i.to) {
+                        return Ok(false);
+                    }
                     let h = store.head(&i.to).await?;
                     Ok(h.is_some_and(|h| i.bytes == 0 || h.size == i.bytes))
                 }) as BoxFuture<'_, _>

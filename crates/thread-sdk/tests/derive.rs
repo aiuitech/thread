@@ -24,6 +24,8 @@ const DIM: usize = 8;
 struct Shop {
     mem: MemoryBlobStore,
     left: Arc<AtomicU64>,
+    /// Looks at an object that is not there.
+    vain: Arc<AtomicU64>,
 }
 
 impl BlobStore for Shop {
@@ -35,7 +37,12 @@ impl BlobStore for Shop {
         self.mem.get(key, range)
     }
     fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StoreResult<Option<ObjectHead>>> {
-        self.mem.head(key)
+        Box::pin(async move {
+            let h = self.mem.head(key).await?;
+            self.vain
+                .fetch_add(u64::from(h.is_none()), Ordering::SeqCst);
+            Ok(h)
+        })
     }
     fn list<'a>(&'a self, prefix: &'a str) -> Option<BoxFuture<'a, StoreResult<Vec<String>>>> {
         self.mem.list(prefix)
@@ -82,6 +89,7 @@ impl Rig {
         let shop = Shop {
             mem: MemoryBlobStore::new(),
             left: Arc::new(AtomicU64::new(u64::MAX)),
+            vain: Arc::default(),
         };
         let c = CreateLexicalOptions {
             gen: "g1".into(),
@@ -329,6 +337,29 @@ fn a_call_with_no_time_copies_a_part_and_a_write_between_two_calls_is_kept() {
     }
     assert!(calls > 1);
     r.check("d", "at the end");
+}
+
+/// Each call looked at every object that was still to copy: 100 calls for 100 large objects made 5,050 such requests.
+#[test]
+fn a_call_that_goes_on_does_not_ask_for_the_objects_that_are_still_to_copy() {
+    let mut r = Rig::new();
+    for i in 0..40 {
+        r.put(i..i + 1, "third");
+    }
+    r.shop.vain.store(0, Ordering::SeqCst);
+    let mut calls = 0;
+    let objects = loop {
+        calls += 1;
+        let o = options(Some(Instant::now()));
+        let d = block_on(derive_generation(&r.shop, &o, &WriterOptions::default())).unwrap();
+        if d.committed {
+            break d.objects as u64;
+        }
+    };
+    assert!(calls > 4, "{calls} calls");
+    r.check("d", "at the end");
+    let asked = r.shop.vain.load(Ordering::SeqCst);
+    assert!(asked < objects, "{asked} for {objects} objects");
 }
 
 /// Runs `before` in the first commit it gets, then commits as usual.
