@@ -81,6 +81,8 @@ pub struct SegmentRef {
     /// Its size; 0 when the manifest does not say (the reader then asks the store).
     pub bytes: u64,
     pub added_rev: u64,
+    /// The writer's word that the tombstone set of `added_rev` holds every document of the segment.
+    pub replaces: bool,
 }
 
 /// Which side a tombstone set hides.
@@ -286,6 +288,7 @@ pub fn check_manifest(m: Value, gen: &str, rev: u64) -> Result<Manifest> {
             key: str_field(s, "key").unwrap_or_default(),
             bytes: opt_uint(s.get("bytes")).unwrap_or(0),
             added_rev: opt_uint(s.get("addedRev")).unwrap_or(0),
+            replaces: s.get("replaces").and_then(Value::as_bool) == Some(true),
         })
         .collect();
     let tombstones = list("tombstones")
@@ -414,12 +417,16 @@ pub struct TombSet {
     pub scope: TombScope,
 }
 
-/// How many ids [`TombState::hides_in_segment`] looks up in the sets before it builds the map of [`TombState`]: a few
-/// lookups (`docs`, `resolve_keys`) cost less than the map. The TypeScript reader has the same rule.
-const CHECKS_BEFORE_MAP: usize = 256;
+/// How many ids [`TombState::hides_in_segment`] looks up in the sets before it makes the table of its side: a few
+/// lookups (`docs`, `resolve_keys`) cost less than the table. The TypeScript reader has the same rule.
+const CHECKS_BEFORE_TABLE: usize = 256;
+
+/// How many ids the unions of one side may hold together between two uses (16 MiB), or as many as the side has when
+/// that is more. A union past it is made again for each use, in one pass over the table of the side.
+const KEPT_UNION_IDS: usize = 4 << 20;
 
 /// The side of a revision that a lookup is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 enum Side {
     Dense,
     Lexical,
@@ -444,11 +451,68 @@ impl TombSet {
 #[derive(Debug, Default)]
 pub struct TombState {
     sets: Vec<TombSet>,
-    /// The unions made so far, by side and the rev of the oldest set in them (the sets do not change).
-    unions: Mutex<HashMap<(Side, u64), Arc<Tombstones>>>,
-    /// Id -> the highest rev of a lexical-side set that has it, built after [`CHECKS_BEFORE_MAP`] checks.
-    max_rev: OnceLock<HashMap<u32, u64>>,
+    /// Made at the first use (the sets do not change).
+    dense: OnceLock<SideSets>,
+    lexical: OnceLock<SideSets>,
     checks: AtomicUsize,
+}
+
+/// The sets of one side as one table (12 bytes per distinct id), and the unions made from it.
+#[derive(Debug)]
+struct SideSets {
+    /// The distinct ids, ascending, and for each the highest rev of a set that has it.
+    ids: Vec<u32>,
+    last: Vec<u64>,
+    kept: Mutex<KeptUnions>,
+}
+
+#[derive(Debug, Default)]
+struct KeptUnions {
+    by_oldest: HashMap<u64, Arc<Tombstones>>,
+    ids: usize,
+}
+
+impl SideSets {
+    fn new<'a>(sets: impl Iterator<Item = &'a TombSet>) -> SideSets {
+        let mut pairs: Vec<(u32, u64)> = Vec::new();
+        for s in sets {
+            pairs.extend(s.ids.iter().map(|&id| (id, s.rev)));
+        }
+        // The highest rev of an id first: it is the one that stays.
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        pairs.dedup_by_key(|p| p.0);
+        let (ids, last) = pairs.into_iter().unzip();
+        SideSets {
+            ids,
+            last,
+            kept: Mutex::default(),
+        }
+    }
+
+    fn hides_after(&self, id: u32, rev: u64) -> bool {
+        self.ids
+            .binary_search(&id)
+            .is_ok_and(|i| self.last[i] > rev)
+    }
+
+    /// The union of the sets from rev `oldest` on.
+    fn union(&self, oldest: u64) -> Arc<Tombstones> {
+        if let Some(u) = self.kept.lock().unwrap().by_oldest.get(&oldest) {
+            return u.clone();
+        }
+        let ids: Vec<u32> = (self.ids.iter().zip(&self.last))
+            .filter(|(_, &last)| last >= oldest)
+            .map(|(&id, _)| id)
+            .collect();
+        let union = Arc::new(Tombstones::from_ids(&ids));
+        let mut kept = self.kept.lock().unwrap();
+        if kept.ids + ids.len() <= KEPT_UNION_IDS.max(self.ids.len())
+            && kept.by_oldest.insert(oldest, union.clone()).is_none()
+        {
+            kept.ids += ids.len();
+        }
+        union
+    }
 }
 
 impl TombState {
@@ -474,23 +538,28 @@ impl TombState {
         self.sets.iter().map(|s| s.ids.len()).sum()
     }
 
+    fn of_side(&self, side: Side) -> impl Iterator<Item = &TombSet> {
+        self.sets
+            .iter()
+            .filter(move |s| s.hides(side) && !s.ids.is_empty())
+    }
+
+    fn side(&self, side: Side) -> &SideSets {
+        let slot = match side {
+            Side::Dense => &self.dense,
+            Side::Lexical => &self.lexical,
+        };
+        slot.get_or_init(|| SideSets::new(self.of_side(side)))
+    }
+
     /// The union of the sets of `side` whose rev `applies` (true from some rev on); `None` when it has no ids.
     fn union(&self, side: Side, applies: impl Fn(u64) -> bool) -> Option<Arc<Tombstones>> {
-        let of_side = || {
-            self.sets
-                .iter()
-                .filter(|s| s.hides(side) && !s.ids.is_empty())
-        };
-        let oldest = of_side().map(|s| s.rev).filter(|&r| applies(r)).min()?;
-        let mut unions = self.unions.lock().unwrap();
-        let union = unions.entry((side, oldest)).or_insert_with(|| {
-            let ids: Vec<u32> = of_side()
-                .filter(|s| s.rev >= oldest)
-                .flat_map(|s| s.ids.iter().copied())
-                .collect();
-            Arc::new(Tombstones::from_ids(&ids))
-        });
-        Some(union.clone())
+        let oldest = self
+            .of_side(side)
+            .map(|s| s.rev)
+            .filter(|&r| applies(r))
+            .min()?;
+        Some(self.side(side).union(oldest))
     }
 
     /// The ids hidden in a slab written at `slab_rev` (`None`: no id is).
@@ -508,33 +577,21 @@ impl TombState {
         self.union(Side::Lexical, |rev| rev > added_rev)
     }
 
-    /// The ids of the lexical-side set of revision `rev`: those that the write of a segment added at `rev` replaced.
-    pub(crate) fn set_of_segment(&self, rev: u64) -> Option<&[u32]> {
-        self.sets
-            .iter()
-            .find(|s| s.rev == rev && s.hides(Side::Lexical))
-            .map(|s| s.ids.as_slice())
+    /// Whether the revision still lists the lexical-side set of `rev`.
+    pub(crate) fn has_set_of(&self, rev: u64) -> bool {
+        self.of_side(Side::Lexical).any(|s| s.rev == rev)
     }
 
     /// Whether `id` is hidden in a lexical segment added at `added_rev`.
     pub fn hides_in_segment(&self, id: u32, added_rev: u64) -> bool {
-        let of_side = || self.sets.iter().filter(|s| s.hides(Side::Lexical));
-        if self.max_rev.get().is_none()
-            && self.checks.fetch_add(1, Ordering::Relaxed) < CHECKS_BEFORE_MAP
+        if self.lexical.get().is_none()
+            && self.checks.fetch_add(1, Ordering::Relaxed) < CHECKS_BEFORE_TABLE
         {
-            return of_side().any(|s| s.rev > added_rev && s.ids.binary_search(&id).is_ok());
+            return self
+                .of_side(Side::Lexical)
+                .any(|s| s.rev > added_rev && s.ids.binary_search(&id).is_ok());
         }
-        let max_rev = self.max_rev.get_or_init(|| {
-            let mut newest = HashMap::with_capacity(of_side().map(|s| s.ids.len()).sum());
-            for s in of_side() {
-                for &id in &s.ids {
-                    let rev = newest.entry(id).or_insert(s.rev);
-                    *rev = s.rev.max(*rev);
-                }
-            }
-            newest
-        });
-        max_rev.get(&id).is_some_and(|&rev| rev > added_rev)
+        self.side(Side::Lexical).hides_after(id, added_rev)
     }
 }
 
@@ -589,16 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn a_union_is_made_once_for_the_probes_that_have_the_same_sets() {
-        let t = state();
-        let slab = t.for_slab(3).unwrap();
-        assert!(Arc::ptr_eq(&slab, &t.for_slab(4).unwrap()));
-        assert!(Arc::ptr_eq(&slab, &t.for_delta(3).unwrap()));
-        assert!(!Arc::ptr_eq(&slab, &t.for_slab(2).unwrap()));
-    }
-
-    #[test]
-    fn the_test_of_one_id_is_the_same_before_and_after_the_map() {
+    fn the_test_of_one_id_is_the_same_before_and_after_the_table() {
         let t = state();
         let ask = || -> Vec<bool> {
             (0..=10)
@@ -606,13 +654,14 @@ mod tests {
                 .map(|(id, rev)| t.hides_in_segment(id, rev))
                 .collect()
         };
+        let other = state();
         let want: Vec<bool> = (0..=10)
             .flat_map(|id| (0..=9).map(move |rev| (id, rev)))
-            .map(|(id, rev)| ids(t.for_segment(rev)).contains(&id))
+            .map(|(id, rev)| ids(other.for_segment(rev)).contains(&id))
             .collect();
         assert_eq!(ask(), want);
-        assert!(t.max_rev.get().is_none());
-        while t.max_rev.get().is_none() {
+        assert!(t.lexical.get().is_none());
+        while t.lexical.get().is_none() {
             assert_eq!(ask(), want);
         }
         assert_eq!(ask(), want);

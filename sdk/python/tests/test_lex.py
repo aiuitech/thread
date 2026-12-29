@@ -324,7 +324,7 @@ def test_manifest_round_trip():
         seg = m["segments"]
         assert len(seg) == 1 and isinstance(seg[0].pop("bytes"), int)
         assert seg == [{"seq": 1, "key": "idx/gm/seg/1.thread", "count": 1, "lex": True, "docs": True, "text": False,
-                        "addedRev": 2}]
+                        "addedRev": 2, "replaces": True}]
         assert m["change"]["op"] == "upsert" and m["change"]["dense"] is False and m["change"]["lexical"] is True
         assert m["nextSeq"] == 2
         meta = json.loads(_native.segment_meta(b.store.get("idx/gm/seg/1.thread")))
@@ -563,3 +563,31 @@ def test_a_filter_gives_what_the_newest_live_copies_say_after_updates_across_seg
     for step in steps:
         step()
         check()
+
+
+def test_a_filter_gives_what_the_newest_copy_says_after_an_upsert_that_drops_chunks_and_does_not_replace():
+    _, ix = _filter_index("fk")
+    live_filter = {"deleted": False}
+
+    def write(word, chunks, deleted, replace):
+        text = " ".join(f"{word} c{i}" for i in range(chunks))
+        ix.upsert(keys=["p"], texts=[text], attrs=[{"deleted": deleted}], chunk={"words": 2, "overlap": 0},
+                  replace=replace)
+
+    def check():
+        words = ix.compile_filter(live_filter)
+        for text in ["w0", "w1", "w2", "c0", "c1"]:
+            every = ix.lexical_search(text, 100).hits
+            docs = ix.docs([h.id for h in every])
+            assert ix.lexical_search(text, 100, filter=live_filter).hits == [
+                h for h in every if filter_matches(words, docs[h.id].attrs)]
+
+    write("w0", 6, True, True)
+    # The set of this one has the ids of the dropped chunks: as many as the segment has documents, and none of them.
+    write("w1", 3, False, False)
+    assert len(ix.lexical_search("w0", 100, filter=live_filter).hits) == 3
+    check()
+    write("w2", 1, True, False)
+    check()
+    write("w0", 2, False, True)
+    check()

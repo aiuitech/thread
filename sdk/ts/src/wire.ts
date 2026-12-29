@@ -215,6 +215,11 @@ export interface SegmentRef {
 	keys?: boolean;
 	/** Written by a compaction (holds every live document of the segments it replaced). */
 	base?: boolean;
+	/**
+	 * Written by an upsert that replaces: the tombstone set of `addedRev` holds every document of this segment, so an
+	 * id that is live in an older segment is not in this one. Absent = not known.
+	 */
+	replaces?: boolean;
 }
 
 /**

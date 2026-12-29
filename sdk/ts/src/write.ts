@@ -763,7 +763,7 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 				if (tombScope && !(next.features ?? []).includes(FEATURE_SCOPED_TOMBSTONES)) next.features = [...(next.features ?? []), FEATURE_SCOPED_TOMBSTONES];
 			}
 			if (delta) next.deltas!.push({ seq: delta.seq, key: delta.key, count: delta.count, bytes: delta.bytes, addedRev: newRev, cells: delta.nCells });
-			if (seg) next.segments = [...(next.segments ?? []), { ...seg.ref, addedRev: newRev }];
+			if (seg) next.segments = [...(next.segments ?? []), { ...seg.ref, addedRev: newRev, ...(replace ? { replaces: true } : {}) }];
 			next.nextSeq = Math.max(next.nextSeq ?? 1, st.seq + 1);
 			return { ...next, change: { op: "upsert", seq: st.seq, count: batch.ids.length, replace, ...(scope !== "both" ? { scope } : {}), dense: !!delta, lexical: !!seg, ...(batch.keys ? { keys: batch.keys.length, allocated: st.allocated } : {}), ...(chunked ? { chunk: { words: chunked.words, overlap: chunked.overlap, documents: chunked.parents.length, stale: st.stale.length } } : {}), writer: "thread-sdk" } };
 		});

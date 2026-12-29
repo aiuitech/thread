@@ -51,9 +51,18 @@ store for a dense-only index), `keys` only, or any combination; an upsert that p
         "bucketDocs": 128, "bucketKeys": 128, "defaults": {"rrfK": 60, "recallK": 50, "weights": {"dense": 1, "lexical": 1}}},
 "segments": [{"seq": 0, "key": "idx/g4/seg/base.12.thread", "addedRev": 12, "count": 975000, "bytes": 61234567,
               "lex": true, "docs": true, "text": false, "base": true},
-             {"seq": 7, "key": "idx/g4/seg/7.thread", "addedRev": 14, "count": 250, "bytes": 31744, "lex": true, "docs": true, "text": false, "keys": true}],
+             {"seq": 7, "key": "idx/g4/seg/7.thread", "addedRev": 14, "count": 250, "bytes": 31744, "lex": true, "docs": true, "text": false, "keys": true, "replaces": true}],
 "nextId": 975250
 ```
+
+`segments[].replaces: true` (optional) says that the tombstone set of revision `addedRev` holds every document of the
+segment. An id that is live in an older segment is then not in this one, and a reader that has a hit in an older
+segment does not read this one for a newer copy. Upserts with `replace` (the default) write it. A `replace: false`
+upsert does not, although it can write a set too: with chunks, that set holds the chunks that the document no longer
+has. A merged segment never has it. A reader uses it only while the revision lists a lexical-side set of that very
+revision (a merge of sets keeps every id under the newest revision). Without the field, or without the set, a reader
+reads the segment: the results are the same. An SDK that does not know the field ignores it, and keeps it on the
+segments that it does not merge.
 
 `manifest.lex` is the configuration every segment of the generation is built with (`index.configureLexical` writes
 it as a manifest revision; the tokenizer is frozen once a segment exists, the other knobs apply to later segments). A

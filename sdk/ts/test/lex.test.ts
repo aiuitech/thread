@@ -448,7 +448,7 @@ describe("hybrid search on a dense generation", () => {
 		await index.upsert({ ids: [5000], texts: ["some text"], metas: ["m"] });
 		const m = JSON.parse(new TextDecoder().decode((await b.store.get(keys.manifest("gm", 2)))!)) as Manifest;
 		expect(m.lex).toEqual({});
-		expect(m.segments).toEqual([{ seq: 1, key: "idx/gm/seg/1.thread", addedRev: 2, count: 1, bytes: expect.any(Number), lex: true, docs: true, text: false }]);
+		expect(m.segments).toEqual([{ seq: 1, key: "idx/gm/seg/1.thread", addedRev: 2, count: 1, bytes: expect.any(Number), lex: true, docs: true, text: false, replaces: true }]);
 		expect(m.change).toMatchObject({ op: "upsert", dense: false, lexical: true });
 		expect(m.nextSeq).toBe(2);
 		// the segment object is a container whose meta records the tokenizer and counts
@@ -870,6 +870,93 @@ describe("LexSegment paging", () => {
 				await step();
 				await check();
 			}
+			ix.close();
+		});
+
+		it("gives what the newest copy says after an upsert that drops chunks and does not replace", async () => {
+			const { ix } = await create("fk");
+			const words = (word: string, chunks: number) => Array.from({ length: chunks }, (_, i) => `${word} c${i}`).join(" ");
+			const write = (word: string, chunks: number, deleted: boolean, replace: boolean) => ix.upsert({ keys: ["p"], texts: [words(word, chunks)], attrs: [{ deleted }], chunk: { words: 2, overlap: 0 }, replace });
+			const check = async () => {
+				const filter = ix.compileFilter({ deleted: false });
+				for (const text of ["w0", "w1", "w2", "c0", "c1"]) {
+					const all = await ix.lexicalSearch(text, 100);
+					const docs = (await ix.docs(all.hits.map((h) => h.id))).docs;
+					expect((await ix.lexicalSearch(text, 100, { filter })).hits, text).toEqual(all.hits.filter((h) => filterMatches(filter, docs.get(h.id)!.attrs)));
+				}
+			};
+			await ix.upsert(put("before", [900]));
+			await write("w0", 6, true, true);
+			// The set of this one has the ids of the dropped chunks: as many as the segment has documents, and none of them.
+			await write("w1", 3, false, false);
+			expect((await ix.lexicalSearch("w0", 100, { filter: ix.compileFilter({ deleted: false }) })).hits).toHaveLength(3);
+			await check();
+			await write("w2", 1, true, false);
+			await check();
+			// The merge of the last two keeps the revision of a set that is longer than it.
+			await ix.compactSegments({ maxInputBytes: ix.segments.slice(-2).reduce((n, s) => n + s.bytes, 200) });
+			await check();
+			await write("w0", 2, false, true);
+			await check();
+			ix.close();
+		});
+
+		it("`replaces` is true of its segment after each merge, and without it the results are the same", async () => {
+			const b = await buildGen("fm", 2);
+			const ix = await thread.open({ store: b.store, cache: false, refreshInterval: 0 });
+			await ix.configureLexical({ docs: true, text: true });
+			await ix.configureAttrs({ deleted: "bool" });
+			let seed = 1;
+			const both = (word: string, ids: number[], dead: number[] = []) => ({ ...put(word, ids, dead), vectors: unitRows(ids.length, b.dim, rng(seed++)) });
+			/** The same objects as an SDK that does not know the field writes them. */
+			const withoutTheField = () => {
+				const old = new MemoryBlobStore();
+				for (const [k, o] of b.store.objects) old.objects.set(k, k.endsWith(".json") ? { ...o, bytes: new TextEncoder().encode(new TextDecoder().decode(o.bytes).replaceAll(',"replaces":true', "")) } : o);
+				return old;
+			};
+			const written = new Map<string, number[]>();
+			const write = async (input: ReturnType<typeof put> & { vectors?: Float32Array; scope?: "lexical" }) => written.set((await ix.upsert(input)).keys.segment!, input.ids);
+			let marked = 0;
+			const check = async (step: string) => {
+				const m = (await ix.refresh(), ix.revision.manifest);
+				for (const s of m.segments ?? []) {
+					if (!s.replaces) continue;
+					expect(s.base, step).toBeUndefined();
+					const own = (m.tombstones ?? []).find((t) => t.rev === s.addedRev && t.scope !== "dense");
+					if (!own) continue; // dropped or merged into a newer one: a reader does not use the field
+					marked++;
+					const hidden = new Set(new Uint32Array(b.store.objects.get(own.key)!.bytes.slice().buffer));
+					expect(written.get(s.key)!.filter((id) => !hidden.has(id)), step).toEqual([]);
+				}
+				const old = await thread.open({ store: withoutTheField(), cache: false, refreshInterval: 0 });
+				expect(old.segments.some((s) => s.replaces)).toBe(false);
+				const filter = ix.compileFilter({ deleted: false });
+				for (const text of ["w0", "w1", "w2", "w3", "shared", "common1"]) {
+					const r = await ix.lexicalSearch(text, 1000);
+					const docs = (await ix.docs(r.hits.map((h) => h.id))).docs;
+					const want = r.hits.filter((h) => filterMatches(filter, docs.get(h.id)!.attrs));
+					expect((await ix.lexicalSearch(text, 1000, { filter })).hits, `${step}: ${text}`).toEqual(want);
+					expect((await old.lexicalSearch(text, 1000, { filter })).hits, `${step}: ${text}, no field`).toEqual(want);
+				}
+				old.close();
+			};
+			const steps: [string, () => Promise<unknown>][] = [
+				["w0", () => write(both("w0", seq(500, 540), seq(500, 520)))],
+				["w1", () => write({ ...put("w1", seq(5045, 5065), [5050]), scope: "lexical" })],
+				["w2", () => write({ ...put("w2", seq(5048, 5056), [5050]), scope: "lexical" })],
+				["dense compaction", () => ix.compact({ force: true })],
+				["delete", () => ix.delete([511, 5052])],
+				["bounded merge", () => ix.compactSegments({ maxInputBytes: ix.segments.slice(0, 2).reduce((n, s) => n + s.bytes, 2000) })],
+				["w3", () => write(both("w3", seq(505, 545), [506]))],
+				["dense compaction again", () => ix.compact({ force: true })],
+				["full merge", () => ix.compactSegments()],
+				["w1 again", () => write(both("w1", seq(500, 510), [501]))],
+			];
+			for (const [name, step] of steps) {
+				await step();
+				await check(name);
+			}
+			expect(marked).toBeGreaterThan(0);
 			ix.close();
 		});
 	});

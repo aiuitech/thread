@@ -223,11 +223,12 @@ class DocRecord:
 
 
 def _replaces_older(segments: list[LexSegment], tomb: TombState | None) -> list[bool]:
-    """For each segment: whether its write hid the older copies of every document in it: the lexical tombstone set of its
-    revision has at least as many ids as the segment has documents. An id that is live in an older segment is then
-    not in this one. False for a `replace=False` upsert and for most merged segments."""
-    set_len = {rev: len(ids) for rev, ids in tomb.lexical()} if tomb else {}
-    return [set_len.get(s.ref["addedRev"], -1) >= s.ref.get("count", float("inf")) for s in segments]
+    """For each segment: whether its write hid the older copies of every document in it. An id that is live in an older
+    segment is then not in this one. The writer says so (`replaces`): the length of its tombstone set does not, because
+    a `replace=False` upsert of chunks has a set too, of the chunks that it drops. False for a merged segment, and for
+    one of a writer that does not say."""
+    revs = {rev for rev, _ in tomb.lexical()} if tomb else set()
+    return [s.ref.get("replaces") is True and s.ref["addedRev"] in revs for s in segments]
 
 
 class LexIndex:

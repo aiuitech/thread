@@ -513,7 +513,7 @@ impl LexSegment {
         k1: f64,
         b: f64,
         k: usize,
-        skip: Option<&Tombstones>,
+        hidden: Option<(&TombState, u64)>,
         allow: Option<&Tombstones>,
         io: &mut LexIo,
     ) -> Result<Vec<(u32, f32)>> {
@@ -557,7 +557,9 @@ impl LexSegment {
                 }
             }
             let p = Self::segment(h).postings(&h.source).expect("has_lex")?;
-            let hits = p.search_in(&terms, &scoring, k, skip, allow)?;
+            // Made here, after the reads: the segments that wait for theirs do not each hold a set.
+            let skip = hidden.and_then(|(tomb, added_rev)| tomb.for_segment(added_rev));
+            let hits = p.search_in(&terms, &scoring, k, skip.as_deref(), allow)?;
             Ok(hits.into_iter().map(|h| (h.id, h.score)).collect())
         })
         .await
@@ -731,16 +733,12 @@ pub(crate) struct LexIndex {
     tokenizer: Mutex<Tokenizer>,
 }
 
-/// Whether the write of a segment hid the older copies of every document in it: the lexical tombstone set of its
-/// revision has at least as many ids as the segment has documents. An id that is live in an older segment is then not
-/// in this one. False for most merged segments and for a `replace: false` upsert. (One that writes chunks can have a
-/// set of stale chunks; when that is as long as the segment it counts as true, and its ids are new by contract.)
-fn replaces_older(r: &SegmentRef, seg: &LexSegment, tomb: Option<&TombState>) -> bool {
-    let (Some((n, _)), Some(tomb)) = (seg.meta_docs, tomb) else {
-        return false;
-    };
-    tomb.set_of_segment(r.added_rev)
-        .is_some_and(|ids| ids.len() as u64 >= n)
+/// Whether the write of a segment hid the older copies of every document in it. An id that is live in an older segment
+/// is then not in this one. The writer says so (`replaces`): the length of its tombstone set does not, because a
+/// `replace: false` upsert of chunks has a set too, of the chunks that it drops. False for a merged segment, and for
+/// one of a writer that does not say.
+fn replaces_older(r: &SegmentRef, tomb: Option<&TombState>) -> bool {
+    r.replaces && tomb.is_some_and(|t| t.has_set_of(r.added_rev))
 }
 
 impl LexIndex {
@@ -759,7 +757,7 @@ impl LexIndex {
             Tokenizer::new(&cfg).map_err(|e| Error::invalid(format!("tokenizer: {e}")))?;
         let replaces = segments
             .iter()
-            .map(|(r, seg)| replaces_older(r, seg, tomb.as_deref()))
+            .map(|(r, _)| replaces_older(r, tomb.as_deref()))
             .collect();
         Ok(LexIndex {
             config,
@@ -931,28 +929,20 @@ impl LexIndex {
         }
         let w: Vec<f32> = distinct.iter().map(|t| weights[t]).collect();
         let (k1, b) = (self.config.k1, self.config.b);
-        let tombs: Vec<Option<Arc<Tombstones>>> = lex
-            .iter()
-            .map(|&i| {
-                self.tomb
-                    .as_ref()?
-                    .for_segment(self.segments[i].0.added_rev)
-            })
-            .collect();
         let scores: Vec<BoxFuture<'_, Result<Option<(Vec<(u32, f32)>, LexIo)>>>> = lex
             .iter()
             .enumerate()
             .map(|(j, &i)| {
-                let seg = &self.segments[i].1;
-                let (inf, dfs, w, skip, allow) =
-                    (&infos[j], &dfs, &w, tombs[j].as_deref(), allow.as_ref());
+                let (r, seg) = &self.segments[i];
+                let (inf, dfs, w, allow) = (&infos[j], &dfs, &w, allow.as_ref());
+                let hidden = self.tomb.as_deref().map(|t| (t, r.added_rev));
                 Box::pin(async move {
                     if inf.iter().all(Option::is_none) {
                         return Ok(None);
                     }
                     let mut io = LexIo::default();
                     let hits = seg
-                        .search(inf, dfs, w, stats, k1, b, k, skip, allow, &mut io)
+                        .search(inf, dfs, w, stats, k1, b, k, hidden, allow, &mut io)
                         .await?;
                     Ok(Some((hits, io)))
                 }) as BoxFuture<'_, _>

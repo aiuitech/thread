@@ -562,13 +562,14 @@ export interface DocRecord {
 }
 
 /**
- * For each segment: whether its write hid the older copies of every document in it: the lexical tombstone set of its
- * revision has at least as many ids as the segment has documents. An id that is live in an older segment is then not
- * in this one. False for a `replace: false` upsert and for most merged segments.
+ * For each segment: whether its write hid the older copies of every document in it. An id that is live in an older
+ * segment is then not in this one. The writer says so (`replaces`): the length of its tombstone set does not, because
+ * a `replace: false` upsert of chunks has a set too, of the chunks that it drops. False for a merged segment, and for
+ * one of a writer that does not say.
  */
-const replacesOlder = (segments: readonly { ref: SegmentRef; seg: LexSegment }[], tomb: TombState | null): boolean[] => {
-	const setLen = new Map(tomb?.sets.filter(hidesLexical).map((s) => [s.rev, s.ids.length]));
-	return segments.map(({ ref, seg }) => (setLen.get(ref.addedRev) ?? -1) >= (seg.info?.docs?.n ?? Infinity));
+const replacesOlder = (segments: readonly { ref: SegmentRef }[], tomb: TombState | null): boolean[] => {
+	const revs = new Set(tomb?.sets.filter(hidesLexical).map((s) => s.rev));
+	return segments.map(({ ref }) => ref.replaces === true && revs.has(ref.addedRev));
 };
 
 /**

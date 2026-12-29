@@ -2199,6 +2199,9 @@ impl Writer {
             if let Some(s) = &seg {
                 let mut r = s.reference.clone();
                 r.set("addedRev", num(new_rev as f64));
+                if replace {
+                    r.set("replaces", JsonValue::Bool(true));
+                }
                 push(&mut next, "segments", r);
             }
             let ns = next

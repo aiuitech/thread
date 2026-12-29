@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use thread_sdk::{
     block_on, create_lexical_generation, filter_matches, BlobStore, BoxFuture, ByteRange,
-    CreateLexicalOptions, Index, JsonValue, LexHit, LexSearchOptions, MemoryBlobStore, ObjectHead,
-    OpenOptions, StoreResult, UpsertInput, UpsertScope, Writer, WriterOptions,
+    ChunkOptions, CreateLexicalOptions, Index, JsonValue, LexHit, LexSearchOptions,
+    MemoryBlobStore, ObjectHead, OpenOptions, StoreResult, UpsertInput, UpsertScope, Writer,
+    WriterOptions,
 };
 
 fn json(s: &str) -> JsonValue {
@@ -206,4 +207,48 @@ fn a_filter_gives_what_the_newest_live_copies_say_after_updates_across_segments(
     block_on(w.compact_segments(None)).unwrap();
     check(9);
     upserts(10, vec![docs("w0", [2, 200], &[2])]);
+}
+
+#[test]
+fn a_filter_gives_what_the_newest_copy_says_after_an_upsert_that_drops_chunks_and_does_not_replace()
+{
+    let (store, w) = index("fk");
+    let write = |word: &str, chunks: usize, deleted: bool, replace: bool| {
+        let text: Vec<String> = (0..chunks).map(|i| format!("{word} c{i}")).collect();
+        block_on(w.upsert(UpsertInput {
+            keys: Some(vec!["p".into()]),
+            texts: Some(vec![Some(text.join(" "))]),
+            attrs: Some(vec![json(&format!("{{\"deleted\":{deleted}}}"))]),
+            chunk: Some(ChunkOptions {
+                words: 2,
+                overlap: 0,
+            }),
+            replace: Some(replace),
+            ..UpsertInput::default()
+        }))
+        .unwrap();
+    };
+    let live_and_same = |text: &str| -> usize {
+        let ix = block_on(Index::open(store.clone(), OpenOptions::default())).unwrap();
+        let filter = ix.compile_filter(&json(r#"{"deleted":false}"#)).unwrap();
+        let mut live = search(&ix, text, 100, &[], None);
+        let ids: Vec<u32> = live.iter().map(|h| h.id).collect();
+        let newest = block_on(ix.docs(&ids, false)).unwrap();
+        live.retain(|h| filter_matches(&filter, newest[&h.id].attrs).unwrap());
+        assert_eq!(search(&ix, text, 100, &filter, None), live, "{text}");
+        live.len()
+    };
+    let words = ["w0", "w1", "w2", "c0", "c1"];
+    write("w0", 6, true, true);
+    // The set of this one has the ids of the dropped chunks: as many as the segment has documents, and none of them.
+    write("w1", 3, false, false);
+    assert_eq!(words.map(live_and_same), [3, 3, 0, 1, 1]);
+    write("w2", 1, true, false);
+    for text in words {
+        live_and_same(text);
+    }
+    write("w0", 2, false, true);
+    for text in words {
+        live_and_same(text);
+    }
 }

@@ -788,7 +788,7 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
             nxt["deltas"].append({"seq": delta.seq, "key": delta.key, "count": delta.count, "bytes": delta.bytes,
                                   "addedRev": new_rev, "cells": delta.n_cells})
         if seg is not None:
-            nxt["segments"] = [*nxt["segments"], {**seg.ref, "addedRev": new_rev}]
+            nxt["segments"] = [*nxt["segments"], {**seg.ref, "addedRev": new_rev, **({"replaces": True} if replace else {})}]
         nxt["nextSeq"] = max(nxt.get("nextSeq") or 1, seq + 1)
         nxt["change"] = {"op": "upsert", "seq": seq, "count": len(batch.ids), "replace": replace,
                          **({"scope": scope} if scope != "both" else {}),
