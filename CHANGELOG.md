@@ -4,7 +4,7 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
-## Unreleased
+## 0.2.17 (2026-12-29)
 
 - **The Rust SDK compacts the dense side.** `Writer::compact` folds delta segments into slabs, splits cells that grew
   past `maxCellEntries`, and drops or merges tombstone sets, with the lock, the bounds and the bytes of
