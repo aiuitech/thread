@@ -1,4 +1,5 @@
-"""Cross-implementation check against the TypeScript SDK (needs `node` and a built `sdk/ts/dist`, else skipped):
+"""Cross-implementation check against the TypeScript SDK (needs `node` and a built `sdk/ts/dist`, else skipped;
+`THREAD_TS_DIST` names another build, for example the `dist` of a released package):
 
 1. the TS SDK builds a generation on disk and writes to it (deltas, lexical segments, replacements, deletes); Python
    opens the same directory and must return the TS results for every recorded query;
@@ -17,6 +18,7 @@ sums (see thread-core `math.rs`), so they are compared within 1e-5.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -32,7 +34,7 @@ from helpers import rng, unit_rows
 
 HERE = Path(__file__).parent
 SCRIPT = HERE / "interop" / "ts_side.mjs"
-DIST = HERE.parent.parent / "ts" / "dist" / "index.js"
+DIST = Path(os.environ.get("THREAD_TS_DIST") or HERE.parent.parent / "ts" / "dist") / "index.js"
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None or not DIST.exists(),
                                 reason="needs node and a built sdk/ts/dist (cd sdk/ts && npm run build)")

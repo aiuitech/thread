@@ -12,7 +12,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const dist = path.join(here, "../../../ts/dist");
+// THREAD_TS_DIST: another build of the SDK, for example a released one.
+const dist = process.env.THREAD_TS_DIST ?? path.join(here, "../../../ts/dist");
 const { Thread, keys, buildBasePack, loadRevState, resolveTarget } = await import(path.join(dist, "index.js"));
 const { FileBlobStore, packIndexToFile, storeAt } = await import(path.join(dist, "node.js"));
 const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(dist, "wasm/thread_bg.wasm")));
