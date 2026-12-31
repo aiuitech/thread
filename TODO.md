@@ -24,8 +24,10 @@ and tombstone set merging: 0.2.7; optional vectors per document: 0.2.8; the must
 - **A delta-coalescing step in compaction.** Folding deltas into slabs already coalesces them, and one call folds
   many tiny deltas per cell (83 one-vector deltas into 60 cells in one call). The cost of small writes is on the
   writer's side: batch them.
-- **Streaming segment merge.** It would help a large base whose single segments pass `maxInputBytes`. Nobody has
-  hit that. Segment compaction already takes bounded partial merges.
+- **Streaming segment merge.** It would help a large base whose single segments pass `maxInputBytes`. A user with
+  a 128 MB isolate has hit that: a merge of live documents peaks at about 6.5 times its input, because `lex::merge` holds the
+  postings three times (by term, by document, in the builder) and `docs::merge` holds the texts more than once.
+  Segment compaction already takes bounded partial merges.
 - **Merging tombstone sets in segment compaction.** It already removes the segment barrier, and the next dense
   compaction then merges the sets.
 - **Tiering merged tombstone sets.** A large merged set is rewritten each time 7 or more new sets join its run. The
