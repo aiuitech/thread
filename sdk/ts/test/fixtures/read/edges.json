@@ -1,0 +1,2302 @@
+{
+ "name": "edges",
+ "gen": "ed",
+ "rev": 10,
+ "pinned": [
+  {
+   "gen": "ed",
+   "rev": 7,
+   "cases": [
+    {
+     "req": {
+      "kind": "neighbors",
+      "keys": [
+       "n/0.md",
+       "n/4.md",
+       "n/😀5",
+       "n/6.md",
+       "n/7.md",
+       "n/9.md",
+       "n/11.md",
+       "n/😀12",
+       "n/20.md",
+       "n/😀33",
+       "n/41.md"
+      ]
+     },
+     "want": [
+      {
+       "edges": [
+        [
+         "cites",
+         "n/1.md",
+         null
+        ],
+        [
+         "part-of",
+         "hub",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "cites",
+         "n/50.md",
+         "new"
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "cites",
+         "n/43.md",
+         null
+        ],
+        [
+         "part-of",
+         "hub",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "cites",
+         "n/21.md",
+         null
+        ],
+        [
+         "cites",
+         "n/50.md",
+         "line 3"
+        ],
+        [
+         "part-of",
+         "hub",
+         null
+        ],
+        [
+         "same-as",
+         "https://example.com/2",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "cites",
+         "n/48.md",
+         "line 1"
+        ],
+        [
+         "cites",
+         "n/Ｚ3",
+         null
+        ],
+        [
+         "part-of",
+         "hub",
+         null
+        ],
+        [
+         "same-as",
+         "https://example.com/1",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "neighbors",
+      "keys": [
+       "n/1.md",
+       "n/50.md",
+       "hub",
+       "https://example.com/1",
+       "nobody"
+      ],
+      "direction": "in"
+     },
+     "want": [
+      {
+       "edges": [
+        [
+         "cites",
+         "n/0.md",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "cites",
+         "n/4.md",
+         "new"
+        ],
+        [
+         "cites",
+         "n/7.md",
+         "line 3"
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "part-of",
+         "n/0.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/1.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/13.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/14.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/15.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/16.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/18.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/2.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/21.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/22.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/23.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/25.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/27.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/28.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/30.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/32.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/34.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/35.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/36.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/37.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/41.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/42.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/43.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/44.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/46.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/48.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/50.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/51.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/53.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/55.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/56.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/57.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/58.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/6.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/7.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/8.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ10",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ17",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ24",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ3",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ31",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ38",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ45",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ52",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀26",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀40",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀47",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀54",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [
+        [
+         "same-as",
+         "n/1.md",
+         null
+        ],
+        [
+         "same-as",
+         "n/21.md",
+         null
+        ],
+        [
+         "same-as",
+         "n/41.md",
+         null
+        ],
+        [
+         "same-as",
+         "n/51.md",
+         null
+        ],
+        [
+         "same-as",
+         "n/Ｚ31",
+         null
+        ]
+       ],
+       "more": false,
+       "next": null
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "neighbors",
+      "keys": [
+       "hub"
+      ],
+      "direction": "in",
+      "limit": 7,
+      "after": {
+       "type": "part-of",
+       "key": "n/Ｚ3"
+      }
+     },
+     "want": [
+      {
+       "edges": [
+        [
+         "part-of",
+         "n/Ｚ31",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ38",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ45",
+         null
+        ],
+        [
+         "part-of",
+         "n/Ｚ52",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀26",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀40",
+         null
+        ],
+        [
+         "part-of",
+         "n/😀47",
+         null
+        ]
+       ],
+       "more": true,
+       "next": [
+        "part-of",
+        "n/😀47"
+       ]
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "neighbors",
+      "keys": [
+       "hub",
+       "n/Ｚ3"
+      ],
+      "direction": "in",
+      "limit": 5,
+      "types": [
+       "part-of",
+       "none"
+      ]
+     },
+     "want": [
+      {
+       "edges": [
+        [
+         "part-of",
+         "n/0.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/1.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/13.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/14.md",
+         null
+        ],
+        [
+         "part-of",
+         "n/15.md",
+         null
+        ]
+       ],
+       "more": true,
+       "next": [
+        "part-of",
+        "n/15.md"
+       ]
+      },
+      {
+       "edges": [],
+       "more": false,
+       "next": null
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "edgeCounts",
+      "keys": [
+       "hub",
+       "n/1.md",
+       "n/4.md",
+       "n/20.md",
+       "nobody"
+      ]
+     },
+     "want": [
+      {
+       "out": {},
+       "in": {
+        "part-of": 55
+       },
+       "exact": false
+      },
+      {
+       "out": {
+        "cites": 2,
+        "part-of": 1,
+        "same-as": 1
+       },
+       "in": {
+        "cites": 1
+       },
+       "exact": false
+      },
+      {
+       "out": {
+        "cites": 1
+       },
+       "in": {},
+       "exact": true
+      },
+      {
+       "out": {},
+       "in": {
+        "cites": 1
+       },
+       "exact": false
+      },
+      {
+       "out": {},
+       "in": {},
+       "exact": true
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "edgeCounts",
+      "keys": [
+       "hub",
+       "n/1.md",
+       "n/4.md",
+       "n/20.md",
+       "nobody"
+      ],
+      "exact": true
+     },
+     "want": [
+      {
+       "out": {},
+       "in": {
+        "part-of": 48
+       },
+       "exact": true
+      },
+      {
+       "out": {
+        "cites": 2,
+        "part-of": 1,
+        "same-as": 1
+       },
+       "in": {
+        "cites": 1
+       },
+       "exact": true
+      },
+      {
+       "out": {
+        "cites": 1
+       },
+       "in": {},
+       "exact": true
+      },
+      {
+       "out": {},
+       "in": {
+        "cites": 1
+       },
+       "exact": true
+      },
+      {
+       "out": {},
+       "in": {},
+       "exact": true
+      }
+     ]
+    },
+    {
+     "req": {
+      "kind": "traverse",
+      "keys": [
+       "n/0.md"
+      ],
+      "steps": 3,
+      "types": [
+       "cites"
+      ]
+     },
+     "want": {
+      "nodes": [
+       [
+        "n/1.md",
+        1,
+        1,
+        "n/0.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/8.md",
+        2,
+        1,
+        "n/1.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/Ｚ3",
+        2,
+        1,
+        "n/1.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/9.md",
+        3,
+        1,
+        "n/Ｚ3",
+        "cites",
+        "out"
+       ],
+       [
+        "n/22.md",
+        3,
+        1,
+        "n/Ｚ3",
+        "cites",
+        "out"
+       ],
+       [
+        "n/57.md",
+        3,
+        1,
+        "n/8.md",
+        "cites",
+        "out"
+       ]
+      ],
+      "stopped": [],
+      "steps": [
+       [
+        1,
+        0,
+        1,
+        1
+       ],
+       [
+        1,
+        0,
+        2,
+        2
+       ],
+       [
+        2,
+        0,
+        3,
+        3
+       ]
+      ]
+     }
+    },
+    {
+     "req": {
+      "kind": "traverse",
+      "keys": [
+       "n/1.md",
+       "n/2.md"
+      ],
+      "steps": 2,
+      "direction": "both",
+      "maxDegree": 20
+     },
+     "want": {
+      "nodes": [
+       [
+        "hub",
+        1,
+        2,
+        "n/1.md",
+        "part-of",
+        "out"
+       ],
+       [
+        "https://example.com/1",
+        1,
+        1,
+        "n/1.md",
+        "same-as",
+        "out"
+       ],
+       [
+        "n/0.md",
+        1,
+        1,
+        "n/1.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/43.md",
+        1,
+        1,
+        "n/2.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/8.md",
+        1,
+        1,
+        "n/1.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/15.md",
+        1,
+        1,
+        "n/2.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/Ｚ3",
+        1,
+        1,
+        "n/1.md",
+        "cites",
+        "out"
+       ],
+       [
+        "https://example.com/3",
+        2,
+        2,
+        "n/43.md",
+        "same-as",
+        "out"
+       ],
+       [
+        "n/21.md",
+        2,
+        2,
+        "https://example.com/1",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/9.md",
+        2,
+        2,
+        "n/43.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/41.md",
+        2,
+        2,
+        "https://example.com/1",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/Ｚ45",
+        2,
+        2,
+        "n/15.md",
+        "cites",
+        "out"
+       ],
+       [
+        "https://example.com/0",
+        2,
+        1,
+        "n/15.md",
+        "same-as",
+        "out"
+       ],
+       [
+        "n/25.md",
+        2,
+        1,
+        "n/15.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/6.md",
+        2,
+        1,
+        "n/43.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/46.md",
+        2,
+        1,
+        "n/15.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/😀26",
+        2,
+        1,
+        "n/Ｚ3",
+        "cites",
+        "in"
+       ],
+       [
+        "n/51.md",
+        2,
+        1,
+        "https://example.com/1",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/22.md",
+        2,
+        1,
+        "n/Ｚ3",
+        "cites",
+        "out"
+       ],
+       [
+        "n/57.md",
+        2,
+        1,
+        "n/8.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/Ｚ17",
+        2,
+        1,
+        "n/0.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/Ｚ31",
+        2,
+        1,
+        "https://example.com/1",
+        "same-as",
+        "in"
+       ]
+      ],
+      "stopped": [
+       [
+        "hub",
+        55
+       ]
+      ],
+      "steps": [
+       [
+        2,
+        0,
+        8,
+        7
+       ],
+       [
+        7,
+        1,
+        31,
+        15
+       ]
+      ]
+     }
+    },
+    {
+     "req": {
+      "kind": "traverse",
+      "keys": [
+       "https://example.com/2"
+      ],
+      "steps": 3,
+      "direction": "both",
+      "limit": 5,
+      "maxFrontier": 4
+     },
+     "want": {
+      "nodes": [
+       [
+        "n/27.md",
+        1,
+        1,
+        "https://example.com/2",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/😀47",
+        1,
+        1,
+        "https://example.com/2",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/7.md",
+        1,
+        1,
+        "https://example.com/2",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/37.md",
+        1,
+        1,
+        "https://example.com/2",
+        "same-as",
+        "in"
+       ],
+       [
+        "n/57.md",
+        1,
+        1,
+        "https://example.com/2",
+        "same-as",
+        "in"
+       ],
+       [
+        "hub",
+        2,
+        4,
+        "n/27.md",
+        "part-of",
+        "out"
+       ],
+       [
+        "n/21.md",
+        2,
+        3,
+        "n/27.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/48.md",
+        2,
+        1,
+        "n/37.md",
+        "cites",
+        "in"
+       ],
+       [
+        "n/50.md",
+        2,
+        1,
+        "n/7.md",
+        "cites",
+        "out"
+       ],
+       [
+        "n/30.md",
+        2,
+        1,
+        "n/😀47",
+        "cites",
+        "out"
+       ],
+       [
+        "n/28.md",
+        3,
+        2,
+        "hub",
+        "part-of",
+        "in"
+       ],
+       [
+        "n/41.md",
+        3,
+        2,
+        "hub",
+        "part-of",
+        "in"
+       ],
+       [
+        "n/Ｚ3",
+        3,
+        2,
+        "hub",
+        "part-of",
+        "in"
+       ],
+       [
+        "n/14.md",
+        3,
+        1,
+        "hub",
+        "part-of",
+        "in"
+       ],
+       [
+        "https://example.com/1",
+        3,
+        1,
+        "n/21.md",
+        "same-as",
+        "out"
+       ]
+      ],
+      "stopped": [],
+      "steps": [
+       [
+        1,
+        0,
+        6,
+        6
+       ],
+       [
+        4,
+        0,
+        20,
+        11
+       ],
+       [
+        4,
+        0,
+        62,
+        35
+       ]
+      ]
+     }
+    },
+    {
+     "req": {
+      "kind": "get",
+      "keys": [
+       "n/4.md",
+       "n/7.md",
+       "n/11.md",
+       "n/20.md"
+      ],
+      "text": true
+     },
+     "want": [
+      [
+       "n/4.md",
+       4,
+       "",
+       "echo kilo foxtrot item4 budget",
+       0
+      ],
+      [
+       "n/7.md",
+       7,
+       "",
+       "seven again",
+       0
+      ],
+      [
+       "n/11.md",
+       11,
+       "",
+       "eleven has none",
+       0
+      ],
+      null
+     ]
+    },
+    {
+     "req": {
+      "kind": "lexical",
+      "text": "again budget",
+      "topK": 6
+     },
+     "want": {
+      "tokens": [
+       "again",
+       "budget"
+      ],
+      "found": 2,
+      "numDocs": 63,
+      "hits": [
+       [
+        7,
+        1.9423918724060059
+       ],
+       [
+        8,
+        1.9423918724060059
+       ],
+       [
+        15,
+        0.19819168746471405
+       ],
+       [
+        51,
+        0.19819168746471405
+       ],
+       [
+        1,
+        0.14366428554058075
+       ],
+       [
+        2,
+        0.14366428554058075
+       ]
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "req": {
+    "kind": "neighbors",
+    "keys": [
+     "n/0.md",
+     "n/4.md",
+     "n/😀5",
+     "n/6.md",
+     "n/7.md",
+     "n/9.md",
+     "n/11.md",
+     "n/😀12",
+     "n/20.md",
+     "n/😀33",
+     "n/41.md"
+    ]
+   },
+   "want": [
+    {
+     "edges": [
+      [
+       "cites",
+       "hub",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/50.md",
+       "new"
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/43.md",
+       null
+      ],
+      [
+       "part-of",
+       "hub",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/21.md",
+       null
+      ],
+      [
+       "cites",
+       "n/50.md",
+       "line 3"
+      ],
+      [
+       "part-of",
+       "hub",
+       null
+      ],
+      [
+       "same-as",
+       "https://example.com/2",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/48.md",
+       "line 1"
+      ],
+      [
+       "cites",
+       "n/Ｚ3",
+       null
+      ],
+      [
+       "part-of",
+       "hub",
+       null
+      ],
+      [
+       "same-as",
+       "https://example.com/1",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "neighbors",
+    "keys": [
+     "n/1.md",
+     "n/50.md",
+     "hub",
+     "https://example.com/1",
+     "nobody"
+    ],
+    "direction": "in"
+   },
+   "want": [
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/4.md",
+       "new"
+      ],
+      [
+       "cites",
+       "n/7.md",
+       "line 3"
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "cites",
+       "n/0.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/1.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/13.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/14.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/15.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/16.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/18.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/2.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/21.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/22.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/23.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/25.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/27.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/28.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/30.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/32.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/34.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/35.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/36.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/37.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/41.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/42.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/43.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/44.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/46.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/48.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/50.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/51.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/53.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/55.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/56.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/57.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/58.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/6.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/7.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/8.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ10",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ17",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ24",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ3",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ31",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ38",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ45",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ52",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀26",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀40",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀47",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀54",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [
+      [
+       "same-as",
+       "n/21.md",
+       null
+      ],
+      [
+       "same-as",
+       "n/41.md",
+       null
+      ],
+      [
+       "same-as",
+       "n/51.md",
+       null
+      ],
+      [
+       "same-as",
+       "n/Ｚ31",
+       null
+      ]
+     ],
+     "more": false,
+     "next": null
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "neighbors",
+    "keys": [
+     "hub"
+    ],
+    "direction": "in",
+    "limit": 7,
+    "after": {
+     "type": "part-of",
+     "key": "n/Ｚ3"
+    }
+   },
+   "want": [
+    {
+     "edges": [
+      [
+       "part-of",
+       "n/Ｚ31",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ38",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ45",
+       null
+      ],
+      [
+       "part-of",
+       "n/Ｚ52",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀26",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀40",
+       null
+      ],
+      [
+       "part-of",
+       "n/😀47",
+       null
+      ]
+     ],
+     "more": true,
+     "next": [
+      "part-of",
+      "n/😀47"
+     ]
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "neighbors",
+    "keys": [
+     "hub",
+     "n/Ｚ3"
+    ],
+    "direction": "in",
+    "limit": 5,
+    "types": [
+     "part-of",
+     "none"
+    ]
+   },
+   "want": [
+    {
+     "edges": [
+      [
+       "part-of",
+       "n/1.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/13.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/14.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/15.md",
+       null
+      ],
+      [
+       "part-of",
+       "n/16.md",
+       null
+      ]
+     ],
+     "more": true,
+     "next": [
+      "part-of",
+      "n/16.md"
+     ]
+    },
+    {
+     "edges": [],
+     "more": false,
+     "next": null
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "edgeCounts",
+    "keys": [
+     "hub",
+     "n/1.md",
+     "n/4.md",
+     "n/20.md",
+     "nobody"
+    ]
+   },
+   "want": [
+    {
+     "out": {},
+     "in": {
+      "cites": 1,
+      "part-of": 49
+     },
+     "exact": false
+    },
+    {
+     "out": {
+      "cites": 1,
+      "part-of": 1
+     },
+     "in": {
+      "cites": 1
+     },
+     "exact": false
+    },
+    {
+     "out": {
+      "cites": 1
+     },
+     "in": {},
+     "exact": true
+    },
+    {
+     "out": {},
+     "in": {
+      "cites": 1
+     },
+     "exact": false
+    },
+    {
+     "out": {},
+     "in": {},
+     "exact": true
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "edgeCounts",
+    "keys": [
+     "hub",
+     "n/1.md",
+     "n/4.md",
+     "n/20.md",
+     "nobody"
+    ],
+    "exact": true
+   },
+   "want": [
+    {
+     "out": {},
+     "in": {
+      "cites": 1,
+      "part-of": 47
+     },
+     "exact": true
+    },
+    {
+     "out": {
+      "cites": 1,
+      "part-of": 1
+     },
+     "in": {},
+     "exact": true
+    },
+    {
+     "out": {
+      "cites": 1
+     },
+     "in": {},
+     "exact": true
+    },
+    {
+     "out": {},
+     "in": {
+      "cites": 1
+     },
+     "exact": true
+    },
+    {
+     "out": {},
+     "in": {},
+     "exact": true
+    }
+   ]
+  },
+  {
+   "req": {
+    "kind": "traverse",
+    "keys": [
+     "n/0.md"
+    ],
+    "steps": 3,
+    "types": [
+     "cites"
+    ]
+   },
+   "want": {
+    "nodes": [
+     [
+      "hub",
+      1,
+      1,
+      "n/0.md",
+      "cites",
+      "out"
+     ]
+    ],
+    "stopped": [],
+    "steps": [
+     [
+      1,
+      0,
+      1,
+      1
+     ],
+     [
+      1,
+      0,
+      0,
+      0
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "traverse",
+    "keys": [
+     "n/1.md",
+     "n/2.md"
+    ],
+    "steps": 2,
+    "direction": "both",
+    "maxDegree": 20
+   },
+   "want": {
+    "nodes": [
+     [
+      "hub",
+      1,
+      2,
+      "n/1.md",
+      "part-of",
+      "out"
+     ],
+     [
+      "n/15.md",
+      1,
+      2,
+      "n/1.md",
+      "cites",
+      "out"
+     ],
+     [
+      "n/43.md",
+      1,
+      1,
+      "n/2.md",
+      "cites",
+      "in"
+     ],
+     [
+      "n/Ｚ45",
+      2,
+      2,
+      "n/15.md",
+      "cites",
+      "out"
+     ],
+     [
+      "https://example.com/0",
+      2,
+      1,
+      "n/15.md",
+      "same-as",
+      "out"
+     ],
+     [
+      "https://example.com/3",
+      2,
+      1,
+      "n/43.md",
+      "same-as",
+      "out"
+     ],
+     [
+      "n/25.md",
+      2,
+      1,
+      "n/15.md",
+      "cites",
+      "in"
+     ],
+     [
+      "n/6.md",
+      2,
+      1,
+      "n/43.md",
+      "cites",
+      "in"
+     ],
+     [
+      "n/9.md",
+      2,
+      1,
+      "n/43.md",
+      "cites",
+      "out"
+     ],
+     [
+      "n/46.md",
+      2,
+      1,
+      "n/15.md",
+      "cites",
+      "out"
+     ]
+    ],
+    "stopped": [
+     [
+      "hub",
+      50
+     ]
+    ],
+    "steps": [
+     [
+      2,
+      0,
+      5,
+      3
+     ],
+     [
+      3,
+      1,
+      13,
+      7
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "traverse",
+    "keys": [
+     "https://example.com/2"
+    ],
+    "steps": 3,
+    "direction": "both",
+    "limit": 5,
+    "maxFrontier": 4
+   },
+   "want": {
+    "nodes": [
+     [
+      "n/27.md",
+      1,
+      1,
+      "https://example.com/2",
+      "same-as",
+      "in"
+     ],
+     [
+      "n/😀47",
+      1,
+      1,
+      "https://example.com/2",
+      "same-as",
+      "in"
+     ],
+     [
+      "n/7.md",
+      1,
+      1,
+      "https://example.com/2",
+      "same-as",
+      "in"
+     ],
+     [
+      "n/37.md",
+      1,
+      1,
+      "https://example.com/2",
+      "same-as",
+      "in"
+     ],
+     [
+      "n/57.md",
+      1,
+      1,
+      "https://example.com/2",
+      "same-as",
+      "in"
+     ],
+     [
+      "hub",
+      2,
+      4,
+      "n/27.md",
+      "part-of",
+      "out"
+     ],
+     [
+      "n/21.md",
+      2,
+      3,
+      "n/27.md",
+      "cites",
+      "out"
+     ],
+     [
+      "n/48.md",
+      2,
+      1,
+      "n/37.md",
+      "cites",
+      "in"
+     ],
+     [
+      "n/50.md",
+      2,
+      1,
+      "n/7.md",
+      "cites",
+      "out"
+     ],
+     [
+      "n/30.md",
+      2,
+      1,
+      "n/😀47",
+      "cites",
+      "out"
+     ],
+     [
+      "n/28.md",
+      3,
+      2,
+      "hub",
+      "part-of",
+      "in"
+     ],
+     [
+      "n/41.md",
+      3,
+      2,
+      "hub",
+      "part-of",
+      "in"
+     ],
+     [
+      "n/Ｚ3",
+      3,
+      2,
+      "hub",
+      "part-of",
+      "in"
+     ],
+     [
+      "n/14.md",
+      3,
+      1,
+      "hub",
+      "part-of",
+      "in"
+     ],
+     [
+      "https://example.com/1",
+      3,
+      1,
+      "n/21.md",
+      "same-as",
+      "out"
+     ]
+    ],
+    "stopped": [],
+    "steps": [
+     [
+      1,
+      0,
+      6,
+      6
+     ],
+     [
+      4,
+      0,
+      20,
+      11
+     ],
+     [
+      4,
+      0,
+      62,
+      35
+     ]
+    ]
+   }
+  },
+  {
+   "req": {
+    "kind": "get",
+    "keys": [
+     "n/4.md",
+     "n/7.md",
+     "n/11.md",
+     "n/20.md"
+    ],
+    "text": true
+   },
+   "want": [
+    [
+     "n/4.md",
+     4,
+     "",
+     "echo kilo foxtrot item4 budget",
+     0
+    ],
+    [
+     "n/7.md",
+     7,
+     "",
+     "seven again",
+     0
+    ],
+    [
+     "n/11.md",
+     11,
+     "",
+     "eleven has none",
+     0
+    ],
+    null
+   ]
+  },
+  {
+   "req": {
+    "kind": "lexical",
+    "text": "again budget",
+    "topK": 6
+   },
+   "want": {
+    "tokens": [
+     "again",
+     "budget"
+    ],
+    "found": 2,
+    "numDocs": 58,
+    "hits": [
+     [
+      7,
+      1.8927210569381714
+     ],
+     [
+      8,
+      1.8927210569381714
+     ],
+     [
+      15,
+      0.21816185116767883
+     ],
+     [
+      51,
+      0.21816185116767883
+     ],
+     [
+      1,
+      0.1580943465232849
+     ],
+     [
+      2,
+      0.1580943465232849
+     ]
+    ]
+   }
+  }
+ ],
+ "reads": {
+  "keyword": {
+   "text": "budget",
+   "topK": 5,
+   "open": 2,
+   "query": 2
+  },
+  "dense": null
+ }
+}

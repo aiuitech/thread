@@ -8,6 +8,10 @@ use thread_core::fusion::{self, FusionParams, RankedList, SearchInput, SearchMod
 
 use crate::attrs::{compile_filter, AttrSchema};
 use crate::dense::{execute_query, load_base, Base, QueryOptions, QueryResult};
+use crate::edges::{
+    edge_counts, neighbors, traverse, EdgeCounts, NeighborPage, NeighborsOptions, TraverseOptions,
+    TraverseResult,
+};
 use crate::error::{Error, Result};
 use crate::join::{join2, try_join_all};
 use crate::json::JsonValue;
@@ -533,6 +537,61 @@ impl Index {
             )
             .await?
             .0)
+    }
+
+    // ---- edges ----
+
+    /// The edges of each key: those that start at it, or those that point to it, by type and then by key. A key needs
+    /// no document: the edges that point to any string are found by it.
+    pub async fn neighbors(
+        &self,
+        keys: &[String],
+        opts: &NeighborsOptions,
+    ) -> Result<HashMap<String, NeighborPage>> {
+        if self.rev.manifest.lex.is_none() {
+            return Ok(keys.iter().map(|k| (k.clone(), <_>::default())).collect());
+        }
+        Ok(neighbors(self.lex().await?.as_ref(), keys, opts).await?.0)
+    }
+
+    /// How many edges each key has, by type and direction: one small read a key, also for a node with a million
+    /// edges. With `exact` the edges of documents that were replaced or deleted are left out of the edges in.
+    pub async fn edge_counts(
+        &self,
+        keys: &[String],
+        exact: bool,
+    ) -> Result<HashMap<String, EdgeCounts>> {
+        if self.rev.manifest.lex.is_none() {
+            return Ok(keys.iter().map(|k| (k.clone(), <_>::default())).collect());
+        }
+        let lex = self.lex().await?;
+        Ok(edge_counts(lex.as_ref(), keys, exact).await?.0)
+    }
+
+    /// Follows edges from the keys, step by step: the nodes that each step reaches for the first time, those that
+    /// most edges lead to first.
+    pub async fn traverse(
+        &self,
+        keys: &[String],
+        opts: &TraverseOptions,
+    ) -> Result<TraverseResult> {
+        self.traverse_with(&[], keys, opts).await
+    }
+
+    /// [`Index::traverse`] over this index and others together: a key names the same node in each of them, and the
+    /// result is that of one index with the edges of all. Give each index once.
+    pub async fn traverse_with(
+        &self,
+        others: &[&Index],
+        keys: &[String],
+        opts: &TraverseOptions,
+    ) -> Result<TraverseResult> {
+        let lex = std::iter::once(self)
+            .chain(others.iter().copied())
+            .filter(|ix| ix.rev.manifest.lex.is_some())
+            .map(|ix| Box::pin(ix.lex()) as BoxFuture<'_, _>)
+            .collect();
+        traverse(&try_join_all(lex).await?, keys, opts).await
     }
 
     // ---- hybrid ----

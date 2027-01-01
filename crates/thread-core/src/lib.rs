@@ -39,7 +39,9 @@
 //!   (gap/tf/length varints) sections, BM25 scoring with corpus-wide statistics so several
 //!   segments score like one index, and their merge (compaction)
 //! - `docs`: the `docs` section, document id -> metadata (+ optional text), bucketed by id
-//! - `segment`: one object holding `meta`, `terms`, `postings` and `docs` for a batch of
+//! - `edges`: the `edges` section, typed links from documents to other nodes, readable from both
+//!   ends, and the walk over them through several segments
+//! - `segment`: one object holding `meta`, `terms`, `postings`, `docs`, `keys` and `edges` for a batch of
 //!   documents (an upsert) or for the whole corpus (a compaction)
 //! - `fusion`: a unified search's plan (mode, list depth, defaults) and the Reciprocal Rank Fusion
 //!   of the dense and lexical lists into its hits
@@ -48,6 +50,7 @@
 pub mod container;
 pub mod delta;
 pub mod docs;
+pub mod edges;
 pub mod error;
 pub mod excerpts;
 pub mod filter;

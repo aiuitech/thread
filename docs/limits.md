@@ -27,6 +27,8 @@ still change between minor versions. [The changelog](../CHANGELOG.md) records ev
 | Key length | 4,096 bytes, UTF-8 |
 | Documents in one `upsert` | 4,096 |
 | Chunks in one chunked `upsert` | 4,096 |
+| Edges | 4,096 for each document, 100,000 for each `upsert`; type 128 bytes, target 4,096, meta 1,024 |
+| Walk over edges (`traverse`) | 8 steps, 10,000 start keys |
 | Filter fields for each document | 32 bits in total |
 | Distance | Cosine similarity only. Vectors are normalized. |
 | A bulk build in one isolate | About 480,000 vectors at 1,024 dimensions with a 32 MiB budget |
@@ -48,6 +50,8 @@ has one, and a few KB for each text segment. Everything else streams through.
 - No stored vector in results. Keep your vectors in your own store if you need them back.
 - No built-in reranking model. The arithmetic to merge a reranker's scores is there, the model call is yours.
 - Text search has no phrase queries and no fuzzy matching.
+- [Edges](edges.md) do not change the order of search hits, and there is no graph query language: neighbours, counts and
+  walks only.
 - Chunking is by word count only. There is no sentence-aware or token-aware chunking.
 
 **Writes**

@@ -28,6 +28,7 @@ import { compileFilter, packAttrs, unpackAttrs, validateSchema, type AttrFieldSp
 import { chooseRouting, groupedTableOf, hasDense, keys, manifestFiles, parseManifest, resolveLexConfig, slabRevOf, ThreadError, type DeltaRef, type LexConfig, type Manifest, type QueryDefaults, type ResolvedLexConfig, type RoutingOption, type SegmentRef } from "./wire.js";
 import { asF32, baseKeysOf, getRequired, loadRevState, resolveTarget, snapshotKeys, type RevTimeline } from "./revision.js";
 import { LexIndex, LexSegment, MAX_LIST_KEYS, segHintOf, type DocRecord, type KeyPage, type LexIo, type LexSearchOptions, type LexSearchResult, type ListKeysOptions } from "./lex.js";
+import { edgeCounts, neighbors, traverse, type EdgeCounts, type EdgeCountsOptions, type NeighborPage, type NeighborsOptions, type TraverseOptions, type TraverseResult } from "./edges.js";
 import { ColdRouting } from "./cold.js";
 import { isPackHeader, PackedBlobStore, PrefetchStore } from "./pack.js";
 import { fetchWarmPack, revisionSlabKeys, seedWarmPack, WarmPrefixStore, type PrefixSeed, type WarmPackStats } from "./warm.js";
@@ -42,6 +43,7 @@ export * from "./trace.js";
 export * from "./routing.js";
 export * from "./chunk.js";
 export * from "./embed.js";
+export { MAX_EDGES, MAX_EDGE_KEYS, MAX_EDGE_META_BYTES, MAX_EDGE_TYPE_BYTES, MAX_TRAVERSE_STEPS, MAX_UPSERT_EDGES, type Edge, type EdgeCounts, type EdgeCountsOptions, type EdgeDirection, type Neighbor, type NeighborPage, type NeighborsOptions, type TraversedNode, type TraverseOptions, type TraverseResult } from "./edges.js";
 export type { ColdStat } from "./cold.js";
 export * from "./pack.js";
 export * from "./warm.js";
@@ -1186,6 +1188,95 @@ export class ThreadIndex {
 		return { ...page, trace };
 	}
 
+	// ---- edges ----
+
+	/** Runs a read of the edges with its io and its trace. */
+	private async edgeRead<T>(op: "neighbors" | "edgeCounts" | "traverse", empty: T, count: (r: T) => Record<string, number>, fn: (lex: LexIndex[], io: LexIo, trace: BlobTrace, alive: () => boolean) => Promise<T>, others: readonly ThreadIndex[] = []): Promise<{ result: T; io: LexIo; trace: TraceEnvelope }> {
+		const all = [...new Set([this, ...others])];
+		if (all.some((ix) => ix.closed)) throw new ThreadError("index is closed", 400);
+		if (all.some((ix) => ix.thread !== this.thread)) throw new ThreadError("the indexes of one walk must be open in the same Thread", 400);
+		const rev = this.revState;
+		const revs = all.map((ix) => ix.revState);
+		const withText = all.flatMap((ix, i) => (resolveLexConfig(revs[i].manifest) ? [{ ix, rev: revs[i] }] : []));
+		const t0 = nowMs();
+		const at = Date.now();
+		const bt = newTrace();
+		const io: LexIo = { rounds: 0, ranges: 0, bytes: 0 };
+		const result = !withText.length
+			? empty
+			: await this.thread.withRecovery(op, async () => {
+					// Opened side by side; those that opened are released also when another one fails.
+					const slots = await Promise.allSettled(withText.map((o) => o.ix.acquireLex(o.rev)));
+					try {
+						const failed = slots.find((s) => s.status === "rejected");
+						if (failed) throw failed.reason;
+						const epoch = this.thread.epoch;
+						const lex = slots.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
+						if (lex.some((s) => s.epoch !== epoch)) throw new ThreadError("the wasm instance was reset while the indexes opened");
+						return await fn(
+							lex.map((s) => s.index),
+							io,
+							bt,
+							() => epoch === this.thread.epoch,
+						);
+					} finally {
+						slots.forEach((s, i) => s.status === "fulfilled" && withText[i].ix.releaseLex(s.value));
+					}
+				});
+		const trace = envelope({
+			op,
+			t0,
+			at,
+			attrs: { gen: rev.gen, rev: rev.rev },
+			spans: [{ name: "edges", start: 0, ms: roundMs(nowMs() - t0), io: ioOf(bt) }],
+			counters: { ...count(result), rounds: io.rounds, ranges: io.ranges },
+		});
+		emitTrace(this.opts, trace);
+		return { result, io, trace };
+	}
+
+	/**
+	 * The edges of each key (`upsert({ edges })`): those that start at it, or with `direction: "in"` those that point
+	 * to it, by type and then by key. Paged: with one key, continue with `after: page.next` while `page.more`. A key
+	 * needs no document: the edges that point to any string are found by it.
+	 */
+	async neighbors(keys: readonly string[], opts: NeighborsOptions = {}): Promise<{ nodes: Map<string, NeighborPage>; io: LexIo; trace: TraceEnvelope }> {
+		const { result, io, trace } = await this.edgeRead(
+			"neighbors",
+			new Map(keys.map((k) => [k, { edges: [], more: false }])) as Map<string, NeighborPage>,
+			(r) => ({ keys: r.size, edges: [...r.values()].reduce((n, p) => n + p.edges.length, 0) }),
+			([lex], io, bt) => neighbors(lex, keys, opts, io, bt),
+		);
+		return { nodes: result, io, trace };
+	}
+
+	/** How many edges each key has, by type and direction: one small read a key, also for a node with a million edges. */
+	async edgeCounts(keys: readonly string[], opts: EdgeCountsOptions = {}): Promise<{ counts: Map<string, EdgeCounts>; io: LexIo; trace: TraceEnvelope }> {
+		const { result, io, trace } = await this.edgeRead(
+			"edgeCounts",
+			new Map(keys.map((k) => [k, { out: {}, in: {}, exact: true }])) as Map<string, EdgeCounts>,
+			(r) => ({ keys: r.size }),
+			([lex], io, bt) => edgeCounts(lex, keys, opts, io, bt),
+		);
+		return { counts: result, io, trace };
+	}
+
+	/**
+	 * Follows edges from the keys, step by step: the nodes that each step reaches for the first time, those that most
+	 * edges lead to first. `limit`, `maxFrontier` and `maxDegree` bound the work of a step; `others` walks several
+	 * indexes as one graph.
+	 */
+	async traverse(keys: readonly string[], opts: TraverseOptions = {}): Promise<TraverseResult> {
+		const { result, io, trace } = await this.edgeRead(
+			"traverse",
+			{ nodes: [], stopped: [], steps: [] } as Omit<TraverseResult, "io" | "trace">,
+			(r) => ({ keys: keys.length, nodes: r.nodes.length, stopped: r.stopped.length, steps: r.steps.length, edges: r.steps.reduce((n, s) => n + s.edges, 0) }),
+			(lex, io, bt, alive) => traverse(lex, keys, opts, io, alive, bt),
+			opts.others,
+		);
+		return { ...result, io, trace };
+	}
+
 	/** @experimental Deletes documents by key (their vectors, texts, docs entries and keys): one tombstone set. */
 	async deleteKeys(keys: readonly string[]): Promise<DeleteResult> {
 		const r = await deleteKeys(this.writer(), keys);
@@ -1255,6 +1346,7 @@ export class ThreadIndex {
 			if (!seg.hasLex) throw new ThreadError(`merged segment ${input.key} has no lexical index`, 400);
 			if (lex?.docs && !seg.hasDocs) throw new ThreadError(`merged segment ${input.key} has no docs section`, 400);
 			if (input.keys !== seg.hasKeys) throw new ThreadError(`merged segment ${input.key} ${seg.hasKeys ? "has" : "has no"} keys section`, 400);
+			if ((input.edges ?? false) !== seg.hasEdges) throw new ThreadError(`merged segment ${input.key} ${seg.hasEdges ? "has" : "has no"} edges section`, 400);
 		} finally {
 			seg.free();
 		}

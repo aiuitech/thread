@@ -13,13 +13,14 @@
 
 use thread_core::container::{self, Container};
 use thread_core::docs::DocEntry;
+use thread_core::edges::{self, Direction, Edge, Traversal, TraverseOptions, Traversed};
 use thread_core::error::Error;
 use thread_core::excerpts::{self, DocLines, Term};
 use thread_core::fusion::{self, rrf, FusionParams, RankedList, RrfList, SearchInput};
 use thread_core::keys::KeyPage;
 use thread_core::lex::{Lengths, LexParams, QueryTerm, Stats, TermInfo};
 use thread_core::rerank;
-use thread_core::segment::{self, Segment, SegmentBuilder, SegmentOptions};
+use thread_core::segment::{self, MergeInput, Segment, SegmentBuilder, SegmentOptions};
 use thread_core::source::{ByteSource, Plan, Prefetched, Range, SourceError};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
@@ -287,6 +288,44 @@ impl SegmentJob {
         })
     }
 
+    /// A job for a segment that holds only edges: what a write that changes nothing but the edges
+    /// of its documents adds (`add_edges`).
+    pub fn edges_only() -> SegmentJob {
+        SegmentJob {
+            b: SegmentBuilder::edges_only(),
+        }
+    }
+
+    /// Adds all the edges of the document `id` with the key `key`: one `kinds`, `targets` and
+    /// `metas` (`""` = none) entry per edge. A document without edges leaves nothing. Errors on a
+    /// document added before, the same kind and target twice, and a string that is too long.
+    pub fn add_edges(
+        &mut self,
+        id: u32,
+        key: &str,
+        kinds: Vec<String>,
+        targets: Vec<String>,
+        metas: Vec<String>,
+    ) -> Result<(), JsValue> {
+        if kinds.len() != targets.len() || kinds.len() != metas.len() {
+            return Err(arg_error(format!(
+                "{} kinds, {} targets and {} metas for the edges of one document",
+                kinds.len(),
+                targets.len(),
+                metas.len()
+            )));
+        }
+        let edges: Vec<Edge<'_>> = kinds
+            .iter()
+            .zip(&targets)
+            .zip(&metas)
+            .map(|((kind, target), meta)| Edge { kind, target, meta })
+            .collect();
+        self.b
+            .add_edges(id, key, &edges)
+            .map_err(|e| index_error(&e))
+    }
+
     /// Adds a document (`text` indexed and, when the segment stores texts, kept; `meta` and
     /// `attrs`, the document's attribute word (default 0), stored in `docs`; `key`, its unique
     /// string key, stored in `keys` when the job writes that section). Returns the tokens
@@ -345,7 +384,8 @@ pub fn segment_meta(bytes: &[u8]) -> Result<String, JsValue> {
 /// buffers back to back, `tomb_lens` their byte lengths, one per segment; 0 = none). The lexical
 /// index is rebuilt with the given parameters (`tokenizer_json` null = keep the inputs'),
 /// `docs` / `text` say what the merged segment keeps; a `keys` section is written when `keys` is
-/// set or any input has one.
+/// set or any input has one. `edge_tombs` / `edge_tomb_lens` are the same for the documents whose
+/// edges are hidden; an input with an `edges` section needs them (all lengths 0 = nothing hidden).
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn merge_segments(
@@ -363,6 +403,8 @@ pub fn merge_segments(
     bucket_docs: u32,
     keys: bool,
     bucket_keys: u32,
+    edge_tombs: Option<Vec<u8>>,
+    edge_tomb_lens: Option<Vec<u32>>,
 ) -> Result<Vec<u8>, JsValue> {
     let opts = segment_options(
         tokenizer_json,
@@ -382,7 +424,21 @@ pub fn merge_segments(
         .zip(&sets)
         .map(|(p, s)| (*p, s.as_ref()))
         .collect();
-    segment::merge(&inputs, &opts).map_err(|e| index_error(&e))
+    let Some(edge_lens) = edge_tomb_lens else {
+        return segment::merge(&inputs, &opts).map_err(|e| index_error(&e));
+    };
+    let edge_tombs = edge_tombs.unwrap_or_default();
+    let (_, edge_sets) = merge_inputs(concat, lens, &edge_tombs, &edge_lens)?;
+    let inputs: Vec<MergeInput<'_>> = inputs
+        .iter()
+        .zip(&edge_sets)
+        .map(|(&(bytes, hidden), e)| MergeInput {
+            bytes,
+            hidden,
+            hidden_edges: e.as_ref(),
+        })
+        .collect();
+    segment::merge_sides(&inputs, &opts).map_err(|e| index_error(&e))
 }
 
 /// The keys `merge_segments` of the same inputs (`concat`, `lens`, `tombs`, `tomb_lens`) leaves out
@@ -556,6 +612,16 @@ impl SegmentReader {
             f(&k).map_err(Error::Source)
         })
     }
+
+    fn with_edges<T>(
+        &mut self,
+        f: impl FnOnce(&edges::Edges<Sub<'_>>) -> Result<T, SourceError>,
+    ) -> Result<T, JsValue> {
+        self.with_section(container::SEC_EDGES, |sub| {
+            let e = edges::Edges::open(sub)?;
+            f(&e).map_err(Error::Source)
+        })
+    }
 }
 
 fn key_page_json(page: &KeyPage) -> String {
@@ -689,7 +755,7 @@ impl SegmentReader {
         ranges_value(&clipped)
     }
 
-    /// Opens the container and reads `meta`. Returns `{hasLex, hasDocs, hasKeys, tokenizer:
+    /// Opens the container and reads `meta`. Returns `{hasLex, hasDocs, hasKeys, hasEdges, tokenizer:
     /// json|null, meta: json, headerBytes: number, sections: [{name, offset, len}]}`.
     pub fn open(&mut self) -> Result<JsValue, JsValue> {
         let seg = match Segment::open(&self.source) {
@@ -704,10 +770,11 @@ impl SegmentReader {
             .unwrap_or(0);
         let header_bytes = table_end.max(meta_end);
         let mut s = format!(
-            r#"{{"hasLex":{},"hasDocs":{},"hasKeys":{},"tokenizer":{},"meta":{},"headerBytes":{},"sections":["#,
+            r#"{{"hasLex":{},"hasDocs":{},"hasKeys":{},"hasEdges":{},"tokenizer":{},"meta":{},"headerBytes":{},"sections":["#,
             seg.has_lex(),
             seg.has_docs(),
             seg.has_keys(),
+            seg.has_edges(),
             seg.tokenizer()
                 .map(|c| c.to_json())
                 .unwrap_or_else(|| "null".into()),
@@ -1185,6 +1252,274 @@ impl SegmentReader {
         let page = self.with_keys(|k| k.list(prefix, after.as_deref(), limit as usize))?;
         Ok(json_parse(&key_page_json(&page)))
     }
+
+    /// The `edges` section: `{n, nodes, sources, headBytes, nbytes}`, or null without one. Needs
+    /// its header and then names its head (kinds and directory) as missing: fetch once, keep.
+    pub fn edges_info(&mut self) -> Result<JsValue, JsValue> {
+        if !self.seg()?.has_edges() {
+            return Ok(JsValue::NULL);
+        }
+        let json = self.with_edges(|e| {
+            e.kinds()?;
+            Ok(format!(
+                r#"{{"n":{},"nodes":{},"sources":{},"headBytes":{},"nbytes":{}}}"#,
+                e.n(),
+                e.nodes(),
+                e.sources(),
+                e.head_nbytes(),
+                e.nbytes()
+            ))
+        })?;
+        Ok(json_parse(&json))
+    }
+
+    /// The edges of each name, from it (`incoming` false) or to it, in (kind, name) order: at most
+    /// `limit` each, of the given kinds (null = all), after the edge (`after_kind`, `after_name`),
+    /// without those of the documents in `tomb` (`u32` LE ids): `[{edges: [[kind, name, meta], ..],
+    /// more}]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edges_neighbors(
+        &mut self,
+        names: Vec<String>,
+        incoming: bool,
+        kinds: Option<Vec<String>>,
+        after_kind: Option<String>,
+        after_name: Option<String>,
+        limit: u32,
+        tomb: &[u8],
+    ) -> Result<JsValue, JsValue> {
+        let tomb = Tombstones::from_bytes(tomb).map_err(|e| arg_error(e.to_string()))?;
+        let (names, kinds) = (str_refs(&names), kinds.as_deref().map(str_refs));
+        let pages = self.with_edges(|e| {
+            e.neighbors(
+                &names,
+                if incoming {
+                    Direction::In
+                } else {
+                    Direction::Out
+                },
+                kinds.as_deref(),
+                after_kind.as_deref().zip(after_name.as_deref()),
+                limit as usize,
+                Some(&tomb),
+            )
+        })?;
+        let mut s = String::from("[");
+        for (i, p) in pages.iter().enumerate() {
+            s.push_str(if i > 0 {
+                ",{\"edges\":["
+            } else {
+                "{\"edges\":["
+            });
+            for (j, e) in p.edges.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    "[{},{},{}]",
+                    json_str(&e.kind),
+                    json_str(&e.name),
+                    json_str(&e.meta)
+                ));
+            }
+            s.push_str(&format!("],\"more\":{}}}", p.more));
+        }
+        s.push(']');
+        Ok(json_parse(&s))
+    }
+
+    /// The edges of each name by kind: `[{out: [[kind, n], ..], in: [..], exact} | null]` (null: no
+    /// edge here). Edges from the documents in `tomb` are still counted in `in`, which `exact:
+    /// false` says, unless `exact` asks to read their lists.
+    pub fn edges_counts(
+        &mut self,
+        names: Vec<String>,
+        tomb: &[u8],
+        exact: bool,
+    ) -> Result<JsValue, JsValue> {
+        let tomb = Tombstones::from_bytes(tomb).map_err(|e| arg_error(e.to_string()))?;
+        let names = str_refs(&names);
+        let all = self.with_edges(|e| e.counts(&names, Some(&tomb), exact))?;
+        let side = |c: &[(String, u32)]| {
+            let rows: Vec<String> = c
+                .iter()
+                .map(|(k, n)| format!("[{},{n}]", json_str(k)))
+                .collect();
+            rows.join(",")
+        };
+        let rows: Vec<String> = all
+            .iter()
+            .map(|c| match c {
+                None => "null".into(),
+                Some(c) => format!(
+                    r#"{{"out":[{}],"in":[{}],"exact":{}}}"#,
+                    side(&c.out),
+                    side(&c.inn),
+                    c.exact
+                ),
+            })
+            .collect();
+        Ok(json_parse(&format!("[{}]", rows.join(","))))
+    }
+
+    /// Step 1 of an [`EdgeWalk`]: what this segment knows about the names it starts from.
+    /// `directions` 1 = out, 2 = in, 3 = both.
+    pub fn edges_starts(
+        &mut self,
+        names: Vec<String>,
+        directions: u32,
+        kinds: Option<Vec<String>>,
+    ) -> Result<EdgeStarts, JsValue> {
+        let ds = directions_of(directions)?;
+        let (names, kinds) = (str_refs(&names), kinds.as_deref().map(str_refs));
+        self.with_edges(|e| e.starts(&names, ds, kinds.as_deref()))
+            .map(EdgeStarts)
+    }
+
+    /// Step 2: the nodes one edge away from the names, without the edges of the documents in
+    /// `tomb`. `hashed` is that of the walk.
+    pub fn edges_reach(
+        &mut self,
+        names: Vec<String>,
+        directions: u32,
+        kinds: Option<Vec<String>>,
+        tomb: &[u8],
+        hashed: bool,
+    ) -> Result<EdgeReached, JsValue> {
+        let ds = directions_of(directions)?;
+        let tomb = Tombstones::from_bytes(tomb).map_err(|e| arg_error(e.to_string()))?;
+        let (names, kinds) = (str_refs(&names), kinds.as_deref().map(str_refs));
+        self.with_edges(|e| e.reach(&names, ds, kinds.as_deref(), Some(&tomb), hashed))
+            .map(EdgeReached)
+    }
+
+    /// Step 3: the names of the nodes with these numbers in this segment.
+    pub fn edges_names(&mut self, ords: &[u32]) -> Result<Vec<String>, JsValue> {
+        self.with_edges(|e| e.names(ords))
+    }
+}
+
+// ---- edges ---------------------------------------------------------------------------------------
+
+fn str_refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+fn directions_of(mask: u32) -> Result<&'static [Direction], JsValue> {
+    match mask {
+        1 => Ok(&[Direction::Out]),
+        2 => Ok(&[Direction::In]),
+        3 => Ok(&[Direction::Out, Direction::In]),
+        _ => Err(arg_error(format!(
+            "directions must be 1 (out), 2 (in) or 3 (both), got {mask}"
+        ))),
+    }
+}
+
+/// The answer of `edges_starts`, for `EdgeWalk.add_starts`.
+#[wasm_bindgen]
+pub struct EdgeStarts(edges::Starts);
+
+/// The answer of `edges_reach`, for `EdgeWalk.absorb`.
+#[wasm_bindgen]
+pub struct EdgeReached(edges::Reached);
+
+/// A walk over the edges of an index, step by step (`thread_core::edges::Traversal`): the host asks
+/// every segment and gives the answers back. Each step: `frontier` to every segment's
+/// `edges_starts` and `add_starts`; `follow` to every `edges_reach` and `absorb`; `close_step`;
+/// `wanted(i)` to `edges_names` and `set_names(i)`; then `next_step` says whether to go on.
+#[wasm_bindgen]
+pub struct EdgeWalk {
+    t: Traversal,
+}
+
+#[wasm_bindgen]
+impl EdgeWalk {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        seeds: Vec<String>,
+        segments: u32,
+        steps: u32,
+        limit: u32,
+        max_frontier: u32,
+        max_degree: u32,
+    ) -> EdgeWalk {
+        let opts = TraverseOptions {
+            steps,
+            limit: limit as usize,
+            max_frontier: max_frontier as usize,
+            max_degree,
+        };
+        EdgeWalk {
+            t: Traversal::new(&str_refs(&seeds), segments as usize, opts),
+        }
+    }
+    pub fn hashed(&self) -> bool {
+        self.t.hashed()
+    }
+    pub fn frontier(&self) -> Vec<String> {
+        self.t.frontier().to_vec()
+    }
+    pub fn add_starts(&mut self, s: &EdgeStarts) {
+        self.t.add_starts(&s.0);
+    }
+    pub fn follow(&mut self) -> Vec<String> {
+        self.t.follow()
+    }
+    pub fn absorb(&mut self, segment: u32, r: &EdgeReached) {
+        self.t.absorb(segment as usize, &r.0);
+    }
+    pub fn close_step(&mut self) {
+        self.t.close_step();
+    }
+    pub fn wanted(&self, segment: u32) -> Vec<u32> {
+        self.t.wanted(segment as usize)
+    }
+    pub fn set_names(&mut self, segment: u32, names: Vec<String>) {
+        self.t.set_names(segment as usize, names);
+    }
+    pub fn next_step(&mut self) -> bool {
+        self.t.next_step()
+    }
+    /// `{nodes: [[name, step, paths, from, direction, kind], ..], stopped: [[name, edges], ..],
+    /// steps: [[frontier, stopped, edges, reached], ..]}` (direction 1 = out, 2 = in).
+    pub fn finish(self) -> JsValue {
+        json_parse(&traversed_json(&self.t.finish()))
+    }
+}
+
+fn traversed_json(t: &Traversed) -> String {
+    let nodes: Vec<String> = t
+        .nodes
+        .iter()
+        .map(|n| {
+            format!(
+                "[{},{},{},{},{},{}]",
+                json_str(&n.name),
+                n.step,
+                n.paths,
+                json_str(&n.from),
+                if n.direction == Direction::Out { 1 } else { 2 },
+                json_str(&n.kind)
+            )
+        })
+        .collect();
+    let stopped: Vec<String> = t
+        .stopped
+        .iter()
+        .map(|(n, d)| format!("[{},{d}]", json_str(n)))
+        .collect();
+    let steps: Vec<String> = t
+        .steps
+        .iter()
+        .map(|s| format!("[{},{},{},{}]", s.frontier, s.stopped, s.edges, s.reached))
+        .collect();
+    format!(
+        r#"{{"nodes":[{}],"stopped":[{}],"steps":[{}]}}"#,
+        nodes.join(","),
+        stopped.join(","),
+        steps.join(",")
+    )
 }
 
 // ---- fusion ---------------------------------------------------------------------------------------

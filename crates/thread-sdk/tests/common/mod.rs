@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use thread_sdk::{
-    block_on, DocsOption, Index, JsonValue, LexSearchOptions, ListKeysOptions, MemoryBlobStore,
-    QueryOptions, SearchRequest,
+    block_on, Direction, DocsOption, EdgeDirections, Index, JsonValue, LexSearchOptions,
+    ListKeysOptions, MemoryBlobStore, NeighborsOptions, QueryOptions, SearchRequest,
+    TraverseOptions,
 };
 
 pub const REL: f64 = 1e-5;
@@ -197,6 +198,72 @@ pub fn answer(ix: &Index, req: &JsonValue) -> Value {
             };
             let p = block_on(ix.list_keys(&o)).unwrap();
             json!({ "entries": p.entries.iter().map(|(k, id)| json!([k, id])).collect::<Vec<_>>(), "more": p.more, "next": p.next })
+        }
+        "neighbors" => {
+            let keys = strs(req.get("keys").unwrap());
+            let o = NeighborsOptions {
+                direction: match req.get("direction").and_then(JsonValue::as_str) {
+                    Some("in") => Direction::In,
+                    _ => Direction::Out,
+                },
+                kinds: req.get("types").map(strs),
+                limit: num(req.get("limit")).map_or(100, |v| v as usize),
+                after: req.get("after").map(|a| {
+                    let s = |k| a.get(k).and_then(JsonValue::as_str).unwrap().to_string();
+                    (s("type"), s("key"))
+                }),
+            };
+            let r = block_on(ix.neighbors(&keys, &o)).unwrap();
+            Value::Array(
+                keys.iter()
+                    .map(|k| {
+                        let p = &r[k];
+                        let edges: Vec<Value> = (p.edges.iter())
+                            .map(|e| json!([e.kind, e.key, e.meta]))
+                            .collect();
+                        json!({ "edges": edges, "more": p.more, "next": p.next })
+                    })
+                    .collect(),
+            )
+        }
+        "edgeCounts" => {
+            let keys = strs(req.get("keys").unwrap());
+            let exact = req
+                .get("exact")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let r = block_on(ix.edge_counts(&keys, exact)).unwrap();
+            Value::Array(
+                keys.iter()
+                    .map(|k| {
+                        let c = &r[k];
+                        json!({ "out": c.outgoing, "in": c.incoming, "exact": c.exact })
+                    })
+                    .collect(),
+            )
+        }
+        "traverse" => {
+            let d = TraverseOptions::default();
+            let n = |k: &str, d: usize| num(req.get(k)).map_or(d, |v| v as usize);
+            let o = TraverseOptions {
+                direction: match req.get("direction").and_then(JsonValue::as_str) {
+                    Some("in") => EdgeDirections::In,
+                    Some("both") => EdgeDirections::Both,
+                    _ => EdgeDirections::Out,
+                },
+                kinds: req.get("types").map(strs),
+                steps: n("steps", 1) as u32,
+                limit: n("limit", d.limit),
+                max_frontier: n("maxFrontier", d.max_frontier),
+                max_degree: n("maxDegree", 1000) as u32,
+            };
+            let r = block_on(ix.traverse(&strs(req.get("keys").unwrap()), &o)).unwrap();
+            let way = |d| if d == Direction::Out { "out" } else { "in" };
+            json!({
+                "nodes": r.nodes.iter().map(|n| json!([n.key, n.step, n.paths, n.from, n.kind, way(n.direction)])).collect::<Vec<_>>(),
+                "stopped": r.stopped.iter().map(|s| json!([s.key, s.edges])).collect::<Vec<_>>(),
+                "steps": r.steps.iter().map(|s| json!([s.frontier, s.stopped, s.edges, s.reached])).collect::<Vec<_>>(),
+            })
         }
         "compile" => json!(ix.compile_filter(filter.unwrap()).unwrap()),
         k => panic!("unknown request kind {k}"),

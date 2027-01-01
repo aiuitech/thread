@@ -1,5 +1,5 @@
-"""Trace envelopes: one JSON-shaped dict per SDK operation (query, search, lexical, open, get, listKeys, upsert,
-delete), the same shape as the TypeScript SDK's `TraceEnvelope` and the reference Worker's, so one bench script, log
+"""Trace envelopes: one JSON-shaped dict per SDK operation (query, search, lexical, open, get, listKeys, neighbors,
+edgeCounts, traverse, upsert, delete), the same shape as the TypeScript SDK's `TraceEnvelope` and the reference Worker's, so one bench script, log
 query or dashboard reads every host the same way. Keys are camelCase, as in the manifest. See docs/observability.md.
 
 - `spans`: the operation's steps, `{name, start?, ms, io?, children?}` (start: ms from the operation's start);

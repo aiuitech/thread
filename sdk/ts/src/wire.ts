@@ -214,6 +214,8 @@ export interface SegmentRef {
 	text: boolean;
 	/** Holds a `keys` section (string keys -> ids); absent = no. */
 	keys?: boolean;
+	/** Holds an `edges` section (typed edges from its documents to other nodes); absent = no. */
+	edges?: boolean;
 	/** Written by a compaction (holds every live document of the segments it replaced). */
 	base?: boolean;
 	/**
@@ -277,8 +279,11 @@ export function resolveLexConfig(m: Manifest): ResolvedLexConfig | null {
 	};
 }
 
-/** Which side of a document a tombstone set hides: the dense entries (slabs, deltas) or the lexical/docs/keys side. */
-export type TombScope = "dense" | "lexical";
+/**
+ * Which side of a document a tombstone set hides: the dense entries (slabs, deltas), the lexical/docs/keys side, or
+ * its edges.
+ */
+export type TombScope = "dense" | "lexical" | "edges";
 
 /** A tombstone set: ids deleted (or replaced by an upsert) at manifest rev `rev`. */
 export interface TombRef {
@@ -286,7 +291,7 @@ export interface TombRef {
 	key: string;
 	count: number;
 	/**
-	 * The side it hides (a scoped upsert, `upsert({ scope })`); absent = both. A manifest with a scoped set lists
+	 * The side it hides (a scoped upsert, `upsert({ scope })`); absent = every side. A manifest with a scoped set lists
 	 * `"scoped-tombstones"` in `features`, which readers that do not apply scopes refuse.
 	 */
 	scope?: TombScope;
@@ -294,8 +299,13 @@ export interface TombRef {
 
 /** `manifest.features`: format extensions a reader must understand to read the revision correctly. */
 export const FEATURE_SCOPED_TOMBSTONES = "scoped-tombstones";
+/**
+ * The index has edges. An SDK that does not know them is refused, also as a reader: as a writer it would merge a
+ * segment without its edges and drop the sets that hide them, and nothing would tell.
+ */
+export const FEATURE_EDGES = "edges";
 /** The features this SDK reads; a manifest naming any other is refused (it could be misread). */
-export const KNOWN_FEATURES: readonly string[] = [FEATURE_SCOPED_TOMBSTONES];
+export const KNOWN_FEATURES: readonly string[] = [FEATURE_SCOPED_TOMBSTONES, FEATURE_EDGES];
 
 /** Objects a revision reads. Manifests without `files` (rev 0) use the generation's fixed names. */
 export interface IndexFiles {
@@ -586,7 +596,7 @@ export function idUnion(sets: ArrayLike<number>[]): Uint8Array {
 	return new Uint8Array(all.buffer, 0, w * 4);
 }
 
-/** One parsed tombstone set (`scope` absent = both sides). */
+/** One parsed tombstone set (`scope` absent = every side). */
 export interface TombSet {
 	rev: number;
 	ids: Uint32Array;
@@ -594,8 +604,9 @@ export interface TombSet {
 }
 
 /**
- * The tombstone sets of a revision, parsed once, with two views: the dense one (sets without a scope or scoped
- * `dense`: slabs and deltas) and the lexical one (without a scope or scoped `lexical`: segments, docs, keys).
+ * The tombstone sets of a revision, parsed once, with three views: the dense one (sets without a scope or scoped
+ * `dense`: slabs and deltas), the lexical one (without a scope or scoped `lexical`: segments, docs, keys) and that of
+ * the edges (without a scope or scoped `edges`).
  * `unions` caches the per-slabRev filter buffers.
  */
 export interface TombState {
@@ -609,12 +620,18 @@ export interface TombState {
 	deltaUnions: Map<number, Uint8Array>;
 	/** Union of the lexical sets with rev > a (the filter for lexical segments added at rev a), by a. */
 	segmentUnions: Map<number, Uint8Array>;
+	/** Union of the sets of the edges with rev > a (the filter for the edges of segments added at rev a), by a. */
+	edgeUnions: Map<number, Uint8Array>;
 }
 
 /** Whether a set applies to the dense side (slabs, deltas). */
-export const hidesDense = (s: { scope?: TombScope }): boolean => s.scope !== "lexical";
+export const hidesDense = (s: { scope?: TombScope }): boolean => s.scope !== "lexical" && s.scope !== "edges";
 /** Whether a set applies to the lexical side (segments: postings, docs, keys). */
-export const hidesLexical = (s: { scope?: TombScope }): boolean => s.scope !== "dense";
+export const hidesLexical = (s: { scope?: TombScope }): boolean => s.scope !== "dense" && s.scope !== "edges";
+/** Whether a set applies to the edges (segments: edges). */
+export const hidesEdges = (s: { scope?: TombScope }): boolean => s.scope !== "dense" && s.scope !== "lexical";
+/** Whether a set applies to something in the segments: it stays while a segment predates it. */
+export const hidesInSegments = (s: { scope?: TombScope }): boolean => hidesLexical(s) || hidesEdges(s);
 
 /** Sorted binary search in a `Uint32Array`. */
 function hasSortedU32(arr: Uint32Array, id: number): boolean {
@@ -654,6 +671,7 @@ export function buildTombState(sets: TombSet[]): TombState {
 		unions: new Map(),
 		deltaUnions: new Map(),
 		segmentUnions: new Map(),
+		edgeUnions: new Map(),
 		_lexSets: lexSets,
 		_hidesChecks: 0,
 		_hasMaxRev: () => cachedMaxRev !== null,
@@ -694,6 +712,16 @@ export function tombForSegment(t: TombState, addedRev: number): Uint8Array {
 	if (!u) {
 		u = idUnion(t.sets.filter((s) => s.rev > addedRev && hidesLexical(s)).map((s) => s.ids));
 		t.segmentUnions.set(addedRev, u);
+	}
+	return u;
+}
+
+/** The documents whose edges are hidden in a segment added at rev `addedRev`: the delta rule over the view of the edges. */
+export function tombForEdges(t: TombState, addedRev: number): Uint8Array {
+	let u = t.edgeUnions.get(addedRev);
+	if (!u) {
+		u = idUnion(t.sets.filter((s) => s.rev > addedRev && hidesEdges(s)).map((s) => s.ids));
+		t.edgeUnions.set(addedRev, u);
 	}
 	return u;
 }

@@ -27,6 +27,7 @@ Each guide is a task. It starts with the code and ends with the limits.
 | [Search](search.md) | Keyword, semantic and hybrid search, the hits, the tokenizer, tuning |
 | [Filter](filtering.md) | Limit a search to a tenant, a language, a date |
 | [Keys](keys.md) | Name documents by a string, fetch and list them, use an index as a key-value store |
+| [Edges](edges.md) | Link documents to each other, ask what points to what, walk the graph from search hits |
 | [Embedding models](embedding.md) | Let the index call Workers AI, OpenAI or your own model |
 | [Chunking](chunking.md) | Split long documents into passages |
 | [Move an index](portability.md) | Copy an index, snapshot one revision, pack it into one file |

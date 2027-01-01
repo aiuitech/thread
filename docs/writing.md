@@ -66,7 +66,8 @@ await index.upsert({ keys: ["docs/handbook.md"], texts: [handbook], metas: ["Han
 
 ## Change one part of a document
 
-To add or change only the vector, or only the text, use `scope`. The other part stays as it is.
+To add or change only the vector, only the text, or only the [edges](edges.md), use `scope`. The other parts stay as
+they are.
 
 ```ts
 // add a vector to a document that has only text. Read its attributes, and give them to the vector.
@@ -77,6 +78,9 @@ if (doc) await index.upsert({ keys: [key], vectors: [vector], attrs: [doc.attrs]
 
 // change the text and the meta, keep the vector
 await index.upsert({ keys: [key], texts: [newText], metas: ["Deploy runbook v2"], scope: "lexical" });
+
+// change the links of the document, keep the text and the vector
+await index.upsert({ keys: [key], edges: [[{ type: "cites", target: "notes/v2.md" }]], scope: "edges" });
 ```
 
 **With `scope: "dense"`, pass the document's own `attrs`, as above.** The vector keeps its own copy of the
@@ -96,7 +100,7 @@ index.delete_keys(["notes/billing.md"])
 index.delete([1042, 1043])
 ```
 
-A delete hides the whole document at once: its vector, its text, its meta and its key.
+A delete hides the whole document at once: its vector, its text, its meta, its key and the edges that start at it.
 
 To delete every chunk of a long document, see [Chunking](chunking.md#update-or-delete-a-chunked-document).
 

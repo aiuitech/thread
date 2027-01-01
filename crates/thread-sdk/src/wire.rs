@@ -11,7 +11,7 @@ use thread_core::tomb::Tombstones;
 use crate::error::{Error, Result};
 
 /// Format extensions this reader applies. A manifest that lists another one is refused.
-pub const KNOWN_FEATURES: &[&str] = &["scoped-tombstones"];
+pub const KNOWN_FEATURES: &[&str] = &["scoped-tombstones", "edges"];
 
 /// Object keys of the index layout, relative to the store root.
 pub mod keys {
@@ -91,6 +91,19 @@ pub enum TombScope {
     Both,
     Dense,
     Lexical,
+    Edges,
+}
+
+impl TombScope {
+    /// The scope of a manifest entry. One that this SDK does not know hides every side.
+    pub(crate) fn parse(scope: Option<&str>) -> TombScope {
+        match scope {
+            Some("dense") => TombScope::Dense,
+            Some("lexical") => TombScope::Lexical,
+            Some("edges") => TombScope::Edges,
+            _ => TombScope::Both,
+        }
+    }
 }
 
 /// A tombstone set of the manifest.
@@ -300,11 +313,7 @@ pub fn check_manifest(m: Value, gen: &str, rev: u64) -> Result<Manifest> {
         .map(|t| TombRef {
             rev: opt_uint(t.get("rev")).unwrap_or(0),
             key: str_field(t, "key").unwrap_or_default(),
-            scope: match t.get("scope").and_then(Value::as_str) {
-                Some("dense") => TombScope::Dense,
-                Some("lexical") => TombScope::Lexical,
-                _ => TombScope::Both,
-            },
+            scope: TombScope::parse(t.get("scope").and_then(Value::as_str)),
         })
         .collect();
     Ok(Manifest {
@@ -434,14 +443,18 @@ const KEPT_UNION_IDS: usize = 4 << 20;
 enum Side {
     Dense,
     Lexical,
+    Edges,
 }
 
 impl TombSet {
     fn hides(&self, side: Side) -> bool {
-        match side {
-            Side::Dense => self.scope != TombScope::Lexical,
-            Side::Lexical => self.scope != TombScope::Dense,
-        }
+        self.scope == TombScope::Both
+            || self.scope
+                == match side {
+                    Side::Dense => TombScope::Dense,
+                    Side::Lexical => TombScope::Lexical,
+                    Side::Edges => TombScope::Edges,
+                }
     }
 }
 
@@ -449,15 +462,17 @@ impl TombSet {
 ///
 /// - A slab entry of a slab written at slab rev `s` is hidden by a dense-side set with rev `>= s`.
 /// - A delta entry of a segment added at rev `a` is hidden by a dense-side set with rev `> a`.
-/// - A lexical segment entry of a segment added at rev `a` is hidden by a lexical-side set with rev `> a`.
+/// - A lexical segment entry of a segment added at rev `a` is hidden by a lexical-side set with rev `> a`,
+///   and the edges of a document in it by a set of the edges with rev `> a`.
 ///
-/// A set without a scope hides both sides.
+/// A set without a scope hides every side.
 #[derive(Debug, Default)]
 pub struct TombState {
     sets: Vec<TombSet>,
     /// Made at the first use (the sets do not change).
     dense: OnceLock<SideSets>,
     lexical: OnceLock<SideSets>,
+    edges: OnceLock<SideSets>,
     checks: AtomicUsize,
 }
 
@@ -552,6 +567,7 @@ impl TombState {
         let slot = match side {
             Side::Dense => &self.dense,
             Side::Lexical => &self.lexical,
+            Side::Edges => &self.edges,
         };
         slot.get_or_init(|| SideSets::new(self.of_side(side)))
     }
@@ -579,6 +595,11 @@ impl TombState {
     /// The ids hidden in a lexical segment added at `added_rev` (`None`: no id is).
     pub fn for_segment(&self, added_rev: u64) -> Option<Arc<Tombstones>> {
         self.union(Side::Lexical, |rev| rev > added_rev)
+    }
+
+    /// The documents whose edges are hidden in a segment added at `added_rev` (`None`: no document is).
+    pub fn for_edges(&self, added_rev: u64) -> Option<Arc<Tombstones>> {
+        self.union(Side::Edges, |rev| rev > added_rev)
     }
 
     /// Whether the revision still lists the lexical-side set of `rev`.

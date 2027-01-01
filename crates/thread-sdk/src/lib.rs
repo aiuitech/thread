@@ -27,6 +27,7 @@ mod chunk;
 mod compact;
 mod dense;
 mod derive;
+mod edges;
 mod error;
 mod index;
 mod join;
@@ -49,6 +50,11 @@ pub use compact::{
 };
 pub use dense::{Hit, HitSource, QueryOptions, QueryParams, QueryResult};
 pub use derive::{derive_generation, DeriveOptions, DeriveResult};
+pub use edges::{
+    Edge, EdgeCounts, EdgeDirections, Neighbor, NeighborPage, NeighborsOptions, StoppedNode,
+    TraverseOptions, TraverseResult, TraversedNode, MAX_EDGES, MAX_EDGE_KEYS, MAX_EDGE_KIND_BYTES,
+    MAX_EDGE_META_BYTES, MAX_TRAVERSE_STEPS, MAX_UPSERT_EDGES,
+};
 pub use error::{Error, ErrorKind, Result};
 pub use index::{
     DocsOption, Index, KeyRecord, ListKeysOptions, ListRank, OpenOptions, SearchHit, SearchParams,
@@ -64,6 +70,7 @@ pub use store::{
     BlobStore, BoxFuture, ByteRange, CountingBlobStore, DirBlobStore, MemoryBlobStore, ObjectHead,
     PrefixedBlobStore, PutOptions, ReadCounts, StoreError, StoreResult,
 };
+pub use thread_core::edges::{Direction, StepStats};
 pub use write::{
     create_generation, create_lexical_generation, current_body, iso_time, latest_rev, read_current,
     Backoff, ChunkStats, Clock, Commit, CommitOutcome, Committer, CompactSegmentsResult,

@@ -32,19 +32,21 @@ idx/{gen}/seg/{seq}.thread        one per upsert that carried texts or metadata 
 idx/{gen}/seg/base.{rev}.thread   written by a segment compaction that read manifest rev - 1
 ```
 
-A segment holds up to five sections (`container.rs`; 64-byte header, 32-byte table entries, 8-byte aligned):
+A segment holds up to six sections (`container.rs`; 64-byte header, 32-byte table entries, 8-byte aligned):
 
 | section | content |
 |---|---|
-| `meta` | JSON: `format: "thread-seg"`, `version`, the `tokenizer` object, a `lex` summary, a `docs` summary, a `keys` summary |
+| `meta` | JSON: `format: "thread-seg"`, `version`, the `tokenizer` object, a `lex` summary, a `docs` summary, a `keys` summary, an `edges` summary |
 | `terms` | the segment's terms sorted by bytes, in buckets behind a directory; each entry carries the term's `df` and the byte range of its posting list |
 | `postings` | the posting lists, back to back |
 | `docs` | document id -> metadata string (+ optional text), bucketed by id behind a directory |
 | `keys` | unique string key -> document id, sorted by key bytes in buckets behind a directory ([keys.md](keys.md)) |
+| `edges` | typed links from the documents to other nodes, readable from both ends ([edges.md](edges.md#under-the-hood)) |
 
 A segment may hold `terms` + `postings` only (a lexical index for documents named elsewhere), `docs` only (a document
 store for a dense-only index), `keys` only, or any combination; an upsert that passed keys writes a `keys` section
-(`segments[].keys: true`). The manifest lists them oldest first:
+(`segments[].keys: true`), and one that passed edges an `edges` section (`segments[].edges: true`; an upsert with `scope: "edges"`
+writes a segment with that section only). The manifest lists them oldest first:
 
 ```json
 "lex": {"tokenizer": {...}, "k1": 1.2, "b": 0.75, "lengths": "exact", "bucketTerms": 256, "docs": true, "text": false,
@@ -388,7 +390,8 @@ thread seg build --out seg.thread --docs docs.jsonl [--tokenizer '{"stemmer":nul
 thread seg inspect seg.thread
 thread seg search --text "deploy failed" --k 10 --with-docs [--tombstones dead.u32,-] seg.thread older.thread
 thread seg keys --get "s3://b/a,s3://b/c" --prefix "s3://b/" [--after k] [--limit 100] seg1.thread seg2.thread
-thread seg merge --out base.thread [--tombstones a.u32,b.u32] seg1.thread seg2.thread
+thread seg edges --node "s3://b/a" [--direction out|in|both] [--steps 2] [--types cites] seg1.thread seg2.thread
+thread seg merge --out base.thread [--tombstones a.u32,b.u32] [--edge-tombstones c.u32,d.u32] seg1.thread seg2.thread
 thread tokenize [--tokenizer '{"identifiers":"both"}'] "INC-12345 failed"
 thread chunk [--words 200] [--overlap 0] [--file report.txt] "a long text ..."    # flat word windows, see chunking.md
 thread seg build --out seg.thread --docs docs.jsonl --chunk-words 200 --chunk-overlap 20 --keys --text   # one doc per chunk, keyed k#i

@@ -268,7 +268,7 @@ struct Delta {
     added_rev: u64,
 }
 
-/// A tombstone set. A scope this SDK does not know hides both sides, and such a set is never merged.
+/// A tombstone set. A scope this SDK does not know hides every side, and such a set is never merged.
 #[derive(Clone, Debug)]
 struct Set {
     rev: u64,
@@ -279,9 +279,10 @@ struct Set {
 
 impl Set {
     fn hides_dense(&self) -> bool {
-        self.scope.as_deref() != Some("lexical")
+        hides_dense(self.scope.as_deref())
     }
-    fn hides_lexical(&self) -> bool {
+    /// Whether it hides the lexical side or the edges: both are in the segments.
+    fn hides_in_segments(&self) -> bool {
         self.scope.as_deref() != Some("dense")
     }
     fn to_json(&self) -> JsonValue {
@@ -295,6 +296,10 @@ impl Set {
         }
         t
     }
+}
+
+fn hides_dense(scope: Option<&str>) -> bool {
+    !matches!(scope, Some("lexical" | "edges"))
 }
 
 struct Refs {
@@ -599,7 +604,7 @@ fn droppable_by_refs(
     let slab = slabs.iter().map(|r| r.slab_rev).filter(|r| *r > 0).min();
     sets.iter()
         .map(|t| {
-            if t.hides_lexical() && segment.is_some_and(|s| s < t.rev) {
+            if t.hides_in_segments() && segment.is_some_and(|s| s < t.rev) {
                 return Some(false);
             }
             if !t.hides_dense() {
@@ -654,7 +659,7 @@ fn tomb_merge_runs(
     // Whether a value lies in [lo, hi).
     let any = |b: &BTreeSet<u64>, lo: u64, hi: u64| lo < hi && b.range(lo..hi).next().is_some();
     let mut out = Vec::new();
-    for scope in [None, Some("dense"), Some("lexical")] {
+    for scope in [None, Some("dense"), Some("lexical"), Some("edges")] {
         let mut members: Vec<usize> = (0..sets.len())
             .filter(|&i| sets[i].scope.as_deref() == scope)
             .collect();
@@ -663,7 +668,7 @@ fn tomb_merge_runs(
         for i in members {
             if let Some(&p) = run.last() {
                 let (p, t) = (sets[p].rev, sets[i].rev);
-                let apart = (scope != Some("lexical") && (any(&d, p, t) || any(&s, p + 1, t + 1)))
+                let apart = (hides_dense(scope) && (any(&d, p, t) || any(&s, p + 1, t + 1)))
                     || (scope != Some("dense") && any(&g, p, t));
                 if apart {
                     if run.len() >= 2 {
@@ -736,7 +741,7 @@ async fn merge_tomb_sets(
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for run in &runs {
         let known: Vec<usize> = run.iter().copied().filter(|&i| ids.has(&sets[i])).collect();
-        if sets[run[0]].scope.as_deref() == Some("lexical") || base_ids == 0 {
+        if !sets[run[0]].hides_dense() || base_ids == 0 {
             groups.push(known);
         } else {
             let (build, rest) =

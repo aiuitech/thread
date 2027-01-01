@@ -17,7 +17,7 @@ import { CachedBlobStore, type BlobStore } from "./store.js";
 import { WarmPrefixStore } from "./warm.js";
 import type * as W from "./wasm/thread.js";
 import { buildRoutingObjects } from "./routing.js";
-import { hidesDense, hidesLexical, idUnion, NO_TOMBSTONES, type TombScope, decodeJson, DELTA_ENTRY_BYTES, keys, manifestFiles, parseDeltaHeader, parseManifest, parseSlabsTable, ThreadError, type CompactionPolicy, type DeltaRef, type IndexFiles, type Manifest, type RoutingTables, type SlabRow, type TombRef, type TreeRef } from "./wire.js";
+import { hidesDense, hidesInSegments, idUnion, NO_TOMBSTONES, type TombScope, decodeJson, DELTA_ENTRY_BYTES, keys, manifestFiles, parseDeltaHeader, parseManifest, parseSlabsTable, ThreadError, type CompactionPolicy, type DeltaRef, type IndexFiles, type Manifest, type RoutingTables, type SlabRow, type TombRef, type TreeRef } from "./wire.js";
 import { commitRev, inherit, latestRev, putIfAbsent, putUnique, writable, type WriterContext } from "./write.js";
 
 // ---------- policy and pressure ----------
@@ -519,8 +519,8 @@ const slabRevOf = (row: SlabRow | undefined): number => (row && row.length > 4 ?
 /**
  * Whether a tombstone set can leave the manifest (the Worker's `tombDroppable`), per side: the dense side holds it
  * while a remaining delta predates it, a slab written at a rev in (0, set.rev] remains, or one of its ids is a
- * build id; the lexical side while a lexical/docs segment predates it. A scoped set needs only its own side clear,
- * an unscoped one both.
+ * build id; the lexical side (and that of the edges) while a segment predates it. A scoped set needs only its own side
+ * clear, an unscoped one every side.
  */
 export function tombDroppable(t: { rev: number; ids: Uint32Array; scope?: TombScope }, deltas: { addedRev: number }[], slabs: SlabRow[], baseIds: number, segments: { addedRev: number }[] = []): boolean {
 	const d = droppableByRefs(t, dropFloors(deltas, slabs, segments), baseIds);
@@ -544,10 +544,10 @@ function dropFloors(deltas: { addedRev: number }[], slabs: SlabRow[], segments: 
 
 /**
  * `tombDroppable` without the ids: true or false when the rest decides, `"ids"` when only the build-id test is
- * left. A lexical-scoped set never needs its ids, and a dense-side one needs them only when the base has build ids.
+ * left. A set of the segments alone never needs its ids, and a dense-side one needs them only when the base has build ids.
  */
 function droppableByRefs(t: { rev: number; scope?: TombScope }, f: DropFloors, baseIds: number): boolean | "ids" {
-	if (hidesLexical(t) && f.segment < t.rev) return false;
+	if (hidesInSegments(t) && f.segment < t.rev) return false;
 	if (!hidesDense(t)) return true;
 	if (f.delta < t.rev) return false;
 	if (f.slab <= t.rev) return false;
@@ -584,12 +584,12 @@ const MERGE_RESERVE_MS = 1_000;
  * a reader builds stays the same (`tombFor`, `tombForDelta`, `tombForSegment`, `tombHides`), as does the answer of
  * `tombDroppable` for the run as a whole.
  *
- * Members share a scope (absent, `"dense"` or `"lexical"`; sets of different scopes hide different sides, and a set
+ * Members share a scope (absent, `"dense"`, `"lexical"` or `"edges"`; sets of different scopes hide different sides, and a set
  * with an unknown scope never merges). Sets s1 < ... < sn are told apart by a data object of a side they hide:
  * - dense view (no scope, `"dense"`): a delta with addedRev in [s1, sn) (filtered by the sets with rev > addedRev),
  *   or a slab with slabRev in (s1, sn] (filtered by the sets with rev >= slabRev; rev-0 slabs by every set, so
  *   never told apart). Empty slabs count too: `tombDroppable` waits for them.
- * - lexical view (no scope, `"lexical"`): a lexical/docs segment with addedRev in [s1, sn).
+ * - the views of the segments (no scope, `"lexical"`, `"edges"`): a segment with addedRev in [s1, sn).
  * A run is cut wherever such an object lies between two consecutive members; any subset of a run is mergeable too.
  *
  * In practice: an unscoped upsert with texts writes a segment at its own set's rev, so its set merges with earlier
@@ -616,14 +616,14 @@ export function tombMergeRuns(sets: readonly TombRef[], deltas: readonly { added
 		return l < a.length && a[l] < hi;
 	};
 	const out: TombRef[][] = [];
-	for (const scope of [undefined, "dense", "lexical"] as const) {
+	for (const scope of [undefined, "dense", "lexical", "edges"] as const) {
 		const view = { scope };
 		const members = sets.filter((t) => t.scope === scope).sort((x, y) => x.rev - y.rev);
 		let run: TombRef[] = [];
 		for (const t of members) {
 			const p = run[run.length - 1];
 			// Revs are integers: (p, t] is [p + 1, t + 1).
-			const apart = p !== undefined && ((hidesDense(view) && (anyIn(d, p.rev, t.rev) || anyIn(s, p.rev + 1, t.rev + 1))) || (hidesLexical(view) && anyIn(g, p.rev, t.rev)));
+			const apart = p !== undefined && ((hidesDense(view) && (anyIn(d, p.rev, t.rev) || anyIn(s, p.rev + 1, t.rev + 1))) || (hidesInSegments(view) && anyIn(g, p.rev, t.rev)));
 			if (apart) {
 				if (run.length >= 2) out.push(run);
 				run = [];
@@ -671,7 +671,7 @@ async function mergeTombSets(store: BlobStore, gen: string, sets: TombRef[], run
 	for (const run of order) {
 		const known = run.filter((t) => ids.has(t));
 		if (known.length < 2) continue;
-		if (run[0].scope === "lexical" || !(baseIds > 0)) {
+		if (!hidesDense(run[0]) || !(baseIds > 0)) {
 			groups.push(known);
 			continue;
 		}

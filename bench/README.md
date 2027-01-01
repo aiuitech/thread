@@ -20,6 +20,9 @@ prep/             dataset -> data/prep/ -> R2 ingest/ (run once)
 scenarios.mjs     workload scenarios in this process over the built TS SDK (dense, filtered, lexical, hybrid, get,
                   listKeys, open, upsert) on a synthetic index or one on disk: per-span breakdown, store work,
                   kernel CPU and counters from the trace envelopes (docs/observability.md)
+edges.mjs         reads over the edges of an index (neighbors, edgeCounts, traverse) with the TS SDK, warm and over a
+                  network model, on one or several synthetic indexes (docs/edges.md); the kernel alone:
+                  cargo run --release -p thread-core --example edges_bench
 lib/trace.mjs     summaries of trace envelopes, shared by scenarios.mjs and query_bench.mjs
 
 blocks/           the Cache API block cache for large lexical segments (0.2.5) against R2: a bench Worker built per

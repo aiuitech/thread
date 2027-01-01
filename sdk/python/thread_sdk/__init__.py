@@ -14,6 +14,8 @@ from . import _native
 from .attrs import compile_filter, define_attrs, filter_matches, pack_attrs, unpack_attrs, validate_schema
 from .chunk import (CHUNK_KEY_SEPARATOR, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_WORDS, Chunk, ChunkOptions, chunk_index_of,
                     chunk_key, chunk_text, resolve_chunk_options)
+from .edges import (MAX_EDGE_KEYS, MAX_EDGES, MAX_TRAVERSE_STEPS, MAX_UPSERT_EDGES, Edge, EdgeCounts, Neighbor,
+                    NeighborPage, TraversedNode, TraverseResult)
 from .index import KeyRecord, Rank, SearchHit, SearchResult, ThreadIndex, head_revision, load_rev_state, open_index, resolve_target
 from .lex import DocRecord, KeyPage, LexHit, LexIndex, LexSearchResult, LexSegment
 from .pack import PackedBlobStore, PackResult, PackWriter, copy_objects, pack_index, pack_to_bytes, store_at
@@ -80,6 +82,16 @@ __all__ = [
     "DocRecord",
     "KeyRecord",
     "KeyPage",
+    "Edge",
+    "EdgeCounts",
+    "Neighbor",
+    "NeighborPage",
+    "TraversedNode",
+    "TraverseResult",
+    "MAX_EDGES",
+    "MAX_UPSERT_EDGES",
+    "MAX_EDGE_KEYS",
+    "MAX_TRAVERSE_STEPS",
     "UpsertResult",
     "DeleteResult",
     "ConfigureLexicalResult",

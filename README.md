@@ -49,6 +49,7 @@ Both packages have no runtime dependencies. They read and write the same index a
 | Add, replace and delete documents | `upsert`, `delete`, `deleteKeys` | [Write documents](docs/writing.md) |
 | Limit results to a tenant, a language, a date | `filter: { tenant: 42 }` | [Filter](docs/filtering.md) |
 | Get a document by its name | `get(["notes/deploy.md"])`, `listKeys({ prefix })` | [Keys](docs/keys.md) |
+| Link documents, and find what is connected | `upsert({ edges })`, `neighbors`, `traverse` | [Edges](docs/edges.md) |
 | Index long documents | `upsert({ chunk: true })` | [Chunking](docs/chunking.md) |
 | Let the index call your embedding model | `open({ embed })` | [Embedding models](docs/embedding.md) |
 | Ship an index as one file | `packIndex`, then open the pack anywhere | [Move an index](docs/portability.md) |

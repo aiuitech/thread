@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 from . import _native
 from .attrs import AttrSchema, define_attrs, pack_attrs, schema_extends, validate_schema
 from .chunk import ChunkOptions, chunk_index_of, chunk_key, chunk_text, resolve_chunk_options
+from .edges import check_edges
 from .embed import Rows, validate_embedding_config
 from .store import BlobStore, unique_suffix
 from .wire import (
@@ -40,7 +41,9 @@ from .wire import (
     parse_current_full,
     parse_manifest,
     resolve_lex_config,
+    tomb_for_edges,
     tomb_for_segment,
+    FEATURE_EDGES,
     FEATURE_SCOPED_TOMBSTONES,
     u32_array,
     ResolvedLexConfig,
@@ -328,6 +331,13 @@ class _Batch:
     given_ids: bool = True
     #: The positions in the batch of the documents with a vector (ascending), or None when every document has one.
     vec_at: list[int] | None = None
+    #: The edges of each document, as `(type, target, meta)`.
+    edges: list[list[tuple[str, str, str]]] | None = None
+
+    @property
+    def linked(self) -> int:
+        """The documents that have edges."""
+        return sum(1 for e in self.edges or [] if e)
 
 
 def _prepare_batch(ids_in: Iterable[int] | None, vectors: Any, attrs: Iterable[Any] | None, payloads: Sequence[bytes | str] | None,
@@ -475,20 +485,37 @@ class _EncodedSegment:
     ref: dict[str, Any]
 
 
-def _encode_segment(ctx: WriterContext, seq: int, lex: ResolvedLexConfig, b: _Batch) -> _EncodedSegment:
-    """Tokenizes and writes one lexical/docs segment for the batch under the generation's `lex` configuration."""
+def _encode_edges(job: Any, b: _Batch) -> Any:
+    for i, e in enumerate(b.edges or []):
+        if e:
+            assert b.keys is not None
+            job.add_edges(b.ids[i], b.keys[i], e)
+    return job.finish()
+
+
+def _encode_segment(ctx: WriterContext, seq: int, lex: ResolvedLexConfig, b: _Batch,
+                    edges_only: bool = False) -> _EncodedSegment:
+    """Tokenizes and writes one lexical/docs segment for the batch under the generation's `lex` configuration, with its
+    edges (`edges_only`: a segment of the edges alone)."""
+    if edges_only:
+        data = _encode_edges(_native.SegmentJob.edges_only(), b)
+        key = _put_unique(ctx.store, keys.segment(ctx.gen, seq), data)
+        return _EncodedSegment(key, len(data), {"seq": seq, "key": key, "count": b.linked, "bytes": len(data),
+                                                "lex": False, "docs": False, "text": False, "edges": True})
     # `{}` is the default tokenizer; a None tokenizer would mean a docs-only segment without a lexical index.
     job = _native.SegmentJob(dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths, lex.bucket_terms, lex.docs,
                              lex.text, lex.bucket_docs, b.keys is not None, lex.bucket_keys)
     for i, id in enumerate(b.ids):
         job.add(id, b.texts[i] if b.texts else None, b.metas[i] if b.metas else None,
                 b.attrs[i] if b.attrs is not None else 0, b.keys[i] if b.keys is not None else None)
-    data = job.finish()
+    data = _encode_edges(job, b)
     key = _put_unique(ctx.store, keys.segment(ctx.gen, seq), data)
     ref = {"seq": seq, "key": key, "count": len(b.ids), "bytes": len(data), "lex": True, "docs": lex.docs,
            "text": lex.docs and lex.text}
     if b.keys is not None:
         ref["keys"] = True
+    if b.linked:
+        ref["edges"] = True
     return _EncodedSegment(key, len(data), ref)
 
 
@@ -643,12 +670,24 @@ def _stale_chunk_ids(ctx: WriterContext, manifest: dict[str, Any], chunked: _Chu
     return array("I", sorted(set(ctx.resolve_keys(manifest, stale).values())))
 
 
-def _check_scope(scope: str, vectors: Any, payloads: Any, texts: Any, metas: Any, chunk: Any, embed: Any) -> None:
+def _check_scope(scope: str, vectors: Any, payloads: Any, texts: Any, metas: Any, chunk: Any, embed: Any,
+                 edges: Any, others: Any, keys_: Any) -> None:
     """The fields a scoped upsert may carry (see `ThreadIndex.upsert`'s `scope`)."""
-    if scope not in ("both", "dense", "lexical"):
-        raise ThreadError('scope must be "both", "dense" or "lexical"', 400)
+    if scope not in ("both", "dense", "lexical", "edges"):
+        raise ThreadError('scope must be "both", "dense", "lexical" or "edges"', 400)
     if scope == "both":
+        if edges is not None and chunk not in (None, False):
+            raise ThreadError("edges belong to a document with a key, and chunk splits it into others: write them on a "
+                              "document of their own", 400)
         return
+    if scope == "edges":
+        if any(x is not None for x in (vectors, payloads, texts, metas, *others)) or chunk or embed:
+            raise ThreadError('scope "edges" changes only the edges: pass keys and edges', 400)
+        if keys_ is None or edges is None:
+            raise ThreadError('scope "edges" needs keys and edges', 400)
+        return
+    if edges is not None:
+        raise ThreadError(f'scope "{scope}" leaves the edges alone: no edges', 400)
     if chunk not in (None, False):
         raise ThreadError('chunk needs scope "both" (stale chunks are hidden on both sides)', 400)
     if scope == "lexical":
@@ -669,15 +708,16 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
            metas: Sequence[str | None] | None = None, keys_: Sequence[str] | None = None,
            replace: bool = True, chunk: ChunkOptions | Mapping[str, Any] | bool | None = None,
            embed: Callable[[list[str]], Any] | Literal[False] | None = None,
-           scope: Literal["both", "dense", "lexical"] = "both") -> UpsertResult:
+           scope: Literal["both", "dense", "lexical", "edges"] = "both",
+           edges: Sequence[Any] | None = None) -> UpsertResult:
     t0 = time.perf_counter()
     store, gen = ctx.store, ctx.gen
     _writable(store)
-    _check_scope(scope, vectors, payloads, texts, metas, chunk, embed)
+    _check_scope(scope, vectors, payloads, texts, metas, chunk, embed, edges, (ids, attrs), keys_)
     attrs_given = attrs is not None
     (ids, vectors, attrs, payloads, texts, metas, keys_), chunked = _expand(ids, vectors, attrs, payloads, texts, metas,
                                                                            keys_, chunk, embed, ctx.embedder,
-                                                                           scope != "lexical" and _head_has_dense(ctx))
+                                                                           scope in ("both", "dense") and _head_has_dense(ctx))
     if scope == "dense":
         # The texts were only the embedder's input: a dense-scoped upsert writes no segment.
         if vectors is None:
@@ -691,14 +731,17 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
         lex = resolve_lex_config(manifest)
         if st["batch"] is None:
             schema = validate_schema(manifest["attrs"]) if manifest.get("attrs") else None
-            st["batch"] = _prepare_batch(ids, vectors, attrs, payloads, texts, metas,
-                                         manifest["dim"] if has_dense(manifest) else 0, lex, schema, keys_)
+            b = _prepare_batch(ids, vectors, attrs, payloads, texts, metas,
+                               manifest["dim"] if has_dense(manifest) else 0, lex, schema, keys_)
+            b.edges = check_edges(edges, b.keys, len(b.ids), MAX_KEY_BYTES)
+            st["batch"] = b
         batch: _Batch = st["batch"]
         if st.get("segment_config") != manifest.get("lex"):
             st["seg"] = None
             st["segment_config"] = manifest.get("lex")
-        want_seg = scope != "dense" and lex is not None and (batch.texts is not None or batch.metas is not None
-                                                            or batch.keys is not None)
+        edges_only = scope == "edges"
+        want_seg = batch.linked > 0 if edges_only else scope != "dense" and lex is not None and (
+            batch.texts is not None or batch.metas is not None or batch.keys is not None)
         if scope == "lexical" and lex is None:
             raise ThreadError('scope "lexical" needs a lexical configuration', 400)
         nxt = _inherit(manifest)
@@ -721,12 +764,13 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
         if not batch.given_ids:
             if st["ids_rev"] != rev:
                 assert batch.keys is not None
-                if scope == "dense":
-                    # No segment is written, so a key must already name a document.
+                if scope == "dense" or edges_only:
+                    # No key is written, so each must already name a document.
                     found = ctx.resolve_keys(manifest, batch.keys)
                     missing = [k for k in batch.keys if k not in found]
                     if missing:
-                        raise ThreadError(f'scope "dense" attaches vectors to existing documents: unknown keys '
+                        raise ThreadError(f'scope "{scope}" {"changes the edges of" if edges_only else "attaches vectors to"} '
+                                          f'existing documents: unknown keys '
                                           f'{", ".join(json.dumps(k) for k in missing[:5])}', 404)
                     batch.ids, st["allocated"] = array("I", (found[k] for k in batch.keys)), 0
                 else:
@@ -768,7 +812,7 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
                 delta_f = ctx.io.submit(_encode_delta, ctx, manifest, files, batch, seq)
         if want_seg and st["seg"] is None:
             assert lex is not None
-            seg_f = ctx.io.submit(_encode_segment, ctx, seq, lex, batch)
+            seg_f = ctx.io.submit(_encode_segment, ctx, seq, lex, batch, edges_only)
         if tb is not None:
             tomb_f = ctx.io.submit(_put_unique, store, keys.tombstones(gen, new_rev), tb)
         if delta_f is not None:
@@ -786,15 +830,19 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
                 if FEATURE_SCOPED_TOMBSTONES not in (nxt.get("features") or []):
                     nxt["features"] = [*(nxt.get("features") or []), FEATURE_SCOPED_TOMBSTONES]
             nxt["tombstones"].append(ref)
+        if (batch.linked or edges_only) and FEATURE_EDGES not in (nxt.get("features") or []):
+            nxt["features"] = [*(nxt.get("features") or []), FEATURE_EDGES]
         if delta is not None:
             nxt["deltas"].append({"seq": delta.seq, "key": delta.key, "count": delta.count, "bytes": delta.bytes,
                                   "addedRev": new_rev, "cells": delta.n_cells})
         if seg is not None:
-            nxt["segments"] = [*nxt["segments"], {**seg.ref, "addedRev": new_rev, **({"replaces": True} if replace else {})}]
+            nxt["segments"] = [*nxt["segments"], {**seg.ref, "addedRev": new_rev, **({"replaces": True} if replace and not edges_only else {})}]
         nxt["nextSeq"] = max(nxt.get("nextSeq") or 1, seq + 1)
         nxt["change"] = {"op": "upsert", "seq": seq, "count": len(batch.ids), "replace": replace,
                          **({"scope": scope} if scope != "both" else {}),
-                         "dense": delta is not None, "lexical": seg is not None, "writer": "thread-sdk-python"}
+                         "dense": delta is not None, "lexical": seg is not None and not edges_only, "writer": "thread-sdk-python"}
+        if batch.edges is not None:
+            nxt["change"]["edges"] = sum(len(e) for e in batch.edges)
         if batch.keys is not None:
             nxt["change"].update(keys=len(batch.keys), allocated=st["allocated"])
         if chunked is not None:
@@ -1010,6 +1058,7 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
             tomb = build_tomb_state([(t["rev"], ids) for t, ids in applied],
                                     [t.get("scope") for t, _ in applied]) if applied else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
+            edge_tombs = [tomb_for_edges(tomb, s["addedRev"]) if tomb else None for s in segs]
             # A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
             # says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
             # oldest segment has nothing before it. The answer can change with the head, so a retry asks again.
@@ -1027,23 +1076,27 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
             parts = read_run(segs)
             held.clear()
             out = _native.merge_segments(parts, tombs, dumps(lex.tokenizer or {}), lex.k1, lex.b, lex.lengths,
-                                         lex.bucket_terms, lex.docs, lex.text, lex.bucket_docs, False, lex.bucket_keys)
+                                         lex.bucket_terms, lex.docs, lex.text, lex.bucket_docs, False, lex.bucket_keys,
+                                         edge_tombs)
             meta = json.loads(_native.segment_meta(out))
             key = _put_unique(store, keys.segment_base(gen, rev + 1), out)
             count = (meta.get("docs") or {}).get("n") or (meta.get("lex") or {}).get("num_docs") or 0
+            count = max(count, (meta.get("edges") or {}).get("sources") or 0)
             built = st["built"] = {"for_keys": for_keys, "key": key, "bytes": len(out), "count": count,
-                                   "keys": meta.get("keys") is not None}
+                                   "keys": meta.get("keys") is not None, "edges": meta.get("edges") is not None}
         st.update(merged=len(segs), key=built["key"], bytes=built["bytes"], count=built["count"])
         ref = {"seq": 0, "key": built["key"], "addedRev": added, "count": built["count"], "bytes": built["bytes"],
                "lex": True, "docs": lex.docs, "text": lex.docs and lex.text, "base": True}
         if built["keys"]:
             ref["keys"] = True
+        if built["edges"]:
+            ref["edges"] = True
         segments = [*all_segs[:start], ref, *all_segs[start + len(segs):]]
 
         # Sets only the lexical side held (scoped "lexical", or any set of a generation without a dense index) go once
         # no segment predates them; the dense compaction drops the others.
         def lex_only(t: dict[str, Any]) -> bool:
-            return t.get("scope") == "lexical" or (t.get("scope") is None and not has_dense(manifest)
+            return t.get("scope") in ("lexical", "edges") or (t.get("scope") is None and not has_dense(manifest)
                                                    and not manifest.get("deltas") and not manifest.get("vectors"))
 
         kept = [t for t in sets if not (lex_only(t) and not any(x["addedRev"] < t["rev"] for x in segments))]

@@ -9,6 +9,7 @@
 //! thread seg search --text "query" [--k 10] [--with-docs] [--tombstones ids.u32] seg.thread [more.thread ...]
 //! thread seg inspect seg.thread
 //! thread seg merge --out base.thread [--tombstones a.u32,b.u32,...] [build options] seg.thread [more.thread ...]
+//! thread seg edges --node k1,k2 [--direction out|in|both] [--steps n] [--tombstones ...] seg.thread [more.thread ...]
 //! thread tokenize [--tokenizer <json|file>] "text" ["text" ...]
 //! thread chunk [--words 200] [--overlap 0] [--file path] ["text" ...]   (chunk.rs)
 //! ```
@@ -23,8 +24,9 @@ use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
+use thread_core::edges::{traverse, Direction, TraverseOptions};
 use thread_core::lex::{Lengths, LexParams, QueryTerm, Stats};
-use thread_core::segment::{self, Segment, SegmentBuilder, SegmentOptions};
+use thread_core::segment::{self, MergeInput, Segment, SegmentBuilder, SegmentOptions};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
 use thread_core::topk::Hit;
@@ -268,6 +270,11 @@ pub fn inspect(a: &Args) -> Result<Value, String> {
         let k = k.map_err(|e| e.to_string())?;
         o.insert("keys".into(), json!({"n": k.n(), "buckets": k.bucket_count(), "bucket_keys": k.bucket_keys(), "directory_bytes": k.directory_nbytes()}));
     }
+    if let Some(e) = seg.edges(&bytes) {
+        let e = e.map_err(|e| e.to_string())?;
+        let types = e.kinds().map_err(|e| e.to_string())?;
+        o.insert("edges".into(), json!({"n": e.n(), "nodes": e.nodes(), "sources": e.sources(), "types": types, "head_bytes": e.head_nbytes()}));
+    }
     Ok(Value::Object(o))
 }
 
@@ -359,6 +366,64 @@ pub fn keys(a: &Args) -> Result<Value, String> {
         json!(t0.elapsed().as_secs_f64() * 1000.0),
     );
     Ok(Value::Object(o))
+}
+
+/// The nodes around the nodes `--node a,b` over the `edges` sections of one or more segments.
+pub fn edges(a: &Args) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let segs = open_all(&a.positional)?;
+    let tombs = read_tombstones(a.get("tombstones"))?;
+    if !tombs.is_empty() && tombs.len() != segs.len() {
+        return err(format!(
+            "{} tombstone sets for {} segments",
+            tombs.len(),
+            segs.len()
+        ));
+    }
+    let list = |k| -> Option<Vec<&str>> {
+        a.get(k)
+            .map(|v: &str| v.split(',').filter(|s| !s.is_empty()).collect())
+    };
+    let nodes = list("node").ok_or("--node <k1,k2,..> is required")?;
+    let directions: &[Direction] = match a.get("direction").unwrap_or("out") {
+        "out" => &[Direction::Out],
+        "in" => &[Direction::In],
+        "both" => &[Direction::Out, Direction::In],
+        d => return err(format!("--direction {d:?}: out, in or both")),
+    };
+    let mut readers = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        if let Some(e) = s.seg.edges(&s.bytes) {
+            let hidden = tombs.get(i).and_then(|t| t.as_ref());
+            readers.push((e.map_err(|e| format!("{}: {e}", s.path))?, hidden));
+        }
+    }
+    if readers.is_empty() {
+        return err("none of the segments has an edges section");
+    }
+    let inputs: Vec<_> = readers.iter().map(|(e, h)| (e, *h)).collect();
+    let opts = TraverseOptions {
+        steps: a.num("steps", 1)?,
+        limit: a.num("limit", 100)?,
+        max_degree: a.num("max-degree", 1000)?,
+        ..TraverseOptions::default()
+    };
+    let types = list("types");
+    let r =
+        traverse(&inputs, &nodes, directions, types.as_deref(), opts).map_err(|e| e.to_string())?;
+    let way = |d| match d {
+        Direction::Out => "out",
+        Direction::In => "in",
+    };
+    let found: Vec<Value> = (r.nodes.iter())
+        .map(|n| json!({"key": n.name, "step": n.step, "paths": n.paths, "via": {"key": n.from, "type": n.kind, "direction": way(n.direction)}}))
+        .collect();
+    let stopped: Vec<Value> = (r.stopped.iter())
+        .map(|(k, n)| json!({"key": k, "edges": n}))
+        .collect();
+    Ok(
+        json!({"nodes": found, "stopped": stopped, "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0}),
+    )
 }
 
 struct Opened {
@@ -529,12 +594,27 @@ pub fn merge(a: &Args) -> Result<Value, String> {
     if a.get("text").is_none() {
         opts.text = segs.iter().any(|s| s.seg.meta().contains(r#""text":true"#));
     }
-    let inputs: Vec<(&[u8], Option<&Tombstones>)> = segs
+    let edge_tombs = read_tombstones(a.get("edge-tombstones"))?;
+    if !edge_tombs.is_empty() && edge_tombs.len() != segs.len() {
+        return err(format!(
+            "{} edge tombstone sets for {} segments",
+            edge_tombs.len(),
+            segs.len()
+        ));
+    }
+    if !tombs.is_empty() && edge_tombs.is_empty() && segs.iter().any(|s| s.seg.has_edges()) {
+        return err("a segment has edges: --edge-tombstones says which are hidden (the same list as --tombstones, unless a write had a scope)");
+    }
+    let inputs: Vec<MergeInput> = segs
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.bytes.as_slice(), tombs.get(i).and_then(|t| t.as_ref())))
+        .map(|(i, s)| MergeInput {
+            bytes: &s.bytes,
+            hidden: tombs.get(i).and_then(|t| t.as_ref()),
+            hidden_edges: edge_tombs.get(i).and_then(|t| t.as_ref()),
+        })
         .collect();
-    let bytes = segment::merge(&inputs, &opts).map_err(|e: Error| e.to_string())?;
+    let bytes = segment::merge_sides(&inputs, &opts).map_err(|e: Error| e.to_string())?;
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
     let seg = Segment::open(&bytes).map_err(|e| e.to_string())?;
     Ok(
@@ -556,6 +636,7 @@ pub const USAGE: &str = "  thread seg build   --out seg.thread --docs docs.jsonl
   thread seg search  --text \"query\" [--k 10] [--with-docs] [--tombstones a.u32,-] seg.thread [more ...]
   thread seg merge   --out base.thread [--tombstones ...] seg.thread [more ...]   compact segments into one
   thread seg keys    [--get k1,k2] [--prefix p --after k --limit n] [--tombstones ...] seg.thread [more ...]
+  thread seg edges   --node k1,k2 [--direction out|in|both] [--steps n] [--tombstones ...] seg.thread [more ...]
   thread tokenize    [--tokenizer json|file] \"text\" [\"text\" ...]      the index's tokenizer
   thread chunk       [--words 200] [--overlap 0] [--file path] [\"text\" ...]  flat word-window chunks of a text
   (every command prints one JSON object on stdout; `thread <command> --help` lists its options)";
@@ -604,7 +685,8 @@ const HELP_INSPECT: &str = "thread seg inspect <seg.thread>
 
 Prints {path, bytes, sections: [{name, offset, len}], meta, terms: {count, num_docs, total_len, num_postings,
 buckets, bucket_terms, directory_bytes, lengths, k1, b}, docs: {n, text, buckets, bucket_docs, directory_bytes,
-text_bytes}} (terms/docs only when the segment has them).
+text_bytes}, keys: {n, buckets, ..}, edges: {n, nodes, sources, types, head_bytes}} (each only when the segment has
+it).
 ";
 
 const HELP_SEARCH: &str = "thread seg search --text <query> [--k 10] [--with-docs] [--tombstones a.u32,-,c.u32] <seg.thread> [more.thread ...]
@@ -629,6 +711,22 @@ documents. Prints {path, bytes, merged, meta}. Texts are kept when any input sto
 
   --out <file>             the merged segment to write (required)
   --tombstones <list>      as in `seg search`
+  --edge-tombstones <list> the same for the edges: the ids whose edges are hidden in each segment. Needed with
+                           --tombstones when a segment has edges (a scoped write hides only one side)
+";
+
+const HELP_EDGES: &str = "thread seg edges --node k1,k2,.. [options] <seg.thread> [more.thread ...]
+
+The nodes that the edges of one or more segments lead to from the given nodes, step by step (docs/edges.md). Prints
+{nodes: [{key, step, paths, via: {key, type, direction}}], stopped: [{key, edges}]}.
+
+  --node <k1,k2>           the nodes to start from (required)
+  --direction out|in|both  follow the edges that start at a node (default), that point to it, or both
+  --types <a,b>            only edges of these types
+  --steps <n>              steps from the start (default 1)
+  --limit <n>              most nodes for each step (default 100)
+  --max-degree <n>         a node with more edges is not followed (default 1000)
+  --tombstones <list>      the ids whose edges are hidden in each segment, as in `seg search`
 ";
 
 const HELP_KEYS: &str = "thread seg keys [--get k1,k2,..] [--prefix p] [--after k] [--limit 100] [--tombstones a.u32,-] <seg.thread> [more.thread ...]
@@ -653,7 +751,10 @@ fn help_for(cmd: &str, sub: Option<&str>) -> Option<String> {
         ("seg", Some("search")) => HELP_SEARCH.to_string(),
         ("seg", Some("merge")) => format!("{HELP_MERGE}\n{BUILD_OPTIONS}\n"),
         ("seg", Some("keys")) => HELP_KEYS.to_string(),
-        ("seg", _) => format!("thread seg <build|inspect|search|merge|keys> ...\n\n{USAGE}\n"),
+        ("seg", Some("edges")) => HELP_EDGES.to_string(),
+        ("seg", _) => {
+            format!("thread seg <build|inspect|search|merge|keys|edges> ...\n\n{USAGE}\n")
+        }
         _ => return None,
     })
 }
@@ -691,7 +792,7 @@ fn run_json(cmd: &str, rest: &[String]) -> Result<Value, String> {
         "chunk" => crate::chunk::run(&Args::parse(rest)?),
         "seg" => {
             let sub = rest.first().map(String::as_str).ok_or(
-                "seg needs a subcommand: build | search | inspect | merge | keys (try `thread seg --help`)",
+                "seg needs a subcommand: build | search | inspect | merge | keys | edges (try `thread seg --help`)",
             )?;
             let a = Args::parse(&rest[1..])?;
             match sub {
@@ -700,6 +801,7 @@ fn run_json(cmd: &str, rest: &[String]) -> Result<Value, String> {
                 "inspect" => inspect(&a),
                 "merge" => merge(&a),
                 "keys" => keys(&a),
+                "edges" => edges(&a),
                 other => err(format!(
                     "unknown seg subcommand {other:?} (try `thread seg --help`)"
                 )),

@@ -1,5 +1,5 @@
 //! The write path against the TypeScript writer: the Rust writer replays the writes that built the keyword-only
-//! read fixtures (`sdk/ts/test/read-fixtures.test.ts`: `lexical`, `unikeys`) on the same fixed clock, and every
+//! read fixtures (`sdk/ts/test/read-fixtures.test.ts`: `lexical`, `unikeys`, `edges`) on the same fixed clock, and every
 //! object it writes must have the bytes of the object the TypeScript SDK wrote. So the TypeScript SDK reads what this
 //! crate writes (those are its own fixtures), and this crate reads them too (`tests/parity.rs`).
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use thread_sdk::{
     block_on, create_lexical_generation, BlobStore, BoxFuture, ChunkOptions, Commit, CommitOutcome,
-    Committer, CreateLexicalOptions, Index, JsonValue, MemoryBlobStore, OpenOptions,
+    Committer, CreateLexicalOptions, Edge, Index, JsonValue, MemoryBlobStore, OpenOptions,
     StoreCommitter, UpsertInput, UpsertScope, Writer, WriterOptions,
 };
 
@@ -243,11 +243,108 @@ fn build_unikeys(store: Arc<MemoryBlobStore>) {
     );
 }
 
+/// `edges`: edges written with their documents and alone, and both compactions.
+fn build_edges(store: Arc<MemoryBlobStore>) {
+    let opts = fixture_options();
+    block_on(create_lexical_generation(
+        store.as_ref(),
+        &CreateLexicalOptions {
+            gen: "ed".into(),
+            lex: json(r#"{"text":true,"bucketKeys":4}"#),
+            ..CreateLexicalOptions::default()
+        },
+        &opts,
+    ))
+    .unwrap();
+    let w = Writer::new(store.clone(), "ed", opts);
+    let k = |i: usize| match i % 7 {
+        3 => format!("n/\u{FF3A}{i}"),
+        5 => format!("n/\u{1F600}{i}"),
+        _ => format!("n/{i}.md"),
+    };
+    let keys = |is: &[usize]| Some(is.iter().map(|&i| k(i)).collect::<Vec<_>>());
+    let edge = |kind: &str, target: String, meta: Option<String>| Edge {
+        kind: kind.into(),
+        target,
+        meta,
+    };
+    let of = |i: usize| {
+        let meta = (i % 3 != 0).then(|| format!("line {}", i % 4));
+        let mut out = vec![
+            edge("cites", k((i * 7 + 1) % 60), meta),
+            edge("part-of", "hub".into(), None),
+        ];
+        if i % 2 == 1 {
+            out.push(edge("cites", k((i * 3) % 60), None));
+            out.push(edge(
+                "same-as",
+                format!("https://example.com/{}", i % 5),
+                None,
+            ));
+        }
+        out
+    };
+    let up = |input: UpsertInput| block_on(w.upsert(input)).unwrap();
+    let put = |is: Vec<usize>| {
+        up(UpsertInput {
+            keys: keys(&is),
+            texts: Some(is.iter().map(|&i| Some(text_of(i))).collect()),
+            edges: Some(
+                is.iter()
+                    .map(|&i| if i % 10 == 9 { Vec::new() } else { of(i) })
+                    .collect(),
+            ),
+            ..UpsertInput::default()
+        })
+    };
+    let relink = |is: &[usize], edges: Vec<Vec<Edge>>| {
+        up(UpsertInput {
+            keys: keys(is),
+            edges: Some(edges),
+            scope: UpsertScope::Edges,
+            ..UpsertInput::default()
+        })
+    };
+    let text = |is: &[usize], texts: &[&str], scope| {
+        up(UpsertInput {
+            keys: keys(is),
+            texts: Some(texts.iter().map(|t| Some(t.to_string())).collect()),
+            scope,
+            ..UpsertInput::default()
+        })
+    };
+    put((0..30).collect());
+    put((30..60).collect());
+    relink(
+        &[4, 5, 6],
+        vec![
+            vec![edge("cites", k(50), Some("new".into()))],
+            Vec::new(),
+            of(6),
+        ],
+    );
+    text(
+        &[7, 8],
+        &["seven again", "eight again"],
+        UpsertScope::Lexical,
+    );
+    text(&[11], &["eleven has none"], UpsertScope::Both);
+    relink(&[12], vec![Vec::new()]);
+    block_on(w.delete_keys(&[k(20), k(33)])).unwrap();
+    block_on(w.compact_segments(Some(4000))).unwrap();
+    block_on(w.compact_segments(None)).unwrap();
+    relink(
+        &[0, 1],
+        vec![vec![edge("cites", "hub".into(), None)], of(2)],
+    );
+}
+
 #[test]
 fn the_rust_writer_writes_the_bytes_of_the_typescript_writer() {
     for (name, build) in [
         ("lexical", build_lexical as fn(Arc<MemoryBlobStore>)),
         ("unikeys", build_unikeys),
+        ("edges", build_edges),
     ] {
         let mem = Arc::new(MemoryBlobStore::new());
         build(mem.clone());

@@ -48,6 +48,8 @@ pub const SEC_POSTINGS: &str = "postings";
 pub const SEC_DOCS: &str = "docs";
 /// Unique string keys -> document ids, bucketed by key (`keys.rs`).
 pub const SEC_KEYS: &str = "keys";
+/// Typed edges between documents ([`crate::edges`]).
+pub const SEC_EDGES: &str = "edges";
 
 #[inline]
 fn align8(x: u64) -> u64 {

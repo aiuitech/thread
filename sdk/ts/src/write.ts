@@ -12,9 +12,10 @@ import type { BlobStore } from "./store.js";
 import type * as W from "./wasm/thread.js";
 import { defineAttrs, packAttrs, schemaExtends, validateSchema, type AttrFieldSpec, type AttrSchema, type AttrValues } from "./attrs.js";
 import { chunkIndexOf, chunkKey, chunkText, resolveChunkOptions, type ChunkOptions } from "./chunk.js";
+import { MAX_EDGES, MAX_EDGE_META_BYTES, MAX_EDGE_TYPE_BYTES, MAX_UPSERT_EDGES, type Edge } from "./edges.js";
 import type { EmbedKind } from "./embed.js";
 import { getRequired } from "./revision.js";
-import { buildTombState, currentBody, hasDense, idUnion, keys, manifestFiles, parseCurrent, parseManifest, resolveLexConfig, tombForSegment, ThreadError, type CurrentPointer, type IndexFiles, type LexConfig, type Manifest, type ResolvedLexConfig, type SegmentRef, type TombRef, type TombScope, FEATURE_SCOPED_TOMBSTONES } from "./wire.js";
+import { buildTombState, currentBody, hasDense, idUnion, keys, manifestFiles, parseCurrent, parseManifest, resolveLexConfig, hidesDense, tombForEdges, tombForSegment, ThreadError, type CurrentPointer, type IndexFiles, type LexConfig, type Manifest, type ResolvedLexConfig, type SegmentRef, type TombRef, type TombScope, FEATURE_EDGES, FEATURE_SCOPED_TOMBSTONES } from "./wire.js";
 import { claimGeneration, publishGeneration } from "./create.js";
 export { CREATE_DEFAULTS, createGeneration, type CreateGenerationOptions, type CreateGenerationResult, type SlabWasm } from "./create.js";
 
@@ -50,6 +51,13 @@ export interface UpsertInput {
 	/** One metadata string per id for the `docs` store (a title, a JSON object, an external key); default "". */
 	metas?: (string | null)[];
 	/**
+	 * Per document, its edges: typed links to other documents or to any other string (`{ type, target, meta? }`).
+	 * They replace all the edges that the document had; null or `[]` = none. Needs `keys`, and not with `chunk`. At
+	 * most 4,096 for a document and 100,000 in a call. Read them from both ends: `index.neighbors`,
+	 * `index.edgeCounts`, `index.traverse` (docs/edges.md).
+	 */
+	edges?: (readonly Edge[] | null)[];
+	/**
 	 * Also write a tombstone set for the ids so older copies stop resolving (default true). Pass false when the
 	 * ids are known to be new: no tombstones to filter on every later query.
 	 */
@@ -72,19 +80,21 @@ export interface UpsertInput {
 	 */
 	embed?: Embedder | false;
 	/**
-	 * Which side of the documents the upsert replaces (default `"both"`: the whole document, as before).
+	 * Which side of the documents the upsert replaces (default `"both"`: the whole document, its edges too).
 	 * `"lexical"`: writes the segment (keys, docs, postings) and a tombstone set that hides only older lexical
 	 * copies; the vectors stay. No `vectors`, `payloads`, `embed` or `chunk`. Absent `attrs` keep each document's
 	 * live word; in a dense generation a word that differs from the live one is refused (the dense entry would keep
 	 * the old one). `"dense"`: writes the delta and a tombstone set that hides only older dense copies; the docs,
 	 * texts and keys stay. Keys must already exist (no segment is written, so a new key could not be stored); `texts`
-	 * are only the input of the embedder (not stored); no `metas` or `chunk`. Deletes stay unscoped.
+	 * are only the input of the embedder (not stored); no `metas` or `chunk`. `"edges"`: replaces the edges of existing
+	 * documents and nothing else (`keys` and `edges` only): no text is indexed and no vector is made. Deletes stay
+	 * unscoped.
 	 */
 	scope?: UpsertScope;
 }
 
 /** `upsert({ scope })`: the side of the documents an upsert replaces. */
-export type UpsertScope = "both" | "dense" | "lexical";
+export type UpsertScope = "both" | "dense" | "lexical" | "edges";
 
 /** `upsert({ embed })`: the texts to embed, in order -> their vectors (`n * dim` flat or one row per text). */
 export type Embedder = (texts: string[]) => Promise<Float32Array | number[] | (Float32Array | number[])[]> | Float32Array | number[] | (Float32Array | number[])[];
@@ -337,6 +347,7 @@ interface Batch {
 	payloads: Uint8Array[] | null;
 	texts: (string | null)[] | null;
 	metas: (string | null)[] | null;
+	edges: (readonly Edge[])[] | null;
 }
 
 const utf8Len = (s: string): number => new TextEncoder().encode(s).byteLength;
@@ -352,6 +363,36 @@ export function checkStrings(name: "texts" | "metas", a: readonly unknown[] | nu
 		const x = a[i];
 		if (x !== null && x !== undefined && typeof x !== "string") throw new ThreadError(`${name}[${i}] is ${Array.isArray(x) ? "an array" : typeof x}, not a string or null${name === "metas" ? " (JSON.stringify it)" : ""}`, 400);
 	}
+}
+
+/** The edges of a batch, checked here so that a bad one is a 400 and not a failed commit. */
+function checkEdges(edges: UpsertInput["edges"], keys: readonly string[] | null, n: number): (readonly Edge[])[] | null {
+	if (edges === undefined) return null;
+	if (!keys) throw new ThreadError("edges need keys: an edge starts at the key of its document", 400);
+	if (edges.length !== n) throw new ThreadError(`${edges.length} lists of edges for ${n} documents`, 400);
+	let total = 0;
+	// A UTF-16 unit is at most 3 bytes: most strings need no encoder.
+	const check = (s: unknown, max: number, what: string, empty = false): string => {
+		if (typeof s !== "string" || (!empty && !s)) throw new ThreadError(`${what} is not a ${empty ? "" : "non-empty "}string`, 400);
+		if (s.length * 3 > max && utf8Len(s) > max) throw new ThreadError(`${what} is longer than ${max} bytes`, 400);
+		return s;
+	};
+	return Array.from(edges, (list, i) => {
+		if (!list) return [];
+		if (list.length > MAX_EDGES) throw new ThreadError(`edges[${i}]: ${list.length} edges, at most ${MAX_EDGES} for a document`, 400);
+		if ((total += list.length) > MAX_UPSERT_EDGES) throw new ThreadError(`at most ${MAX_UPSERT_EDGES} edges per upsert`, 400);
+		const seen = new Set<string>();
+		return Array.from(list, (e, j) => {
+			const at = `edges[${i}][${j}]`;
+			const type = check(e?.type, MAX_EDGE_TYPE_BYTES, `${at}.type`);
+			const target = check(e.target, MAX_KEY_BYTES, `${at}.target`);
+			const meta = check(e.meta ?? "", MAX_EDGE_META_BYTES, `${at}.meta`, true);
+			const id = `${type.length}:${type}${target}`;
+			if (seen.has(id)) throw new ThreadError(`${at}: the document has the edge ${JSON.stringify(type)} to ${JSON.stringify(target)} twice`, 400);
+			seen.add(id);
+			return { type, target, meta };
+		});
+	});
 }
 
 function prepareBatch(input: UpsertInput, dim: number, lex: ResolvedLexConfig | null, schema: AttrSchema | null): Batch {
@@ -381,12 +422,13 @@ function prepareBatch(input: UpsertInput, dim: number, lex: ResolvedLexConfig | 
 	checkStrings("texts", texts);
 	checkStrings("metas", metas);
 	if ((texts || metas) && !lex) throw new ThreadError("texts/metas need a lexical configuration (index.configureLexical)", 400);
+	const edges = checkEdges(input.edges, keys, n);
 	if (input.attrs && input.attrs.length !== n) throw new ThreadError(`${input.attrs.length} attrs for ${n} ids`, 400);
 	const attrs = input.attrs ? Uint32Array.from({ length: n }, (_, i) => packAttrs(schema, input.attrs![i])) : null;
 	if (input.vectors === undefined) {
 		if (!texts && !metas && !keys) throw new ThreadError("an upsert needs vectors, texts, metas or keys", 400);
 		if (input.payloads) throw new ThreadError("payloads belong to vectors", 400);
-		return { ids, givenIds, keys, vectors: null, vecAt: null, attrs, payloads: null, texts, metas };
+		return { ids, givenIds, keys, vectors: null, vecAt: null, attrs, payloads: null, texts, metas, edges };
 	}
 	if (dim === 0) throw new ThreadError("this generation has no dense index: upsert texts/metas only", 400);
 	const v = input.vectors;
@@ -409,7 +451,7 @@ function prepareBatch(input: UpsertInput, dim: number, lex: ResolvedLexConfig | 
 			if (payloads) for (let i = 0; i < n; i++) if (rows[i] == null && payloads[i] != null && (typeof payloads[i] === "string" ? payloads[i].length : (payloads[i] as Uint8Array).byteLength)) throw new ThreadError(`payloads[${i}] belongs to no vector (vector ${i} is null)`, 400);
 			if (!at.length) {
 				if (payloads && payloads.length !== n) throw new ThreadError(`${payloads.length} payloads for ${n} documents`, 400);
-				return { ids, givenIds, keys, vectors: null, vecAt: null, attrs, payloads: null, texts, metas };
+				return { ids, givenIds, keys, vectors: null, vecAt: null, attrs, payloads: null, texts, metas, edges };
 			}
 			vecAt = Uint32Array.from(at);
 		}
@@ -431,7 +473,7 @@ function prepareBatch(input: UpsertInput, dim: number, lex: ResolvedLexConfig | 
 	const enc = new TextEncoder();
 	if (input.payloads && input.payloads.length !== n) throw new ThreadError(`${input.payloads.length} payloads for ${n} ${vecAt ? "documents" : "vectors"}`, 400);
 	const payloads = input.payloads ? (vecAt ? Array.from(vecAt, (i) => input.payloads![i]) : input.payloads).map((p) => (typeof p === "string" ? enc.encode(p) : p)) : null;
-	return { ids, givenIds, keys, vectors, vecAt, attrs, payloads, texts, metas };
+	return { ids, givenIds, keys, vectors, vecAt, attrs, payloads, texts, metas, edges };
 }
 
 /**
@@ -470,15 +512,19 @@ interface EncodedSegment {
 }
 
 /** Tokenizes and writes one lexical/docs/keys segment for the batch under the generation's `lex` configuration. */
-async function encodeSegment(ctx: WriterContext, seq: number, lex: ResolvedLexConfig, b: Batch): Promise<EncodedSegment> {
+async function encodeSegment(ctx: WriterContext, seq: number, lex: ResolvedLexConfig, b: Batch, edgesOnly = false): Promise<EncodedSegment> {
 	const { w, store, gen } = ctx;
+	const linked = b.edges?.reduce((n, l) => n + (l.length ? 1 : 0), 0) ?? 0;
 	// `{}` is the default tokenizer; a null tokenizer would mean a docs-only segment without a lexical index.
-	const job = new w.SegmentJob(JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, b.keys !== null, lex.bucketKeys);
+	const job = edgesOnly ? w.SegmentJob.edges_only() : new w.SegmentJob(JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, b.keys !== null, lex.bucketKeys);
 	let bytes: Uint8Array;
 	let finished = false;
 	const epoch = ctx.thread.epoch;
 	try {
-		for (let i = 0; i < b.ids.length; i++) job.add(b.ids[i], b.texts?.[i] ?? undefined, b.metas?.[i] ?? undefined, b.attrs?.[i] ?? 0, b.keys?.[i]);
+		if (!edgesOnly) for (let i = 0; i < b.ids.length; i++) job.add(b.ids[i], b.texts?.[i] ?? undefined, b.metas?.[i] ?? undefined, b.attrs?.[i] ?? 0, b.keys?.[i]);
+		b.edges?.forEach((l, i) => {
+			if (l.length) job.add_edges(b.ids[i], b.keys![i], l.map((e) => e.type), l.map((e) => e.target), l.map((e) => e.meta ?? ""));
+		});
 		finished = true;
 		bytes = job.finish();
 	} finally {
@@ -486,7 +532,8 @@ async function encodeSegment(ctx: WriterContext, seq: number, lex: ResolvedLexCo
 	}
 	const tokens = 0; // reported from the job before finish would need a second pass; the meta carries the count
 	const key = await putUnique(store, keys.segment(gen, seq), bytes);
-	return { key, bytes: bytes.byteLength, tokens, ref: { seq, key, count: b.ids.length, bytes: bytes.byteLength, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(b.keys ? { keys: true } : {}) } };
+	if (edgesOnly) return { key, bytes: bytes.byteLength, tokens, ref: { seq, key, count: linked, bytes: bytes.byteLength, lex: false, docs: false, text: false, edges: true } };
+	return { key, bytes: bytes.byteLength, tokens, ref: { seq, key, count: b.ids.length, bytes: bytes.byteLength, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(b.keys ? { keys: true } : {}), ...(linked ? { edges: true } : {}) } };
 }
 
 interface EncodedDelta {
@@ -590,6 +637,7 @@ async function expandInput(input: UpsertInput, defaultEmbed: WriterContext["embe
 	}
 	let chunked: Chunked | null = null;
 	if (out.chunk !== undefined && out.chunk !== false) {
+		if (out.edges) throw new ThreadError("edges belong to a document with a key, and chunk splits it into others: write them on a document of their own", 400);
 		let opts: { words: number; overlap: number };
 		try {
 			opts = resolveChunkOptions(out.chunk);
@@ -652,8 +700,15 @@ async function staleChunkIds(ctx: WriterContext, manifest: Manifest, chunked: Ch
 
 /** Checks the fields a scoped upsert may carry (see `UpsertInput.scope`). */
 function checkScope(input: UpsertInput, scope: UpsertScope): void {
-	if (scope !== "both" && scope !== "dense" && scope !== "lexical") throw new ThreadError(`scope must be "both", "dense" or "lexical"`, 400);
+	if (scope !== "both" && scope !== "dense" && scope !== "lexical" && scope !== "edges") throw new ThreadError(`scope must be "both", "dense", "lexical" or "edges"`, 400);
 	if (scope === "both") return;
+	if (scope === "edges") {
+		for (const f of ["ids", "vectors", "payloads", "texts", "metas", "attrs", "embed"] as const) if (input[f]) throw new ThreadError(`scope "edges" changes only the edges: no ${f}`, 400);
+		if (input.chunk) throw new ThreadError(`scope "edges" changes only the edges: no chunk`, 400);
+		if (!input.keys || !input.edges) throw new ThreadError(`scope "edges" needs keys and edges`, 400);
+		return;
+	}
+	if (input.edges) throw new ThreadError(`scope ${JSON.stringify(scope)} leaves the edges alone: no edges`, 400);
 	if (input.chunk !== undefined && input.chunk !== false) throw new ThreadError(`chunk needs scope "both" (stale chunks are hidden on both sides)`, 400);
 	if (scope === "lexical") {
 		if (input.vectors !== undefined || input.payloads || input.embed) throw new ThreadError(`scope "lexical" leaves the vectors alone: no vectors, payloads or embed`, 400);
@@ -672,7 +727,7 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 	const scope: UpsertScope = inputIn.scope ?? "both";
 	checkScope(inputIn, scope);
 	return ctx.thread.withRecovery("upsert", async () => {
-		const expanded = await expandInput(inputIn, ctx.embedder ?? null, scope !== "lexical" && (await headHasDense(ctx)));
+		const expanded = await expandInput(inputIn, ctx.embedder ?? null, (scope === "both" || scope === "dense") && (await headHasDense(ctx)));
 		const chunked = expanded.chunked;
 		let input = expanded.input;
 		if (scope === "dense") {
@@ -689,7 +744,9 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 			const config = JSON.stringify(manifest.lex);
 			if (segmentConfig !== config) st.seg = null;
 			segmentConfig = config;
-			const wantSeg = scope !== "dense" && lex !== null && (batch.texts !== null || batch.metas !== null || batch.keys !== null);
+			const edgesOnly = scope === "edges";
+			const linked = batch.edges?.some((l) => l.length) ?? false;
+			const wantSeg = edgesOnly ? linked : scope !== "dense" && lex !== null && (batch.texts !== null || batch.metas !== null || batch.keys !== null);
 			if (scope === "lexical" && !lex) throw new ThreadError(`scope "lexical" needs a lexical configuration`, 400);
 			const next = inherit(manifest);
 			const newRev = rev + 1;
@@ -707,11 +764,11 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 			let nextId = baseNext;
 			if (!batch.givenIds) {
 				if (st.idsRev !== rev) {
-					if (scope === "dense") {
-						// No segment is written, so a key must already name a document.
+					if (scope === "dense" || edgesOnly) {
+						// No key is written, so each must already name a document.
 						const found = await ctx.resolveKeys(manifest, batch.keys!);
 						const missing = batch.keys!.filter((k) => !found.has(k));
-						if (missing.length) throw new ThreadError(`scope "dense" attaches vectors to existing documents: unknown keys ${missing.slice(0, 5).map((k) => JSON.stringify(k)).join(", ")}${missing.length > 5 ? ", ..." : ""}`, 404);
+						if (missing.length) throw new ThreadError(`scope "${scope}" ${edgesOnly ? "changes the edges of" : "attaches vectors to"} existing documents: unknown keys ${missing.slice(0, 5).map((k) => JSON.stringify(k)).join(", ")}${missing.length > 5 ? ", ..." : ""}`, 404);
 						batch.ids = Uint32Array.from(batch.keys!, (k) => found.get(k)!);
 						st.allocated = 0;
 					} else {
@@ -751,7 +808,7 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 			const tb = tombIds.length ? tombBytes(w, tombIds) : null;
 			const [delta, seg, tombKey] = await Promise.all([
 				batch.vectors ? (st.delta && st.delta.filesKey === filesKey ? st.delta : encodeDelta(ctx, manifest, files, batch, st.seq)) : Promise.resolve(null),
-				wantSeg ? (st.seg ?? encodeSegment(ctx, st.seq, lex!, batch)) : Promise.resolve(null),
+				wantSeg ? (st.seg ?? encodeSegment(ctx, st.seq, lex!, batch, edgesOnly)) : Promise.resolve(null),
 				tb ? putUnique(store, keys.tombstones(gen, newRev), tb) : Promise.resolve(null),
 			]);
 			st.delta = delta;
@@ -762,10 +819,11 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 				next.tombstones!.push({ rev: newRev, key: tombKey, count: tb.byteLength / 4, ...(tombScope ? { scope: tombScope } : {}) });
 				if (tombScope && !(next.features ?? []).includes(FEATURE_SCOPED_TOMBSTONES)) next.features = [...(next.features ?? []), FEATURE_SCOPED_TOMBSTONES];
 			}
+			if ((linked || edgesOnly) && !(next.features ?? []).includes(FEATURE_EDGES)) next.features = [...(next.features ?? []), FEATURE_EDGES];
 			if (delta) next.deltas!.push({ seq: delta.seq, key: delta.key, count: delta.count, bytes: delta.bytes, addedRev: newRev, cells: delta.nCells });
-			if (seg) next.segments = [...(next.segments ?? []), { ...seg.ref, addedRev: newRev, ...(replace ? { replaces: true } : {}) }];
+			if (seg) next.segments = [...(next.segments ?? []), { ...seg.ref, addedRev: newRev, ...(replace && !edgesOnly ? { replaces: true } : {}) }];
 			next.nextSeq = Math.max(next.nextSeq ?? 1, st.seq + 1);
-			return { ...next, change: { op: "upsert", seq: st.seq, count: batch.ids.length, replace, ...(scope !== "both" ? { scope } : {}), dense: !!delta, lexical: !!seg, ...(batch.keys ? { keys: batch.keys.length, allocated: st.allocated } : {}), ...(chunked ? { chunk: { words: chunked.words, overlap: chunked.overlap, documents: chunked.parents.length, stale: st.stale.length } } : {}), writer: "thread-sdk" } };
+			return { ...next, change: { op: "upsert", seq: st.seq, count: batch.ids.length, replace, ...(scope !== "both" ? { scope } : {}), dense: !!delta, lexical: !!seg && !edgesOnly, ...(batch.edges ? { edges: batch.edges.reduce((n, l) => n + l.length, 0) } : {}), ...(batch.keys ? { keys: batch.keys.length, allocated: st.allocated } : {}), ...(chunked ? { chunk: { words: chunked.words, overlap: chunked.overlap, documents: chunked.parents.length, stale: st.stale.length } } : {}), writer: "thread-sdk" } };
 		});
 		const d = st.delta;
 		return {
@@ -865,7 +923,7 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 	let count = 0;
 	let bytes = 0;
 	let readBytes = 0;
-	let built: { forKeys: string; key: string; bytes: number; count: number; keys: boolean } | null = null;
+	let built: { forKeys: string; key: string; bytes: number; count: number; keys: boolean; edges: boolean } | null = null;
 	if (opts.maxInputBytes !== undefined && (!Number.isFinite(opts.maxInputBytes) || opts.maxInputBytes <= 0)) throw new ThreadError("maxInputBytes must be positive and finite", 400);
 	// The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
 	const hiddenOf = new Map<string, readonly string[]>();
@@ -895,8 +953,8 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 		const budget = (opts.maxInputBytes ?? Infinity) - sets.reduce((n, t) => n + t.count * 4, 0);
 		// A contiguous run, so unmerged newer copies keep their precedence.
 		const runs: Iterable<[number, number]> = opts.maxInputBytes === undefined ? [[0, all.length]] : boundedRuns(all, budget);
-		let allSets: { rev: number; ids: Uint32Array; scope?: "dense" | "lexical" }[] | null = null;
-		let chosen: { start: number; segs: SegmentRef[]; addedRev: number; forKeys: string; tombBufs: Uint8Array[] } | null = null;
+		let allSets: { rev: number; ids: Uint32Array; scope?: TombScope }[] | null = null;
+		let chosen: { start: number; segs: SegmentRef[]; addedRev: number; forKeys: string; tombBufs: Uint8Array[]; edgeBufs: Uint8Array[] } | null = null;
 		for (const [start, end] of runs) {
 			// Even a reused bounded merge must check the newer sets that readers will need.
 			allSets ??= await Promise.all(sets.map(async (t) => {
@@ -914,6 +972,7 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 			const tombSets = allSets.filter((t) => t.rev <= addedRev);
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
 			const tombBufs = segs.map((s) => (tomb ? tombForSegment(tomb, s.addedRev) : new Uint8Array(0)));
+			const edgeBufs = segs.map((s) => (tomb ? tombForEdges(tomb, s.addedRev) : new Uint8Array(0)));
 			// A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
 			// says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
 			// oldest segment has nothing before it. The answer can change with the head, so a retry asks again.
@@ -926,28 +985,28 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 				}
 				if (hidden.length && (await ctx.resolveKeys(manifest, hidden, start)).size) continue;
 			}
-			chosen = { start, segs, addedRev, forKeys, tombBufs };
+			chosen = { start, segs, addedRev, forKeys, tombBufs, edgeBufs };
 			break;
 		}
 		if (!chosen) return null;
-		const { start, segs, addedRev, forKeys, tombBufs } = chosen;
+		const { start, segs, addedRev, forKeys, tombBufs, edgeBufs } = chosen;
 		if (!built || built.forKeys !== forKeys) {
 			const parts = await readRun(segs);
 			held.clear();
-			const out = w.merge_segments(concatBytes(parts), Float64Array.from(parts, (p) => p.byteLength), concatBytes(tombBufs), Uint32Array.from(tombBufs, (t) => t.byteLength), JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, false, lex.bucketKeys);
-			const meta = JSON.parse(w.segment_meta(out)) as { lex?: { num_docs: number }; docs?: { n: number }; keys?: { n: number } };
+			const out = w.merge_segments(concatBytes(parts), Float64Array.from(parts, (p) => p.byteLength), concatBytes(tombBufs), Uint32Array.from(tombBufs, (t) => t.byteLength), JSON.stringify(lex.tokenizer ?? {}), lex.k1, lex.b, lex.lengths, lex.bucketTerms, lex.docs, lex.text, lex.bucketDocs, false, lex.bucketKeys, concatBytes(edgeBufs), Uint32Array.from(edgeBufs, (t) => t.byteLength));
+			const meta = JSON.parse(w.segment_meta(out)) as { lex?: { num_docs: number }; docs?: { n: number }; keys?: { n: number }; edges?: { sources: number } };
 			const k = await putUnique(store, keys.segmentBase(gen, rev + 1), out);
-			built = { forKeys, key: k, bytes: out.byteLength, count: meta.docs?.n ?? meta.lex?.num_docs ?? 0, keys: meta.keys !== undefined };
+			built = { forKeys, key: k, bytes: out.byteLength, count: Math.max(meta.docs?.n ?? meta.lex?.num_docs ?? 0, meta.edges?.sources ?? 0), keys: meta.keys !== undefined, edges: meta.edges !== undefined };
 		}
 		merged = segs.length;
 		key = built.key;
 		bytes = built.bytes;
 		count = built.count;
-		const ref: SegmentRef = { seq: 0, key: built.key, addedRev, count, bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(built.keys ? { keys: true } : {}), base: true };
+		const ref: SegmentRef = { seq: 0, key: built.key, addedRev, count, bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(built.keys ? { keys: true } : {}), ...(built.edges ? { edges: true } : {}), base: true };
 		const segments = [...all.slice(0, start), ref, ...all.slice(start + segs.length)];
 		// Sets that only the lexical side held (scoped "lexical", or any set of a generation without a dense index)
 		// go once no segment predates them; the dense compaction drops the others.
-		const lexOnly = (t: TombRef) => t.scope === "lexical" || (t.scope === undefined && !hasDense(manifest) && !(manifest.deltas ?? []).length && manifest.vectors === 0);
+		const lexOnly = (t: TombRef) => !hidesDense(t) || (t.scope === undefined && !hasDense(manifest) && !(manifest.deltas ?? []).length && manifest.vectors === 0);
 		const tombstones = sets.filter((t) => !(lexOnly(t) && !segments.some((x) => x.addedRev < t.rev)));
 		const droppedTombstoneSets = sets.length - tombstones.length;
 		return { ...inherit(manifest), segments, tombstones, change: { op: "compact-segments", merged, count, ...(droppedTombstoneSets ? { droppedTombstoneSets } : {}), writer: "thread-sdk" } };
@@ -971,6 +1030,11 @@ export interface MergedSegmentInput {
 	count: number;
 	/** Whether it has a `keys` section. */
 	keys: boolean;
+	/**
+	 * Whether it has an `edges` section (default false). The merge of a run with edges also takes the sets that hide
+	 * edges (`tombForEdges`; thread-core `segment::merge_sides`, the last two arguments of wasm `merge_segments`).
+	 */
+	edges?: boolean;
 	/**
 	 * The keys the merge left out because a set hides their newest copy (thread-core `segment::hidden_keys`, wasm
 	 * `merge_hidden_keys`). The commit is refused when one of them has an older live copy before the run, which would
@@ -1011,10 +1075,10 @@ export async function commitMergedSegment(ctx: WriterContext, input: MergedSegme
 		// it did not see must still be: both hold when addedRev is between the run's newest addedRev and readRev.
 		const addedRev = Math.max(input.readRev, ...segs.map((s) => s.addedRev));
 		merged = segs.length;
-		const ref: SegmentRef = { seq: 0, key: input.key, addedRev, count: input.count, bytes: input.bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(input.keys ? { keys: true } : {}), base: true };
+		const ref: SegmentRef = { seq: 0, key: input.key, addedRev, count: input.count, bytes: input.bytes, lex: true, docs: lex.docs, text: lex.docs && lex.text, ...(input.keys ? { keys: true } : {}), ...(input.edges ? { edges: true } : {}), base: true };
 		const segments = [...all.slice(0, start), ref, ...all.slice(start + segs.length)];
 		const sets = manifest.tombstones ?? [];
-		const lexOnly = (t: TombRef) => t.scope === "lexical" || (t.scope === undefined && !hasDense(manifest) && !(manifest.deltas ?? []).length && manifest.vectors === 0);
+		const lexOnly = (t: TombRef) => !hidesDense(t) || (t.scope === undefined && !hasDense(manifest) && !(manifest.deltas ?? []).length && manifest.vectors === 0);
 		const tombstones = sets.filter((t) => !(lexOnly(t) && !segments.some((x) => x.addedRev < t.rev)));
 		const droppedTombstoneSets = sets.length - tombstones.length;
 		return { ...inherit(manifest), segments, tombstones, change: { op: "commit-merged-segment", merged, count: input.count, ...(droppedTombstoneSets ? { droppedTombstoneSets } : {}), writer: "thread-sdk" } };

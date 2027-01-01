@@ -58,6 +58,9 @@ calls instead: they work on any executor.
 | `index.get(keys, with_text)` | Records by key | `get` |
 | `index.resolve_keys(keys)` | The id of each key | `resolveKeys` |
 | `index.list_keys(opts)` | Keys in key order, by prefix, paged | `listKeys` |
+| `index.neighbors(keys, opts)` | The edges out of or into each key, paged ([Edges](edges.md)) | `neighbors` |
+| `index.edge_counts(keys, exact)` | The number of edges of each key by type | `edgeCounts` |
+| `index.traverse(keys, opts)`, `index.traverse_with(others, keys, opts)` | The nodes within some steps of the keys, over one index or several | `traverse` |
 | `index.vectors_since(rev)` | The ids that got a vector after revision `rev`, from the delta segments | |
 | `index.compile_filter(expr)` | A filter expression (JSON) to the words a query takes | `compileFilter` |
 | `index.tokenize(text)` | The tokens of a text under the index's tokenizer | `tokenize` |
@@ -171,7 +174,7 @@ block_on(w.upsert(UpsertInput {
 | `create_lexical_generation` | A keyword-only generation (rev 0) |
 | `create_generation` | A dense generation: format 2 (4-bit scan tier), one empty cell or one per given mean, a lexical configuration (default `{}`), an attribute schema, the compaction policy of a profile |
 | `derive_generation` | A dense generation from the current keyword-only one, with its documents (see below) |
-| `Writer::upsert` | Documents by id or by key: vectors (a `None` row for a document without one), texts, metas, attribute words, payloads; `replace`, `scope` (`Both`, `Dense`, `Lexical`), `chunk` with an `embed` callback |
+| `Writer::upsert` | Documents by id or by key: vectors (a `None` row for a document without one), texts, metas, attribute words, payloads, edges; `replace`, `scope` (`Both`, `Dense`, `Lexical`, `Edges`), `chunk` with an `embed` callback |
 | `Writer::delete_keys`, `delete_ids` | One tombstone set |
 | `Writer::compact_segments` | Merges the segments into one base segment, or with `max_input_bytes` the first run that fits |
 | `Writer::compact` | One bounded dense compaction (see below) |

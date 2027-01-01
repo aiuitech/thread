@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use thread_core::container;
 use thread_core::docs::DocEntry;
+use thread_core::edges::Edges;
 use thread_core::filter::AttrFilter;
 use thread_core::lex::{QueryTerm, Stats, TermInfo, POSTINGS_HEADER_LEN, TERMS_HEADER_LEN};
 use thread_core::segment::Segment;
-use thread_core::source::{Plan, Prefetched, Range, SourceError};
+use thread_core::source::{Plan, Prefetched, Range, SourceError, SubSource};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
 
@@ -36,6 +37,8 @@ pub const PLAN_GAP: u64 = 4096;
 pub const MAX_LIST_KEYS: usize = 10_000;
 /// Fetch rounds per call before a segment call gives up.
 const MAX_ROUNDS: usize = 8;
+/// About how many reads one round over the edges of a segment makes ([`coalesce_to`]).
+const EDGE_ROUND_READS: usize = 64;
 /// Bytes beyond the resident parts a segment keeps before it evicts them.
 pub const DEFAULT_TRANSIENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Reads a lexical-only search fills its segments with on a store miss (the TypeScript `fillBytes`).
@@ -50,7 +53,7 @@ pub struct LexIo {
 }
 
 impl LexIo {
-    fn add(&mut self, o: LexIo) {
+    pub(crate) fn add(&mut self, o: LexIo) {
         self.rounds += o.rounds;
         self.ranges += o.ranges;
         self.bytes += o.bytes;
@@ -71,6 +74,25 @@ fn coalesce(ranges: &[Range], max_gap: u64) -> Vec<Range> {
             }
         }
         out.push(r);
+    }
+    out
+}
+
+/// [`coalesce`] with a wider gap while there are more than `max` ranges: a round of hundreds of small reads waits for
+/// the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KiB). The
+/// TypeScript reader has the same rule.
+fn coalesce_to(ranges: &[Range], max: usize) -> Vec<Range> {
+    let total = |rs: &[Range]| rs.iter().map(|r| r.len).sum::<u64>();
+    let mut out = coalesce(ranges, PLAN_GAP);
+    let most = (2 * total(&out)).max(512 * 1024);
+    let mut gap = PLAN_GAP * 2;
+    while out.len() > max {
+        let wider = coalesce(&out, gap);
+        if total(&wider) > most {
+            break;
+        }
+        out = wider;
+        gap *= 2;
     }
     out
 }
@@ -139,6 +161,7 @@ struct Held {
     transient_bytes: u64,
     docs_ready: bool,
     keys_ready: bool,
+    edges_ready: bool,
 }
 
 /// A document's entry in a `docs` section.
@@ -161,9 +184,12 @@ pub(crate) struct LexSegment {
     held: Mutex<Held>,
     sections: HashMap<String, Range>,
     meta_docs: Option<(u64, Option<u64>)>,
+    /// The bytes of the head of `edges` (header, types and directory).
+    edges_head: Option<u64>,
     pub has_lex: bool,
     pub has_docs: bool,
     pub has_keys: bool,
+    pub has_edges: bool,
     pub num_docs: u64,
     pub total_len: u64,
 }
@@ -192,6 +218,7 @@ impl LexSegment {
             transient_bytes: 0,
             docs_ready: false,
             keys_ready: false,
+            edges_ready: false,
         };
         let mut s = LexSegment {
             store,
@@ -201,9 +228,11 @@ impl LexSegment {
             held: Mutex::new(held),
             sections: HashMap::new(),
             meta_docs: None,
+            edges_head: None,
             has_lex: false,
             has_docs: false,
             has_keys: false,
+            has_edges: false,
             num_docs: 0,
             total_len: 0,
         };
@@ -225,6 +254,8 @@ impl LexSegment {
         s.has_lex = seg.has_lex();
         s.has_docs = seg.has_docs();
         s.has_keys = seg.has_keys();
+        s.has_edges = seg.has_edges();
+        s.edges_head = edges_head(seg.meta());
         for (name, range) in seg.container().sections() {
             s.sections.insert(name.clone(), *range);
         }
@@ -263,6 +294,7 @@ impl LexSegment {
             let mut h = s.held.lock().unwrap();
             h.docs_ready = !s.has_docs;
             h.keys_ready = !s.has_keys;
+            h.edges_ready = !s.has_edges;
             // Keep the headers and directories; the rest of a prefetched body is transient.
             let mut transient = Vec::new();
             let mut bytes = 0;
@@ -361,6 +393,43 @@ impl LexSegment {
         Ok(())
     }
 
+    /// Reads the head of `edges` (header, types and directory), once.
+    async fn ensure_edges(&self, io: &mut LexIo) -> Result<()> {
+        if self.held.lock().unwrap().edges_ready {
+            return Ok(());
+        }
+        let sec = self.sections[container::SEC_EDGES];
+        let len = sec.len.min(self.edges_head.unwrap_or(OPEN_PREFETCH_BYTES));
+        self.fetch(&[Range::new(sec.offset, len)], io, Residency::Resident)
+            .await?;
+        self.run(io, true, false, |h| {
+            Self::segment(h)
+                .edges(&h.source)
+                .expect("has_edges")?
+                .kinds()?;
+            Ok(())
+        })
+        .await?;
+        self.held.lock().unwrap().edges_ready = true;
+        Ok(())
+    }
+
+    /// Reads the edges of a segment that has some: `f` is called again with each round of bytes that it asked for.
+    /// `keep`: hold the bytes over the budget too, for a next question about the same nodes.
+    pub(crate) async fn edges<T>(
+        &self,
+        io: &mut LexIo,
+        keep: bool,
+        f: impl for<'a> Fn(&Edges<SubSource<'a, Prefetched>>) -> std::result::Result<T, SourceError>,
+    ) -> Result<T> {
+        self.ensure_edges(io).await?;
+        self.run_within(io, false, keep, Some(EDGE_ROUND_READS), |h| {
+            let e = Self::segment(h).edges(&h.source).expect("has_edges")?;
+            Ok(f(&e)?)
+        })
+        .await
+    }
+
     /// Fetches the parts of `ranges` not held yet (coalesced, clipped to the object) and feeds them.
     async fn fetch(&self, ranges: &[Range], io: &mut LexIo, residency: Residency) -> Result<()> {
         let wanted: Vec<Range> = coalesce(ranges, PLAN_GAP)
@@ -452,6 +521,18 @@ impl LexSegment {
         skip_trim: bool,
         f: impl Fn(&Held) -> Step<T>,
     ) -> Result<T> {
+        self.run_within(io, resident, skip_trim, None, f).await
+    }
+
+    /// [`Self::run`] that makes about `max_ranges` reads in a round ([`coalesce_to`]).
+    async fn run_within<T>(
+        &self,
+        io: &mut LexIo,
+        resident: bool,
+        skip_trim: bool,
+        max_ranges: Option<usize>,
+        f: impl Fn(&Held) -> Step<T>,
+    ) -> Result<T> {
         let mut round = 0;
         loop {
             let step = {
@@ -478,6 +559,10 @@ impl LexSegment {
                         Residency::Resident
                     } else {
                         Residency::Transient
+                    };
+                    let ranges = match max_ranges {
+                        Some(max) => coalesce_to(&ranges, max),
+                        None => ranges,
                     };
                     self.fetch(&ranges, io, res).await?;
                 }
@@ -670,6 +755,12 @@ fn meta_docs(meta: &str) -> Option<(u64, Option<u64>)> {
     ))
 }
 
+/// `head_nbytes` of `meta.edges`.
+fn edges_head(meta: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(meta).ok()?;
+    v.get("edges")?.get("head_nbytes")?.as_u64()
+}
+
 /// One BM25 hit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LexHit {
@@ -766,6 +857,17 @@ impl LexIndex {
             tomb,
             tokenizer: Mutex::new(tokenizer),
         })
+    }
+
+    /// The segments with edges, each with the documents whose edges are hidden in it.
+    pub(crate) fn edge_segments(&self) -> Vec<(Arc<LexSegment>, Option<Arc<Tombstones>>)> {
+        (self.segments.iter())
+            .filter(|(_, seg)| seg.has_edges)
+            .map(|(r, seg)| {
+                let hidden = self.tomb.as_ref().and_then(|t| t.for_edges(r.added_rev));
+                (seg.clone(), hidden)
+            })
+            .collect()
     }
 
     /// The tokens of `text` under the index's tokenizer.

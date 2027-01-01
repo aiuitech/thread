@@ -16,6 +16,7 @@ from . import _native
 from .attrs import AttrFilterExpr, AttrSchema, compile_filter, pack_attrs, unpack_attrs, validate_schema
 from .cold import ColdRouting
 from .chunk import ChunkOptions
+from .edges import EdgeCounts, NeighborPage, TraverseResult, edge_counts, neighbors, traverse
 from .embed import Rows, normalize_rows, resolve_embedder
 from .lex import MAX_LIST_KEYS, DocRecord, KeyPage, LexIndex, LexIo, LexSearchResult, LexSegment
 from .query import Base, QueryContext, QueryResult, RevState, execute_query
@@ -1164,6 +1165,62 @@ class ThreadIndex:
         self._emit(page.trace)
         return page
 
+    # ---- edges ----
+
+    def _edge_read(self, op: str, run: Callable[[LexIndex, LexIo, BlobTrace], Any], empty: Callable[[], Any],
+                   counts: Callable[[Any], dict[str, int]]) -> tuple[Any, dict[str, Any]]:
+        self._check_open()
+        t0 = time.perf_counter()
+        at = time.time()
+        bt, lio = BlobTrace(), LexIo()
+        r = run(self._lex_index(), lio, bt) if self.lex_config is not None else empty()
+        trace = envelope(op, t0, at, attrs={"gen": self._rev.gen, "rev": self._rev.rev},
+                         spans=[{"name": "edges", "start": 0, "ms": round((time.perf_counter() - t0) * 1000, 3),
+                                 "io": io_of(bt)}],
+                         counters={**counts(r), "rounds": lio.rounds, "ranges": lio.ranges})
+        self._emit(trace)
+        return r, trace
+
+    def neighbors(self, keys: Iterable[str], *, direction: Literal["out", "in"] = "out",
+                  types: Sequence[str] | None = None, limit: int = 100,
+                  after: tuple[str, str] | None = None) -> dict[str, NeighborPage]:
+        """The edges of each key (`upsert(edges=...)`): those that start at it, or with `direction="in"` those that
+        point to it, by type and then by key. Paged: with one key, continue with `after=page.next` while `page.more`.
+        A key needs no document: the edges that point to any string are found by it."""
+        return self._edge_read("neighbors", lambda lex, io, t: neighbors(lex, keys, direction, types, limit, after, io, t),
+                               lambda: {k: NeighborPage([]) for k in keys},
+                               lambda r: {"keys": len(r), "edges": sum(len(p.edges) for p in r.values())})[0]
+
+    def edge_counts(self, keys: Iterable[str], *, exact: bool = False) -> dict[str, EdgeCounts]:
+        """How many edges each key has, by type and direction: one small read a key, also for a node with a million
+        edges. Without `exact`, the edges that point to a node can still count those of documents that were replaced or
+        deleted since the last compaction (`.exact` says so)."""
+        return self._edge_read("edgeCounts", lambda lex, io, t: edge_counts(lex, keys, exact, io, t),
+                               lambda: {k: EdgeCounts() for k in keys}, lambda r: {"keys": len(r)})[0]
+
+    def traverse(self, keys: Iterable[str], *, direction: Literal["out", "in", "both"] = "out",
+                 types: Sequence[str] | None = None, steps: int = 1, limit: int = 100, max_frontier: int = 1000,
+                 max_degree: int = 1000, others: Sequence[ThreadIndex] = ()) -> TraverseResult:
+        """Follows edges from the keys, step by step: the nodes that each step reaches for the first time, those that
+        most edges lead to first. `limit`: most nodes returned for each step; `max_frontier`: most nodes that a step
+        starts from; a node with more than `max_degree` edges is returned but not followed. `others`: other open
+        indexes to walk together with this one; a key names the same node in each, and the result is that of one
+        index with the edges of all."""
+        more = [ix for i, ix in enumerate(others) if ix is not self and ix not in others[:i]]
+        for ix in more:
+            ix._check_open()
+        rest = [ix._lex_index() for ix in more if ix.lex_config is not None]
+
+        def walk(lex: LexIndex | None, io: LexIo, t: BlobTrace) -> TraverseResult:
+            return traverse([lex, *rest] if lex else rest, keys, direction, types, steps, limit, max_frontier, max_degree,
+                            io, t)
+
+        r, trace = self._edge_read(
+            "traverse", walk, lambda: walk(None, LexIo(), BlobTrace()), lambda r: {"nodes": len(r.nodes), "stopped": len(r.stopped), "steps": len(r.steps),
+                                       "edges": sum(s["edges"] for s in r.steps)})
+        r.trace = trace
+        return r
+
     def delete_keys(self, keys_: Iterable[str]) -> DeleteResult:
         """Deletes documents by key (their vectors, texts, docs entries and keys): one tombstone set in a new manifest
         revision (none when no key has a live document)."""
@@ -1372,7 +1429,8 @@ class ThreadIndex:
         replace: bool = True,
         chunk: ChunkOptions | Mapping[str, Any] | bool | None = None,
         embed: Callable[[list[str]], Any] | Literal[False] | None = None,
-        scope: Literal["both", "dense", "lexical"] = "both",
+        scope: Literal["both", "dense", "lexical", "edges"] = "both",
+        edges: Sequence[Any] | None = None,
     ) -> UpsertResult:
         """Adds or replaces documents: one delta segment (vectors: `n * dim` floats flat, one row per id, or an
         `(n, dim)` numpy array; any norm; in the one-row-per-id form a row may be None: that document is written
@@ -1400,11 +1458,16 @@ class ThreadIndex:
         `vectors`, `payloads`, `embed` or `chunk`); absent `attrs` keep each document's live word, and in a dense
         generation a different word is refused. "dense": writes the delta and a tombstone set that hides only older
         dense copies; docs, texts and keys stay; keys must already exist; `texts` are only the embedder's input; no
-        `metas` or `chunk`. Deletes stay unscoped."""
+        `metas` or `chunk`. `"edges"`: replaces the edges of existing documents and nothing else (`keys` and `edges`
+        only). Deletes stay unscoped.
+
+        `edges`: per document, its edges (`Edge(type, target, meta)`, a tuple or a dict): typed links to other documents
+        or to any other string. They replace all the edges that the document had; None or `[]` = none. Needs `keys`, and
+        not with `chunk`. Read them with `neighbors`, `edge_counts` and `traverse` (docs/edges.md)."""
         t0 = time.perf_counter()
         at = time.time()
         r = upsert(self._writer(), ids, vectors, attrs=attrs, payloads=payloads, texts=texts, metas=metas,
-                   keys_=keys, replace=replace, chunk=chunk, embed=embed, scope=scope)
+                   keys_=keys, replace=replace, chunk=chunk, embed=embed, scope=scope, edges=edges)
         t_use = time.perf_counter()
         self.use_revision(r.gen, r.rev)
         r.trace = self._write_envelope("upsert", r, t0, at, t_use)

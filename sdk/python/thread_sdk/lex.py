@@ -51,6 +51,21 @@ def coalesce(ranges: Iterable[tuple[int, int]], max_gap: int = PLAN_GAP) -> list
     return [(o, n) for o, n in out]
 
 
+def coalesce_to(ranges: Iterable[tuple[int, int]], most_ranges: int) -> list[tuple[int, int]]:
+    """`coalesce` with a wider gap while there are more than `most_ranges`: a round of hundreds of small reads waits
+    for the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KiB)."""
+    out = coalesce(ranges)
+    most = max(2 * sum(n for _, n in out), 512 * 1024)
+    gap = PLAN_GAP * 2
+    while len(out) > most_ranges:
+        wider = coalesce(out, gap)
+        if sum(n for _, n in wider) > most:
+            break
+        out = wider
+        gap *= 2
+    return out
+
+
 @dataclass
 class LexIo:
     """What a lexical call cost (fetch rounds, ranges and bytes over every segment)."""
@@ -86,6 +101,9 @@ class LexSegment:
         self.has_lex = False
         self.has_docs = False
         self.has_keys = False
+        self.has_edges = False
+        #: The head of `edges` (header, types and directory): read before the first edge, then None.
+        self._edges_range: tuple[int, int] | None = None
         #: The tokenizer config recorded in the segment's `meta` (JSON) or None.
         self.tokenizer: str | None = None
         self.transient_budget = transient_budget
@@ -112,6 +130,11 @@ class LexSegment:
         seg.has_lex = o["has_lex"]
         seg.has_docs = o["has_docs"]
         seg.has_keys = o["has_keys"]
+        seg.has_edges = o["has_edges"]
+        if seg.has_edges:
+            off, n = next((off, n) for name, off, n in o["sections"] if name == "edges")
+            head = (json.loads(o["meta"]).get("edges") or {}).get("head_nbytes") or 65_536
+            seg._edges_range = (off, min(n, head))
         seg.tokenizer = o["tokenizer"]
         seg._fetch(seg.run(seg.reader.plan_headers, io, trace, True), io, trace, True)
         seg.info = seg.run(seg.reader.info, io, trace, True)
@@ -151,8 +174,18 @@ class LexSegment:
                 self._transient_bytes += sum(n for _, n in missing)
         io.add(1, len(missing), sum(len(b) for b in parts))
 
-    def run(self, fn: Callable[[], T], io: LexIo, trace: BlobTrace | None = None, resident: bool = False) -> T:
-        """Calls `fn` until it stops raising `MissingRanges`, fetching what it asks for."""
+    def ensure_edges(self, io: LexIo, trace: BlobTrace | None = None) -> None:
+        """Reads the head of the `edges` section, once."""
+        r = self._edges_range
+        if r is not None:
+            self._fetch([r], io, trace, True)
+            self.run(self.reader.edges_info, io, trace, True)
+            self._edges_range = None
+
+    def run(self, fn: Callable[[], T], io: LexIo, trace: BlobTrace | None = None, resident: bool = False,
+            most_ranges: int | None = None, keep: bool = False) -> T:
+        """Calls `fn` until it stops raising `MissingRanges`, fetching what it asks for (in about `most_ranges` reads
+        a round, `coalesce_to`). `keep`: hold the bytes over the budget too, until the next `trim`."""
         round = 0
         while True:
             try:
@@ -160,13 +193,14 @@ class LexSegment:
             except MissingRanges as e:
                 if round >= self.max_rounds:
                     raise ThreadError(f"{self.key}: still missing {len(e.ranges)} range(s) after {self.max_rounds} rounds") from e
-                self._fetch(e.ranges, io, trace, resident)
+                self._fetch(coalesce_to(e.ranges, most_ranges) if most_ranges else e.ranges, io, trace, resident)
                 round += 1
                 continue
-            self._trim()
+            if not keep:
+                self.trim()
             return v
 
-    def _trim(self) -> None:
+    def trim(self) -> None:
         """Evicts the transient bytes once they exceed the budget (the resident parts stay). A coalesced transient
         fetch may have overlapped a resident range; the next call simply re-fetches that sliver."""
         with self._lock:

@@ -60,6 +60,7 @@ __all__ = [
     "tomb_for_segment",
     "tomb_hides",
     "NO_TOMBSTONES",
+    "FEATURE_EDGES",
     "FEATURE_SCOPED_TOMBSTONES",
     "KNOWN_FEATURES",
     "dumps",
@@ -497,8 +498,10 @@ def check_manifest(m: Any, gen: str, rev: int) -> dict[str, Any]:
 
 #: `manifest.features` entry of a revision with scoped tombstone sets (`TombRef.scope`).
 FEATURE_SCOPED_TOMBSTONES = "scoped-tombstones"
+#: The index has edges. An SDK that does not know them is refused: as a writer it would merge a segment without them.
+FEATURE_EDGES = "edges"
 #: The features this SDK reads; a manifest naming any other is refused (it could be misread).
-KNOWN_FEATURES: tuple[str, ...] = (FEATURE_SCOPED_TOMBSTONES,)
+KNOWN_FEATURES: tuple[str, ...] = (FEATURE_SCOPED_TOMBSTONES, FEATURE_EDGES)
 
 
 def parse_slabs_table(b: BytesLike, cells: int, key: str) -> list[list[int]]:
@@ -544,18 +547,27 @@ class TombState:
     total: int
     unions: dict[int, bytes] = field(default_factory=dict)
     delta_unions: dict[int, bytes] = field(default_factory=dict)
-    #: The side each set hides, aligned with `sets` (None = both; "dense" / "lexical": a scoped upsert's set).
+    #: The side each set hides, aligned with `sets` (None = every side; "dense" / "lexical" / "edges": a scoped
+    #: upsert's set).
     scopes: list[str | None] = field(default_factory=list)
     segment_unions: dict[int, bytes] = field(default_factory=dict)
+    edge_unions: dict[int, bytes] = field(default_factory=dict)
     _max_rev: dict[int, int] | None = None
+
+    def _view(self, *others: str) -> list[tuple[int, array]]:
+        return [s for s, sc in zip(self.sets, self.scopes or [None] * len(self.sets)) if sc not in others]
 
     def dense(self) -> list[tuple[int, array]]:
         """The dense view (slabs, deltas): sets without a scope or scoped "dense"."""
-        return [s for s, sc in zip(self.sets, self.scopes or [None] * len(self.sets)) if sc != "lexical"]
+        return self._view("lexical", "edges")
 
     def lexical(self) -> list[tuple[int, array]]:
         """The lexical view (segments: postings, docs, keys): sets without a scope or scoped "lexical"."""
-        return [s for s, sc in zip(self.sets, self.scopes or [None] * len(self.sets)) if sc != "dense"]
+        return self._view("dense", "edges")
+
+    def edges(self) -> list[tuple[int, array]]:
+        """The view of the edges: sets without a scope or scoped "edges"."""
+        return self._view("dense", "lexical")
 
     @property
     def max_rev(self) -> dict[int, int]:
@@ -571,7 +583,7 @@ class TombState:
 
 
 def build_tomb_state(sets: list[tuple[int, array]], scopes: list[str | None] | None = None) -> TombState:
-    """`scopes`: the side each set hides (`TombRef.scope`; None = both), aligned with `sets`."""
+    """`scopes`: the side each set hides (`TombRef.scope`; None = every side), aligned with `sets`."""
     sc: list[str | None] = list(scopes) if scopes is not None else [None] * len(sets)
     if len(sc) != len(sets):
         raise ThreadError(f"{len(sc)} scopes for {len(sets)} tombstone sets", 500)
@@ -606,6 +618,15 @@ def tomb_for_segment(t: TombState, added_rev: int) -> bytes:
     if u is None:
         u = id_union(ids for rev, ids in t.lexical() if rev > added_rev)
         t.segment_unions[added_rev] = u
+    return u
+
+
+def tomb_for_edges(t: TombState, added_rev: int) -> bytes:
+    """The documents whose edges are hidden in a segment added at rev `added_rev`."""
+    u = t.edge_unions.get(added_rev)
+    if u is None:
+        u = id_union(ids for rev, ids in t.edges() if rev > added_rev)
+        t.edge_unions[added_rev] = u
     return u
 
 

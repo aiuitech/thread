@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 use thread_core::delta::{DeltaEncoder, DeltaView};
 use thread_core::lex::{Lengths, LexParams};
 use thread_core::pq::Codebook;
-use thread_core::segment::{self, Segment, SegmentBuilder, SegmentOptions};
+use thread_core::segment::{self, MergeInput, Segment, SegmentBuilder, SegmentOptions};
 use thread_core::slab::{SlabView, SlabWriter};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
 
 use crate::attrs::{define_attrs, pack_attrs, schema_extends, AttrSchema};
 use crate::chunk::{chunk_index_of, chunk_key, chunk_text, ChunkOptions};
+use crate::edges::{Edge, MAX_EDGES, MAX_EDGE_KIND_BYTES, MAX_EDGE_META_BYTES, MAX_UPSERT_EDGES};
 use crate::error::{Error, ErrorKind, Result};
 use crate::index::{Index, ListKeysOptions};
 use crate::json::JsonValue;
@@ -42,6 +43,7 @@ pub const INLINE_MANIFEST_MAX: usize = 16 * 1024;
 /// The `writer` of every change record (the TypeScript SDK writes the same name).
 pub(crate) const WRITER: &str = "thread-sdk";
 const SCOPED_TOMBSTONES: &str = "scoped-tombstones";
+const EDGES: &str = "edges";
 const CURRENT_KEY: &str = "idx/current.json";
 
 fn key_tombstones(gen: &str, rev: u64) -> String {
@@ -653,13 +655,15 @@ pub(crate) struct Committed {
 /// `UpsertInput::scope`: the side of the documents an upsert replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpsertScope {
-    /// The whole document.
+    /// The whole document, its edges too.
     #[default]
     Both,
     /// The vectors only (keys must exist; no segment is written).
     Dense,
-    /// The segment only (keys, docs, postings); the vectors stay.
+    /// The text side only (keys, docs, postings); the vectors and the edges stay.
     Lexical,
+    /// The edges only (keys must exist; only `keys` and `edges` are given).
+    Edges,
 }
 
 impl UpsertScope {
@@ -668,6 +672,7 @@ impl UpsertScope {
             UpsertScope::Both => "both",
             UpsertScope::Dense => "dense",
             UpsertScope::Lexical => "lexical",
+            UpsertScope::Edges => "edges",
         }
     }
 }
@@ -687,6 +692,8 @@ pub struct UpsertInput {
     pub payloads: Option<Vec<Vec<u8>>>,
     pub texts: Option<Vec<Option<String>>>,
     pub metas: Option<Vec<Option<String>>>,
+    /// The edges of each document: they replace all that it had (empty: none). Needs `keys`, and not with `chunk`.
+    pub edges: Option<Vec<Vec<Edge>>>,
     /// Write a tombstone set for the ids so older copies stop resolving (default true).
     pub replace: Option<bool>,
     /// Split each text into windows of words and write one document per chunk (`key#i`). Needs `keys` and `texts`.
@@ -867,6 +874,14 @@ async fn read_run(
         held.insert(k.to_string(), b);
     }
     Ok(read)
+}
+
+/// Names a format extension that the next revision needs its readers to know.
+fn add_feature(next: &mut JsonValue, feature: &str) {
+    let has = matches!(next.get("features"), Some(JsonValue::Array(f)) if f.iter().any(|x| x.as_str() == Some(feature)));
+    if !has {
+        push(next, "features", JsonValue::string(feature));
+    }
 }
 
 /// The inputs of `segment::merge` for a run whose bytes are held.
@@ -1301,6 +1316,72 @@ struct Batch {
     payloads: Option<Vec<Vec<u8>>>,
     texts: Option<Vec<Option<String>>>,
     metas: Option<Vec<Option<String>>>,
+    edges: Option<Vec<Vec<Edge>>>,
+}
+
+impl Batch {
+    /// The documents that have edges.
+    fn linked(&self) -> usize {
+        (self.edges.iter().flatten())
+            .filter(|l| !l.is_empty())
+            .count()
+    }
+}
+
+fn check_edges(input: &UpsertInput, n: usize) -> Result<()> {
+    let Some(edges) = &input.edges else {
+        return Ok(());
+    };
+    if input.keys.is_none() {
+        return Err(Error::invalid(
+            "edges need keys: an edge starts at the key of its document",
+        ));
+    }
+    if edges.len() != n {
+        return Err(Error::invalid(format!(
+            "{} lists of edges for {n} documents",
+            edges.len()
+        )));
+    }
+    if edges.iter().map(Vec::len).sum::<usize>() > MAX_UPSERT_EDGES {
+        return Err(Error::invalid(format!(
+            "at most {MAX_UPSERT_EDGES} edges per upsert"
+        )));
+    }
+    for (i, list) in edges.iter().enumerate() {
+        if list.len() > MAX_EDGES {
+            return Err(Error::invalid(format!(
+                "edges[{i}]: {} edges, at most {MAX_EDGES} for a document",
+                list.len()
+            )));
+        }
+        let mut seen = HashSet::new();
+        for (j, e) in list.iter().enumerate() {
+            for (what, s, max) in [
+                ("type", e.kind.as_str(), MAX_EDGE_KIND_BYTES),
+                ("target", &e.target, MAX_KEY_BYTES),
+                ("meta", e.meta.as_deref().unwrap_or(""), MAX_EDGE_META_BYTES),
+            ] {
+                if s.is_empty() && what != "meta" {
+                    return Err(Error::invalid(format!(
+                        "edges[{i}][{j}].{what} is not a non-empty string"
+                    )));
+                }
+                if s.len() > max {
+                    return Err(Error::invalid(format!(
+                        "edges[{i}][{j}].{what} is longer than {max} bytes"
+                    )));
+                }
+            }
+            if !seen.insert((e.kind.as_str(), e.target.as_str())) {
+                return Err(Error::invalid(format!(
+                    "edges[{i}][{j}]: the document has the edge {:?} to {:?} twice",
+                    e.kind, e.target
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prepare_batch(
@@ -1349,6 +1430,7 @@ fn prepare_batch(
     if n == 0 {
         return Err(Error::invalid("empty batch"));
     }
+    check_edges(input, n)?;
     if n > MAX_UPSERT {
         return Err(Error::invalid(format!(
             "at most {MAX_UPSERT} documents per upsert"
@@ -1405,6 +1487,7 @@ fn prepare_batch(
         payloads: None,
         texts: texts.clone(),
         metas: metas.clone(),
+        edges: input.edges.clone(),
     };
     let Some(rows) = &input.vectors else {
         if texts.is_none() && metas.is_none() && keys.is_none() {
@@ -1517,6 +1600,7 @@ fn prepare_batch(
         payloads,
         texts,
         metas,
+        edges: input.edges.clone(),
     })
 }
 
@@ -1530,6 +1614,31 @@ fn check_scope(input: &UpsertInput) -> Result<()> {
     let scope = input.scope;
     if scope == UpsertScope::Both {
         return Ok(());
+    }
+    if scope == UpsertScope::Edges {
+        if input.ids.is_some()
+            || input.vectors.is_some()
+            || input.payloads.is_some()
+            || input.texts.is_some()
+            || input.metas.is_some()
+            || input.attrs.is_some()
+            || input.embed.is_some()
+            || input.chunk.is_some()
+        {
+            return Err(Error::invalid(
+                "scope \"edges\" changes only the edges: pass keys and edges",
+            ));
+        }
+        if input.keys.is_none() || input.edges.is_none() {
+            return Err(Error::invalid("scope \"edges\" needs keys and edges"));
+        }
+        return Ok(());
+    }
+    if input.edges.is_some() {
+        return Err(Error::invalid(format!(
+            "scope \"{}\" leaves the edges alone: no edges",
+            scope.name()
+        )));
     }
     if input.chunk.is_some() {
         return Err(Error::invalid(
@@ -1577,6 +1686,11 @@ fn expand_input(input: &UpsertInput) -> Result<(UpsertInput, Option<Chunked>)> {
     let mut chunked = None;
     if let Some(copts) = input.chunk {
         let copts = copts.check()?;
+        if out.edges.is_some() {
+            return Err(Error::invalid(
+                "edges belong to a document with a key, and chunk splits it into others: write them on a document of their own",
+            ));
+        }
         if out.ids.is_some() || out.keys.is_none() {
             return Err(Error::invalid(
                 "chunked upserts name documents by key: pass keys, not ids",
@@ -1685,9 +1799,31 @@ struct EncodedSegment {
     lex_key: String,
 }
 
-fn encode_segment(lex: &LexCfg, b: &Batch) -> Result<Vec<u8>> {
-    let opts = lex.options(b.keys.is_some())?;
-    let mut job = SegmentBuilder::new(&opts).map_err(|e| Error::invalid(e.to_string()))?;
+/// The segment of a batch. Without a lexical configuration: of its edges alone.
+fn encode_segment(lex: Option<&LexCfg>, b: &Batch) -> Result<Vec<u8>> {
+    let mut job = match lex {
+        Some(lex) => SegmentBuilder::new(&lex.options(b.keys.is_some())?)
+            .map_err(|e| Error::invalid(e.to_string()))?,
+        None => SegmentBuilder::edges_only(),
+    };
+    for (i, list) in b.edges.iter().flatten().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let key = &b.keys.as_ref().expect("edges have keys")[i];
+        let list: Vec<thread_core::edges::Edge> = (list.iter())
+            .map(|e| thread_core::edges::Edge {
+                kind: &e.kind,
+                target: &e.target,
+                meta: e.meta.as_deref().unwrap_or(""),
+            })
+            .collect();
+        job.add_edges(b.ids[i], key, &list)
+            .map_err(|e| Error::invalid(e.to_string()))?;
+    }
+    if lex.is_none() {
+        return job.finish().map_err(|e| Error::invalid(e.to_string()));
+    }
     for (i, &id) in b.ids.iter().enumerate() {
         job.add_keyed(
             id,
@@ -1702,18 +1838,24 @@ fn encode_segment(lex: &LexCfg, b: &Batch) -> Result<Vec<u8>> {
 }
 
 /// The manifest's entry of a segment of `encode_segment`.
-fn segment_ref(lex: &LexCfg, b: &Batch, seq: u64, key: &str, bytes: usize) -> JsonValue {
+fn segment_ref(lex: Option<&LexCfg>, b: &Batch, seq: u64, key: &str, bytes: usize) -> JsonValue {
+    let linked = b.linked();
+    let count = if lex.is_some() { b.ids.len() } else { linked };
+    let docs = lex.is_some_and(|l| l.docs);
     let mut r = JsonValue::object([
         ("seq", num(seq as f64)),
         ("key", JsonValue::string(key)),
-        ("count", num(b.ids.len() as f64)),
+        ("count", num(count as f64)),
         ("bytes", num(bytes as f64)),
-        ("lex", JsonValue::Bool(true)),
-        ("docs", JsonValue::Bool(lex.docs)),
-        ("text", JsonValue::Bool(lex.docs && lex.text)),
+        ("lex", JsonValue::Bool(lex.is_some())),
+        ("docs", JsonValue::Bool(docs)),
+        ("text", JsonValue::Bool(docs && lex.is_some_and(|l| l.text))),
     ]);
-    if b.keys.is_some() {
+    if lex.is_some() && b.keys.is_some() {
         r.set("keys", JsonValue::Bool(true));
+    }
+    if linked > 0 {
+        r.set("edges", JsonValue::Bool(true));
     }
     r
 }
@@ -2138,9 +2280,13 @@ impl Writer {
                 )?);
             }
             let b = batch.as_mut().expect("prepared");
-            let want_seg = scope != UpsertScope::Dense
-                && lex.is_some()
-                && (b.texts.is_some() || b.metas.is_some() || b.keys.is_some());
+            let edges_only = scope == UpsertScope::Edges;
+            let linked = b.linked();
+            let want_seg = match scope {
+                UpsertScope::Dense => false,
+                UpsertScope::Edges => linked > 0,
+                _ => lex.is_some() && (b.texts.is_some() || b.metas.is_some() || b.keys.is_some()),
+            };
             if scope == UpsertScope::Lexical && lex.is_none() {
                 return Err(Error::invalid(
                     "scope \"lexical\" needs a lexical configuration",
@@ -2183,7 +2329,7 @@ impl Writer {
                 if ids_rev != Some(rev) {
                     let ks = b.keys.clone().expect("keys");
                     let found = self.index(&mut head).await?.resolve_keys(&ks).await?;
-                    if scope == UpsertScope::Dense {
+                    if scope == UpsertScope::Dense || edges_only {
                         let missing: Vec<String> = ks
                             .iter()
                             .filter(|k| !found.contains_key(*k))
@@ -2191,7 +2337,13 @@ impl Writer {
                             .collect();
                         if !missing.is_empty() {
                             return Err(Error::not_found(format!(
-                                "scope \"dense\" attaches vectors to existing documents: unknown keys {}{}",
+                                "scope \"{}\" {} existing documents: unknown keys {}{}",
+                                scope.name(),
+                                if edges_only {
+                                    "changes the edges of"
+                                } else {
+                                    "attaches vectors to"
+                                },
                                 missing[..missing.len().min(5)].join(", "),
                                 if missing.len() > 5 { ", ..." } else { "" }
                             )));
@@ -2300,7 +2452,8 @@ impl Writer {
                 .map(JsonValue::to_json)
                 .unwrap_or_default();
             if want_seg && seg.as_ref().is_none_or(|s| s.lex_key != lex_key) {
-                let bytes = encode_segment(lex.as_ref().expect("lex"), b)?;
+                let of = lex.as_ref().filter(|_| !edges_only);
+                let bytes = encode_segment(of, b)?;
                 let mut key = key_segment(&gen, seq);
                 if conflicts > 0 || delta.is_some() {
                     key = self.put_unique(&key, &bytes).await?;
@@ -2309,7 +2462,7 @@ impl Writer {
                     key = self.put_unique(&key_segment(&gen, seq), &bytes).await?;
                 }
                 seg = Some(EncodedSegment {
-                    reference: segment_ref(lex.as_ref().expect("lex"), b, seq, &key, bytes.len()),
+                    reference: segment_ref(of, b, seq, &key, bytes.len()),
                     key,
                     lex_key,
                 });
@@ -2328,12 +2481,12 @@ impl Writer {
                 }
                 push(&mut next, "tombstones", t);
                 if tomb_scope.is_some() {
-                    let has = matches!(next.get("features"), Some(JsonValue::Array(f)) if f.iter().any(|x| x.as_str() == Some(SCOPED_TOMBSTONES)));
-                    if !has {
-                        push(&mut next, "features", JsonValue::string(SCOPED_TOMBSTONES));
-                    }
+                    add_feature(&mut next, SCOPED_TOMBSTONES);
                 }
                 tomb_key = Some(k);
+            }
+            if linked > 0 || edges_only {
+                add_feature(&mut next, EDGES);
             }
             if let Some(d) = &delta {
                 push(
@@ -2352,7 +2505,7 @@ impl Writer {
             if let Some(s) = &seg {
                 let mut r = s.reference.clone();
                 r.set("addedRev", num(new_rev as f64));
-                if replace {
+                if replace && !edges_only {
                     r.set("replaces", JsonValue::Bool(true));
                 }
                 push(&mut next, "segments", r);
@@ -2372,7 +2525,11 @@ impl Writer {
                 change.set("scope", JsonValue::string(s));
             }
             change.set("dense", JsonValue::Bool(delta.is_some()));
-            change.set("lexical", JsonValue::Bool(seg.is_some()));
+            change.set("lexical", JsonValue::Bool(seg.is_some() && !edges_only));
+            if let Some(edges) = &b.edges {
+                let n: usize = edges.iter().map(Vec::len).sum();
+                change.set("edges", num(n as f64));
+            }
             if let Some(ks) = &b.keys {
                 change.set("keys", num(ks.len() as f64));
                 change.set("allocated", num(allocated as f64));
@@ -2393,7 +2550,7 @@ impl Writer {
             // The live keys after this revision.
             let live = if !self.tracking() {
                 None
-            } else if scope == UpsertScope::Dense {
+            } else if matches!(scope, UpsertScope::Dense | UpsertScope::Edges) {
                 Some(self.live_base(&mut head).await?)
             } else if !b.given_ids {
                 // A keyed batch: its known keys stay, its new keys add, its stale chunk keys go.
@@ -2601,8 +2758,9 @@ impl Writer {
             return Err(Error::invalid("maxInputBytes must be positive and finite"));
         }
         let gen = self.gen.clone();
-        let mut built: Option<(String, String, u64, u64, bool)> = None; // forKeys, key, bytes, count, keys
-                                                                        // The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
+        // forKeys, key, bytes, count, keys, edges
+        let mut built: Option<(String, String, u64, u64, bool, bool)> = None;
+        // The keys each run tried leaves out (kept for a retry), and the segment bytes held: those of the run in hand.
         let mut hidden_of: HashMap<String, Vec<String>> = HashMap::new();
         let mut held: HashMap<String, Vec<u8>> = HashMap::new();
         let mut read = 0u64;
@@ -2677,11 +2835,7 @@ impl Writer {
                 if (b.len() / 4) as f64 != f(t, "count") {
                     return Err(Error::corrupt(format!("{k}: wrong number of u32 ids")));
                 }
-                let scope = match t.get("scope").and_then(JsonValue::as_str) {
-                    Some("dense") => TombScope::Dense,
-                    Some("lexical") => TombScope::Lexical,
-                    _ => TombScope::Both,
-                };
+                let scope = TombScope::parse(t.get("scope").and_then(JsonValue::as_str));
                 tsets.push(TombSet {
                     rev: f(t, "rev") as u64,
                     ids: b
@@ -2722,6 +2876,10 @@ impl Writer {
                     .iter()
                     .map(|s| tomb.for_segment(f(s, "addedRev") as u64))
                     .collect();
+                let edge_skips: Vec<Option<Arc<Tombstones>>> = segs
+                    .iter()
+                    .map(|s| tomb.for_edges(f(s, "addedRev") as u64))
+                    .collect();
                 // A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and
                 // nothing says any more that it is absent: do not merge the run when an older copy before it is live. A
                 // run from the oldest segment has nothing before it. The answer can change with the head, so a retry
@@ -2741,10 +2899,10 @@ impl Writer {
                         }
                     }
                 }
-                chosen = Some((start, segs, added_rev, for_keys, skips));
+                chosen = Some((start, segs, added_rev, for_keys, skips, edge_skips));
                 break;
             }
-            let Some((start, segs, added_rev, for_keys, skips)) = chosen else {
+            let Some((start, segs, added_rev, for_keys, skips, edge_skips)) = chosen else {
                 return Ok(CompactSegmentsResult {
                     read_bytes: read,
                     ..no_op(rev)
@@ -2752,8 +2910,16 @@ impl Writer {
             };
             if built.as_ref().is_none_or(|b| b.0 != for_keys) {
                 read += read_run(store, segs, &mut held).await?;
-                let inputs = merge_inputs(segs, &held, &skips);
-                let out = segment::merge(&inputs, &lex.options(false)?)
+                let inputs: Vec<MergeInput> = merge_inputs(segs, &held, &skips)
+                    .into_iter()
+                    .zip(&edge_skips)
+                    .map(|((bytes, hidden), e)| MergeInput {
+                        bytes,
+                        hidden,
+                        hidden_edges: e.as_deref(),
+                    })
+                    .collect();
+                let out = segment::merge_sides(&inputs, &lex.options(false)?)
                     .map_err(|e| Error::corrupt(e.to_string()))?;
                 let opened = Segment::open(&out).map_err(|e| Error::corrupt(e.to_string()))?;
                 let meta =
@@ -2764,14 +2930,27 @@ impl Writer {
                     .or_else(|| meta.get("lex").and_then(|l| l.get("num_docs")))
                     .and_then(JsonValue::as_f64)
                     .unwrap_or(0.0) as u64;
+                let edges = meta.get("edges");
+                let sources = edges
+                    .and_then(|e| e.get("sources"))
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(0.0) as u64;
+                let count = count.max(sources);
                 let has_keys = meta.get("keys").is_some();
                 let key = self
                     .put_unique(&key_segment_base(&gen, rev + 1), &out)
                     .await?;
                 held.clear();
-                built = Some((for_keys, key, out.len() as u64, count, has_keys));
+                built = Some((
+                    for_keys,
+                    key,
+                    out.len() as u64,
+                    count,
+                    has_keys,
+                    edges.is_some(),
+                ));
             }
-            let (_, key, bytes, count, has_keys) = built.clone().expect("built");
+            let (_, key, bytes, count, has_keys, has_edges) = built.clone().expect("built");
             let mut reference = JsonValue::object([
                 ("seq", num(0)),
                 ("key", JsonValue::string(&key)),
@@ -2785,6 +2964,9 @@ impl Writer {
             if has_keys {
                 reference.set("keys", JsonValue::Bool(true));
             }
+            if has_edges {
+                reference.set("edges", JsonValue::Bool(true));
+            }
             reference.set("base", JsonValue::Bool(true));
             let mut segments: Vec<JsonValue> = all[..start].to_vec();
             segments.push(reference);
@@ -2794,7 +2976,7 @@ impl Writer {
                 && head.manifest.deltas.is_empty()
                 && head.json.get("vectors").and_then(JsonValue::as_f64) == Some(0.0);
             let lex_only = |t: &JsonValue| match t.get("scope").and_then(JsonValue::as_str) {
-                Some("lexical") => true,
+                Some("lexical" | "edges") => true,
                 None => lexical_only_gen,
                 _ => false,
             };

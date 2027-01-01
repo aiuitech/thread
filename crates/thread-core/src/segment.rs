@@ -1,18 +1,19 @@
 //! A segment: one immutable object holding, for a batch of documents, its `meta`, a lexical
 //! index over them (`terms` + `postings`, see [`crate::lex`]), their `docs` entries (see
-//! [`crate::docs`]) and/or their `keys` (unique string keys -> ids, see [`crate::keys`]), as a
-//! [`Container`]. An upsert writes one segment next to its dense delta
+//! [`crate::docs`]), their `keys` (unique string keys -> ids, see [`crate::keys`]) and/or their
+//! `edges` (typed links to other documents, see [`crate::edges`]), as a [`Container`]. An upsert writes one segment next to its dense delta
 //! segment; a compaction merges every segment of a generation into one base segment. The dense
 //! slabs, the segments and the tombstone sets share the index's u32 ids, so a hit from either
 //! side resolves through the same `docs` and a replaced or deleted id is hidden everywhere by
 //! the one tombstone rule (a segment added at manifest rev `a` is filtered by the sets with
 //! `rev > a`).
 //!
-//! `meta` is JSON: `{"format":"thread-seg","version":1,"tokenizer":{..},"lex":{..},"docs":{..},"keys":{..}}`;
+//! `meta` is JSON: `{"format":"thread-seg","version":1,"tokenizer":{..},"lex":{..},"docs":{..},"keys":{..},"edges":{..}}`;
 //! the core reads only `tokenizer` back (to tokenize queries exactly like the documents).
 
 use crate::container::{self, Container, ContainerWriter};
 use crate::docs::{self, Docs, DocsBuilder};
+use crate::edges::{self, Edge, Edges, EdgesBuilder};
 use crate::error::Error;
 use crate::keys::{self, Keys, KeysBuilder};
 use crate::lex::{self, LexBuilder, LexParams, Postings, Terms};
@@ -61,6 +62,9 @@ pub struct SegmentBuilder {
     lex: Option<LexBuilder>,
     docs: Option<DocsBuilder>,
     keys: Option<KeysBuilder>,
+    edges: EdgesBuilder,
+    /// Documents given to `add_edges` (the count of an edges-only segment).
+    edge_docs: u32,
     tokens: u64,
 }
 
@@ -92,8 +96,25 @@ impl SegmentBuilder {
             keys: opts
                 .keys
                 .then(|| KeysBuilder::new().bucket_keys(opts.bucket_keys)),
+            edges: EdgesBuilder::new(),
+            edge_docs: 0,
             tokens: 0,
         })
+    }
+
+    /// A segment that holds only edges: what a write that changes the edges of documents and
+    /// nothing else adds. Fill it with [`add_edges`](Self::add_edges).
+    pub fn edges_only() -> SegmentBuilder {
+        SegmentBuilder {
+            cfg: None,
+            tokenizer: None,
+            lex: None,
+            docs: None,
+            keys: None,
+            edges: EdgesBuilder::new(),
+            edge_docs: 0,
+            tokens: 0,
+        }
     }
 
     pub fn has_lex(&self) -> bool {
@@ -111,7 +132,7 @@ impl SegmentBuilder {
             .map(|l| l.num_docs())
             .or_else(|| self.docs.as_ref().map(|d| d.len()))
             .or_else(|| self.keys.as_ref().map(|k| k.len()))
-            .unwrap_or(0)
+            .unwrap_or(self.edge_docs)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -172,6 +193,14 @@ impl SegmentBuilder {
         Ok(n)
     }
 
+    /// Adds all the edges of the document `id` with the key `key` ([`EdgesBuilder::add`]). The
+    /// segment has an `edges` section when a document has edges.
+    pub fn add_edges(&mut self, id: u32, key: &str, edges: &[Edge<'_>]) -> Result<(), Error> {
+        self.edges.add(id, key, edges)?;
+        self.edge_docs += 1;
+        Ok(())
+    }
+
     /// Adds a pre-tokenized document (tokens must come from the same tokenizer config).
     pub fn add_tokens(
         &mut self,
@@ -205,7 +234,11 @@ impl SegmentBuilder {
             Some(k) => Some(k.finish()?),
             None => None,
         };
-        write_container(self.cfg.as_ref(), lex, docs, keys)
+        let edges = match self.edges.is_empty() {
+            true => None,
+            false => Some(self.edges.finish()?),
+        };
+        write_container(self.cfg.as_ref(), lex, docs, keys, edges)
     }
 }
 
@@ -215,6 +248,7 @@ pub fn write_container(
     lex: Option<lex::LexBytes>,
     docs: Option<Vec<u8>>,
     keys: Option<Vec<u8>>,
+    edges: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, Error> {
     let mut meta = format!(r#"{{"format":"{FORMAT}","version":{VERSION}"#);
     if let Some(cfg) = tokenizer {
@@ -236,6 +270,11 @@ pub fn write_container(
         meta.push_str(",\"keys\":");
         meta.push_str(&r.meta_json());
     }
+    if let Some(e) = &edges {
+        let r = Edges::open(e.as_slice())?;
+        meta.push_str(",\"edges\":");
+        meta.push_str(&r.meta_json());
+    }
     meta.push('}');
     let mut w = ContainerWriter::new();
     w.add(container::SEC_META, meta)?;
@@ -248,6 +287,9 @@ pub fn write_container(
     }
     if let Some(k) = keys {
         w.add(container::SEC_KEYS, k)?;
+    }
+    if let Some(e) = edges {
+        w.add(container::SEC_EDGES, e)?;
     }
     Ok(w.finish())
 }
@@ -298,6 +340,9 @@ impl Segment {
     pub fn has_keys(&self) -> bool {
         self.container.section(container::SEC_KEYS).is_some()
     }
+    pub fn has_edges(&self) -> bool {
+        self.container.section(container::SEC_EDGES).is_some()
+    }
     pub fn section(&self, name: &str) -> Option<Range> {
         self.container.section(name)
     }
@@ -342,24 +387,66 @@ impl Segment {
         self.sub(source, container::SEC_KEYS)
             .map(|s| Keys::open(s?))
     }
+    /// The `edges` reader (`None` without an edges section).
+    pub fn edges<'a, S: ByteSource + ?Sized>(
+        &self,
+        source: &'a S,
+    ) -> Option<Result<Edges<SubSource<'a, S>>, Error>> {
+        self.sub(source, container::SEC_EDGES)
+            .map(|s| Edges::open(s?))
+    }
 }
 
 type DocsInput<'a> = (&'a Docs<SubSource<'a, [u8]>>, Option<&'a Tombstones>);
+type EdgesInput<'a> = (&'a Edges<SubSource<'a, [u8]>>, Option<&'a Tombstones>);
 type KeysInput<'a> = (&'a Keys<SubSource<'a, [u8]>>, Option<&'a Tombstones>);
+
+/// A segment to merge, with the documents that are hidden in it. The two sides have their own
+/// set, because a write can replace the text of a document and keep its edges, or the reverse.
+#[derive(Clone, Copy, Debug)]
+pub struct MergeInput<'a> {
+    pub bytes: &'a [u8],
+    /// Hidden in the lexical index, the docs and the keys.
+    pub hidden: Option<&'a Tombstones>,
+    /// Hidden in the edges.
+    pub hidden_edges: Option<&'a Tombstones>,
+}
+
+/// [`merge_sides`] for segments without edges. Fails when one has an `edges` section: a merge that
+/// does not know which edges are hidden would lose some, or bring some back.
+pub fn merge(
+    inputs: &[(&[u8], Option<&Tombstones>)],
+    opts: &SegmentOptions,
+) -> Result<Vec<u8>, Error> {
+    for (bytes, _) in inputs {
+        if Segment::open(*bytes)?.has_edges() {
+            return Err(Error::Format(
+                "segment: an input has edges; merge it with the tombstones of its edges too".into(),
+            ));
+        }
+    }
+    let inputs: Vec<MergeInput<'_>> = inputs
+        .iter()
+        .map(|&(bytes, hidden)| MergeInput {
+            bytes,
+            hidden,
+            hidden_edges: None,
+        })
+        .collect();
+    merge_sides(&inputs, opts)
+}
 
 /// Merges segments (given **oldest first**, each with the tombstones that apply to it) into one:
 /// the lexical indexes through [`lex::merge`] with `lex` as the new parameters, the docs through
 /// [`docs::merge`] (newest copy of an id wins). The tokenizer config is taken from the first
 /// segment that has one (every lexical segment of an index shares it). `text` stores texts when
 /// the inputs have them; `docs` false drops the docs section. A `keys` section (newest copy of a
-/// key wins, [`keys::merge`]) is written when `keys` is set or any input has one.
-pub fn merge(
-    inputs: &[(&[u8], Option<&Tombstones>)],
-    opts: &SegmentOptions,
-) -> Result<Vec<u8>, Error> {
+/// key wins, [`keys::merge`]) is written when `keys` is set or any input has one, and an `edges`
+/// section ([`edges::merge`]) when a live edge is left.
+pub fn merge_sides(inputs: &[MergeInput<'_>], opts: &SegmentOptions) -> Result<Vec<u8>, Error> {
     let mut segs = Vec::with_capacity(inputs.len());
-    for (bytes, skip) in inputs {
-        segs.push((Segment::open(*bytes)?, *bytes, *skip));
+    for i in inputs {
+        segs.push((Segment::open(i.bytes)?, i.bytes, i.hidden));
     }
     let tokenizer = opts
         .tokenizer
@@ -405,7 +492,23 @@ pub fn merge(
         let ins: Vec<KeysInput<'_>> = readers.iter().map(|(k, s)| (k, *s)).collect();
         keys_out = Some(keys::merge(&ins, opts.bucket_keys)?.finish()?);
     }
-    write_container(tokenizer.as_ref(), lex_out, docs_out, keys_out)
+    let mut edges_out = None;
+    {
+        let mut readers = Vec::new();
+        for ((s, bytes, _), i) in segs.iter().zip(inputs) {
+            if let Some(e) = s.edges(*bytes) {
+                readers.push((e?, i.hidden_edges));
+            }
+        }
+        if !readers.is_empty() {
+            let ins: Vec<EdgesInput<'_>> = readers.iter().map(|(e, s)| (e, *s)).collect();
+            let out = edges::merge(&ins)?;
+            if !Edges::open(out.as_slice())?.is_empty() {
+                edges_out = Some(out);
+            }
+        }
+    }
+    write_container(tokenizer.as_ref(), lex_out, docs_out, keys_out, edges_out)
 }
 
 /// The keys that [`merge`] of the same inputs leaves out because their newest copy is tombstoned
@@ -703,5 +806,75 @@ mod tests {
         // the terms reader then wants its header
         let t = s.terms(&p).unwrap();
         assert!(t.err().unwrap().missing().is_some());
+    }
+
+    #[test]
+    fn edges_are_a_side_of_their_own() {
+        let opts = SegmentOptions {
+            keys: true,
+            ..SegmentOptions::default()
+        };
+        let edge = |target| Edge {
+            kind: "cites",
+            target,
+            meta: "",
+        };
+        let mut b = SegmentBuilder::new(&opts).unwrap();
+        for (id, key, to) in [(1, "a", "b"), (2, "b", "c"), (3, "c", "a")] {
+            b.add_keyed(id, Some(key), Some("some text"), Some(key), 0)
+                .unwrap();
+            b.add_edges(id, key, &[edge(to)]).unwrap();
+        }
+        let first = b.finish().unwrap();
+        // a write that changes only the edges of `a`
+        let mut b = SegmentBuilder::edges_only();
+        b.add_edges(1, "a", &[edge("x")]).unwrap();
+        assert_eq!(b.len(), 1);
+        let second = b.finish().unwrap();
+        let seg = Segment::open(&second).unwrap();
+        assert!(seg.has_edges() && !seg.has_lex() && !seg.has_docs() && !seg.has_keys());
+        assert!(seg
+            .meta()
+            .contains(r#""edges":{"version":1,"n":1,"nodes":2,"sources":1"#));
+
+        // `a` is hidden on the edges' side of the first segment, `b` (a deletion) on both
+        let (text, links) = (Tombstones::from_ids(&[2]), Tombstones::from_ids(&[1, 2]));
+        let input = |bytes, hidden, hidden_edges| MergeInput {
+            bytes,
+            hidden,
+            hidden_edges,
+        };
+        let merged = merge_sides(
+            &[
+                input(&first, Some(&text), Some(&links)),
+                input(&second, None, None),
+            ],
+            &opts,
+        )
+        .unwrap();
+        let seg = Segment::open(&merged).unwrap();
+        let keys = seg.keys(&merged).unwrap().unwrap();
+        assert_eq!(
+            keys.lookup(&["a", "b", "c"]).unwrap(),
+            [Some(1), None, Some(3)]
+        );
+        let e = seg.edges(&merged).unwrap().unwrap();
+        let out = |n| {
+            let p = e.neighbors(&[n], edges::Direction::Out, None, None, 9, None);
+            let p = p.unwrap().remove(0).edges;
+            p.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (out("a"), out("b"), out("c")),
+            (vec!["x".to_string()], vec![], vec!["a".to_string()])
+        );
+
+        // a caller that does not know about edges is refused
+        assert!(merge(&[(&first, None)], &opts).is_err());
+        // no live edge, no section
+        let all = Tombstones::from_ids(&[1, 2, 3]);
+        let none = merge_sides(&[input(&first, None, Some(&all))], &opts).unwrap();
+        assert!(!Segment::open(&none).unwrap().has_edges());
+        assert!(merge(&[(&none, None)], &opts).is_ok());
     }
 }

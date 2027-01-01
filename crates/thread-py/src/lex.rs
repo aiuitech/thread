@@ -7,6 +7,7 @@
 //! Readers and tokenizers are safe to share between Python threads: their state sits behind a
 //! mutex that is only taken with the GIL released.
 
+use crate::edges::{directions_of, str_refs, EdgeReached, EdgeStarts};
 use crate::{
     opt_slice, u32_vec, value_err, Buf, IndexCorruptError, IndexFormatError, IndexStateError,
     MissingRanges,
@@ -16,10 +17,11 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use std::sync::{Mutex, MutexGuard};
 use thread_core::container::{self, Container};
 use thread_core::docs::DocEntry;
+use thread_core::edges::{Direction, Edge, Edges};
 use thread_core::error::Error;
 use thread_core::keys::KeyPage;
 use thread_core::lex::{Lengths, LexParams, QueryTerm, Stats, TermInfo};
-use thread_core::segment::{self, Segment, SegmentBuilder, SegmentOptions};
+use thread_core::segment::{self, MergeInput, Segment, SegmentBuilder, SegmentOptions};
 use thread_core::source::{ByteSource, Plan, Prefetched, Range, SourceError};
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
@@ -268,6 +270,28 @@ impl SegmentJob {
         r.map(|n| n as u32).map_err(|e| LexErr::from(e).into_py(py))
     }
 
+    /// A job for a segment that holds edges alone: only `add_edges`, then `finish`.
+    #[staticmethod]
+    fn edges_only() -> Self {
+        SegmentJob {
+            b: Some(SegmentBuilder::edges_only()),
+        }
+    }
+
+    /// Adds all the edges `(type, target, meta)` of the document `id` with the key `key` (`meta` "" = none).
+    fn add_edges(
+        &mut self,
+        py: Python<'_>,
+        id: u32,
+        key: &str,
+        edges: Vec<(String, String, String)>,
+    ) -> PyResult<()> {
+        let edges: Vec<Edge> = (edges.iter())
+            .map(|(kind, target, meta)| Edge { kind, target, meta })
+            .collect();
+        (self.builder()?.add_edges(id, key, &edges)).map_err(|e| LexErr::from(e).into_py(py))
+    }
+
     fn __len__(&self) -> usize {
         self.b.as_ref().map_or(0, |b| b.len() as usize)
     }
@@ -341,9 +365,11 @@ fn merge_hidden_keys(
 /// Merges whole segments (**oldest first**) into one, leaving out each segment's tombstoned ids
 /// (`tombstones[i]`: `u32` LE ids hidden in segment `i`, or None). The lexical index is rebuilt with
 /// the given parameters; a `keys` section is written when `keys` is set or any input has one.
+/// `edge_tombstones[i]`: the ids whose edges are hidden in segment `i`. Without it, a segment with
+/// edges is refused.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (segments, tombstones, tokenizer_json, k1, b, lengths, bucket_terms, docs, text, bucket_docs, keys = false, bucket_keys = 0))]
+#[pyo3(signature = (segments, tombstones, tokenizer_json, k1, b, lengths, bucket_terms, docs, text, bucket_docs, keys = false, bucket_keys = 0, edge_tombstones = None))]
 fn merge_segments<'py>(
     py: Python<'py>,
     segments: Vec<Buf>,
@@ -358,6 +384,7 @@ fn merge_segments<'py>(
     bucket_docs: u32,
     keys: bool,
     bucket_keys: u32,
+    edge_tombstones: Option<Vec<Option<Buf>>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let opts = segment_options(
         tokenizer_json,
@@ -378,8 +405,23 @@ fn merge_segments<'py>(
         .zip(&sets)
         .map(|(p, s)| (p.as_slice(), s.as_ref()))
         .collect();
+    let edge_sets = (edge_tombstones.as_ref())
+        .map(|t| merge_sets(&segments, t))
+        .transpose()?;
     let out = py
-        .detach(|| segment::merge(&inputs, &opts))
+        .detach(|| match &edge_sets {
+            None => segment::merge(&inputs, &opts),
+            Some(sets) => {
+                let inputs: Vec<MergeInput> = (inputs.iter().zip(sets))
+                    .map(|(&(bytes, hidden), e)| MergeInput {
+                        bytes,
+                        hidden,
+                        hidden_edges: e.as_ref(),
+                    })
+                    .collect();
+                segment::merge_sides(&inputs, &opts)
+            }
+        })
         .map_err(|e| LexErr::from(e).into_py(py))?;
     Ok(PyBytes::new(py, &out))
 }
@@ -390,6 +432,9 @@ struct ReaderState {
     source: Prefetched,
     seg: Option<Segment>,
 }
+
+/// The edges of a node by type, out and in, and whether those in are exact.
+type EdgeCount = (Vec<(String, u32)>, Vec<(String, u32)>, bool);
 
 type Sub<'a> = thread_core::source::SubSource<'a, Prefetched>;
 
@@ -453,6 +498,16 @@ impl ReaderState {
         self.with_section(container::SEC_KEYS, |sub| {
             let k = thread_core::keys::Keys::open(sub)?;
             f(&k).map_err(Error::Source)
+        })
+    }
+
+    fn with_edges<T>(
+        &self,
+        f: impl FnOnce(&Edges<Sub<'_>>) -> Result<T, SourceError>,
+    ) -> Result<T, LexErr> {
+        self.with_section(container::SEC_EDGES, |sub| {
+            let e = Edges::open(sub)?;
+            f(&e).map_err(Error::Source)
         })
     }
 }
@@ -555,10 +610,11 @@ impl SegmentReader {
             .collect()
     }
 
-    /// Opens the container and reads `meta`. Returns `{has_lex, has_docs, has_keys, tokenizer: json | None,
+    /// Opens the container and reads `meta`. Returns `{has_lex, has_docs, has_keys, has_edges, tokenizer: json | None,
     /// meta: json, sections: [(name, offset, len)]}`.
     fn open<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         type Opened = (
+            bool,
             bool,
             bool,
             bool,
@@ -566,27 +622,30 @@ impl SegmentReader {
             String,
             Vec<(String, u64, u64)>,
         );
-        let (has_lex, has_docs, has_keys, tok, meta, sections): Opened = self.run(py, |st| {
-            let seg = Segment::open(&st.source)?;
-            let out = (
-                seg.has_lex(),
-                seg.has_docs(),
-                seg.has_keys(),
-                seg.tokenizer().map(|c| c.to_json()),
-                seg.meta().to_string(),
-                seg.container()
-                    .sections()
-                    .iter()
-                    .map(|(n, r)| (n.to_string(), r.offset, r.len))
-                    .collect(),
-            );
-            st.seg = Some(seg);
-            Ok(out)
-        })?;
+        let (has_lex, has_docs, has_keys, has_edges, tok, meta, sections): Opened =
+            self.run(py, |st| {
+                let seg = Segment::open(&st.source)?;
+                let out = (
+                    seg.has_lex(),
+                    seg.has_docs(),
+                    seg.has_keys(),
+                    seg.has_edges(),
+                    seg.tokenizer().map(|c| c.to_json()),
+                    seg.meta().to_string(),
+                    seg.container()
+                        .sections()
+                        .iter()
+                        .map(|(n, r)| (n.to_string(), r.offset, r.len))
+                        .collect(),
+                );
+                st.seg = Some(seg);
+                Ok(out)
+            })?;
         let d = PyDict::new(py);
         d.set_item("has_lex", has_lex)?;
         d.set_item("has_docs", has_docs)?;
         d.set_item("has_keys", has_keys)?;
+        d.set_item("has_edges", has_edges)?;
         d.set_item("tokenizer", tok)?;
         d.set_item("meta", meta)?;
         d.set_item("sections", sections)?;
@@ -925,6 +984,117 @@ impl SegmentReader {
         d.set_item("entries", page.entries)?;
         d.set_item("more", page.more)?;
         Ok(d)
+    }
+
+    /// The counts of the `edges` section: `(edges, nodes, sources)`. It names the head of the section (its header,
+    /// types and directory) as missing: fetch once, keep.
+    fn edges_info(&self, py: Python<'_>) -> PyResult<(u64, u32, u32)> {
+        self.run(py, |st| {
+            st.with_edges(|e| {
+                e.kinds()?;
+                Ok((e.n(), e.nodes(), e.sources()))
+            })
+        })
+    }
+
+    /// The edges of each name, from it or (`incoming`) to it, by type and name: at most `limit` each, of the given
+    /// types, after the edge `after` (type, name), without those of the documents in `tombstones`:
+    /// `[([(type, name, meta), ..], more), ..]`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (names, incoming, types = None, after = None, limit = 100, tombstones = None))]
+    fn edges_neighbors(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        incoming: bool,
+        types: Option<Vec<String>>,
+        after: Option<(String, String)>,
+        limit: usize,
+        tombstones: Option<Buf>,
+    ) -> PyResult<Vec<(Vec<(String, String, String)>, bool)>> {
+        let tomb = Tombstones::from_bytes(opt_slice(&tombstones)).map_err(value_err)?;
+        let d = if incoming {
+            Direction::In
+        } else {
+            Direction::Out
+        };
+        let after = after.as_ref().map(|(t, n)| (t.as_str(), n.as_str()));
+        let types = types.as_deref().map(str_refs);
+        let pages = self.run(py, |st| {
+            let names = str_refs(&names);
+            st.with_edges(|e| e.neighbors(&names, d, types.as_deref(), after, limit, Some(&tomb)))
+        })?;
+        Ok((pages.into_iter())
+            .map(|p| {
+                let edges = p.edges.into_iter().map(|e| (e.kind, e.name, e.meta));
+                (edges.collect(), p.more)
+            })
+            .collect())
+    }
+
+    /// The edges of each name by type: `[([(type, n), ..] out, [..] in, exact) | None, ..]` (None: no edge here).
+    /// Edges from the documents in `tombstones` are still counted in `in`, which `exact` False says, unless `exact`
+    /// asks to read their lists.
+    #[pyo3(signature = (names, tombstones = None, exact = false))]
+    fn edges_counts(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        tombstones: Option<Buf>,
+        exact: bool,
+    ) -> PyResult<Vec<Option<EdgeCount>>> {
+        let tomb = Tombstones::from_bytes(opt_slice(&tombstones)).map_err(value_err)?;
+        let all = self.run(py, |st| {
+            let names = str_refs(&names);
+            st.with_edges(|e| e.counts(&names, Some(&tomb), exact))
+        })?;
+        Ok((all.into_iter())
+            .map(|c| c.map(|c| (c.out, c.inn, c.exact)))
+            .collect())
+    }
+
+    /// Step 1 of an `EdgeWalk`. `directions` 1 = out, 2 = in, 3 = both.
+    #[pyo3(signature = (names, directions, types = None))]
+    fn edges_starts(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        directions: u32,
+        types: Option<Vec<String>>,
+    ) -> PyResult<EdgeStarts> {
+        let ds = directions_of(directions)?;
+        let types = types.as_deref().map(str_refs);
+        self.run(py, |st| {
+            let names = str_refs(&names);
+            st.with_edges(|e| e.starts(&names, ds, types.as_deref()))
+        })
+        .map(EdgeStarts)
+    }
+
+    /// Step 2: the nodes one edge away, without the edges of the documents in `tombstones`.
+    #[pyo3(signature = (names, directions, types, tombstones, hashed))]
+    fn edges_reach(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        directions: u32,
+        types: Option<Vec<String>>,
+        tombstones: Option<Buf>,
+        hashed: bool,
+    ) -> PyResult<EdgeReached> {
+        let ds = directions_of(directions)?;
+        let tomb = Tombstones::from_bytes(opt_slice(&tombstones)).map_err(value_err)?;
+        let types = types.as_deref().map(str_refs);
+        self.run(py, |st| {
+            let names = str_refs(&names);
+            st.with_edges(|e| e.reach(&names, ds, types.as_deref(), Some(&tomb), hashed))
+        })
+        .map(EdgeReached)
+    }
+
+    /// Step 3: the names of the nodes with these numbers in this segment.
+    fn edges_names(&self, py: Python<'_>, ords: Vec<u32>) -> PyResult<Vec<String>> {
+        self.run(py, |st| st.with_edges(|e| e.names(&ords)))
     }
 }
 

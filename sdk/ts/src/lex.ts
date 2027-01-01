@@ -82,6 +82,22 @@ export function coalesce(ranges: readonly Range[], maxGap = PLAN_GAP): Range[] {
 	return out;
 }
 
+/**
+ * `coalesce` with a wider gap while there are more than `max` ranges: a round of hundreds of small reads waits for
+ * the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KB).
+ */
+export function coalesceTo(ranges: readonly Range[], max: number): Range[] {
+	const total = (rs: readonly Range[]) => rs.reduce((n, r) => n + r.len, 0);
+	let out = coalesce(ranges);
+	const most = Math.max(2 * total(out), 512 * 1024);
+	for (let gap = PLAN_GAP * 2; out.length > max; gap *= 2) {
+		const wider = coalesce(out, gap);
+		if (total(wider) > most) break;
+		out = wider;
+	}
+	return out;
+}
+
 /** Subtracts `keep` intervals from `span`, returning the remaining sub-ranges. */
 function subtractRanges(span: Range, keep: readonly Range[]): Range[] {
 	const merged = coalesce(keep, 0);
@@ -121,6 +137,8 @@ export interface LexSegmentInfo {
 	postingsBytes: number;
 	docs: { n: number; hasText: boolean; bucketDocs: number; directoryBytes: number; textBytes: number; nbytes: number } | null;
 	keys: { n: number; bucketKeys: number; directoryBytes: number; nbytes: number } | null;
+	/** Its edges, once one of them was read. */
+	edges?: { n: number; nodes: number; sources: number; headBytes: number; nbytes: number } | null;
 }
 
 export interface LexSegmentOptions {
@@ -165,6 +183,7 @@ interface SegMeta {
 		bucket_keys?: number;
 		nbytes?: number;
 	};
+	edges?: { head_nbytes?: number };
 }
 
 /**
@@ -178,6 +197,7 @@ export class LexSegment {
 	hasLex = false;
 	hasDocs = false;
 	hasKeys = false;
+	hasEdges = false;
 	/** The tokenizer config recorded in the segment's `meta` (JSON) or null. */
 	tokenizer: string | null = null;
 	readonly transientBudget: number;
@@ -190,6 +210,7 @@ export class LexSegment {
 	private meta: SegMeta | null = null;
 	private docsReady = false;
 	private keysReady = false;
+	private edgesReady = false;
 
 	constructor(
 		readonly w: typeof W,
@@ -224,6 +245,7 @@ export class LexSegment {
 				hasLex: boolean;
 				hasDocs: boolean;
 				hasKeys: boolean;
+				hasEdges: boolean;
 				tokenizer: Record<string, unknown> | null;
 				meta?: SegMeta;
 				headerBytes?: number;
@@ -232,6 +254,7 @@ export class LexSegment {
 			seg.hasLex = o.hasLex;
 			seg.hasDocs = o.hasDocs;
 			seg.hasKeys = o.hasKeys;
+			seg.hasEdges = o.hasEdges;
 			seg.tokenizer = o.tokenizer ? JSON.stringify(o.tokenizer) : null;
 			seg.meta = o.meta ?? null;
 			if (o.sections) for (const s of o.sections) seg.sections.set(s.name, { offset: s.offset, len: s.len });
@@ -373,6 +396,16 @@ export class LexSegment {
 		if (!signal?.aborted) this.keysReady = true;
 	}
 
+	/** Lazily fetches the head of `edges`: its header, types and directory, in one read (no-op once loaded). */
+	async ensureEdges(io: LexIo, trace?: BlobTrace): Promise<void> {
+		if (this.edgesReady || !this.hasEdges) return;
+		const sec = this.sections.get("edges")!;
+		await this.fetch([{ offset: sec.offset, len: Math.min(sec.len, this.meta?.edges?.head_nbytes ?? OPEN_PREFETCH_BYTES) }], io, trace, true);
+		const info = (await this.run(() => this.reader.edges_info(), io, trace, true)) as LexSegmentInfo["edges"];
+		if (this.info) this.info.edges = info;
+		this.edgesReady = true;
+	}
+
 	get stats(): { numDocs: number; totalLen: number } {
 		return { numDocs: this.info?.numDocs ?? 0, totalLen: this.info?.totalLen ?? 0 };
 	}
@@ -426,8 +459,8 @@ export class LexSegment {
 		io.rounds += 1;
 	}
 
-	/** Calls `fn` until it stops throwing `MissingRanges`, fetching what it asks for. */
-	async run<T>(fn: () => T, io: LexIo, trace?: BlobTrace, resident = false, skipTrim = false, signal?: { aborted: boolean }): Promise<T> {
+	/** Calls `fn` until it stops throwing `MissingRanges`, fetching what it asks for (in about `maxRanges` reads, see `coalesceTo`). */
+	async run<T>(fn: () => T, io: LexIo, trace?: BlobTrace, resident = false, skipTrim = false, signal?: { aborted: boolean }, maxRanges?: number): Promise<T> {
 		for (let round = 0; ; round++) {
 			if (signal?.aborted) throw new ThreadError("aborted");
 			try {
@@ -437,7 +470,7 @@ export class LexSegment {
 			} catch (e) {
 				if (!isMissingRanges(e)) throw e;
 				if (round >= this.maxRounds) throw new ThreadError(`${this.ref.key}: still missing ${e.ranges.length} range(s) after ${this.maxRounds} rounds`);
-				await this.fetch(e.ranges, io, trace, resident, undefined, signal);
+				await this.fetch(maxRanges ? coalesceTo(e.ranges, maxRanges) : e.ranges, io, trace, resident, undefined, signal);
 			}
 		}
 	}
@@ -601,6 +634,9 @@ export class LexIndex {
 	}
 	get hasKeys(): boolean {
 		return this.segments.some((s) => s.seg.hasKeys);
+	}
+	get hasEdges(): boolean {
+		return this.segments.some((s) => s.seg.hasEdges);
 	}
 
 	/** Corpus-wide statistics over the lexical segments. */

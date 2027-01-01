@@ -11,6 +11,9 @@ export type Req =
 	| { kind: "docs"; ids: number[]; text: boolean }
 	| { kind: "get"; keys: string[]; text: boolean }
 	| { kind: "listKeys"; prefix?: string; after?: string; limit?: number }
+	| { kind: "neighbors"; keys: string[]; direction?: "out" | "in"; types?: string[]; limit?: number; after?: { type: string; key: string } }
+	| { kind: "edgeCounts"; keys: string[]; exact?: boolean }
+	| { kind: "traverse"; keys: string[]; direction?: "out" | "in" | "both"; types?: string[]; steps?: number; limit?: number; maxFrontier?: number; maxDegree?: number }
 	| { kind: "compile"; filter: unknown };
 
 const utf8 = new TextDecoder();
@@ -50,6 +53,25 @@ export async function answer(index: ThreadIndex, req: Req): Promise<unknown> {
 		case "listKeys": {
 			const r = await index.listKeys({ prefix: req.prefix, after: req.after, limit: req.limit });
 			return { entries: r.entries.map((e) => [e.key, e.id]), more: r.more, next: r.next ?? null };
+		}
+		case "neighbors": {
+			const { nodes } = await index.neighbors(req.keys, req);
+			return req.keys.map((k) => {
+				const p = nodes.get(k)!;
+				return { edges: p.edges.map((e) => [e.type, e.key, e.meta ?? null]), more: p.more, next: p.next ? [p.next.type, p.next.key] : null };
+			});
+		}
+		case "edgeCounts": {
+			const { counts } = await index.edgeCounts(req.keys, { exact: req.exact });
+			return req.keys.map((k) => counts.get(k));
+		}
+		case "traverse": {
+			const r = await index.traverse(req.keys, req);
+			return {
+				nodes: r.nodes.map((n) => [n.key, n.step, n.paths, n.via.key, n.via.type, n.via.direction]),
+				stopped: r.stopped.map((s) => [s.key, s.edges]),
+				steps: r.steps.map((s) => [s.frontier, s.stopped, s.edges, s.reached]),
+			};
 		}
 		case "compile":
 			return Array.from(index.compileFilter(req.filter as never));

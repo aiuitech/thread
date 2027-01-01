@@ -316,6 +316,11 @@ index.upsert(keys=["docs/a.md"], texts=[long_text], metas=["A"], chunk={"words":
 chunk_text(long_text, words=200, overlap=20)   # [Chunk(index, text, start, end, words), ...], the same windows
 index.upsert(keys=["s3://b/a.bin"], vectors=[emb], scope="dense")       # a vector for an existing key, text/meta untouched
 index.upsert(keys=["s3://b/a.bin"], texts=["host:cdn-2"], scope="lexical")   # new text, the vector untouched
+# edges: typed links from a document to any string, readable from both ends (docs/edges.md)
+index.upsert(keys=["s3://b/a.bin"], edges=[[("cites", "s3://b/c.bin", "line 4")]], scope="edges")   # the edges alone
+index.neighbors(["s3://b/c.bin"], direction="in")   # {key: NeighborPage(edges=[Neighbor(type, key, meta)], more, next)}
+index.edge_counts(["s3://b/c.bin"])                 # {key: EdgeCounts(out, in_, exact)}
+index.traverse(["s3://b/a.bin"], steps=2, direction="both")   # TraverseResult(nodes, stopped, steps)
 index.compact_segments()                # merge the lexical/docs segments into one base segment
 index.compact_segments(max_input_bytes=4 << 20)   # or one contiguous run that fits 4 MB (memory-limited writers)
 create_lexical_generation(store, "docs1", {"text": True})               # a text-only generation (no dense index)

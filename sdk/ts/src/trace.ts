@@ -18,7 +18,7 @@ import { inWorkers, nowMs, roundMs } from "./store.js";
 
 export const TRACE_VERSION = 1;
 
-export type TraceOp = "query" | "search" | "lexical" | "open" | "get" | "listKeys" | "upsert" | "delete";
+export type TraceOp = "query" | "search" | "lexical" | "open" | "get" | "listKeys" | "neighbors" | "edgeCounts" | "traverse" | "upsert" | "delete";
 
 /**
  * Store work: origin/cache reads, cache hits and misses, 206/200 answers to range requests, bytes transferred, and

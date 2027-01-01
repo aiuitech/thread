@@ -180,18 +180,20 @@ segments); no `scope` hides both, as before. The SDKs' `upsert({ scope })` write
 to documents that already exist (keys resolve through the head, a new key is an error; no segment is written, so
 the docs, text and key stay), `"lexical"` re-puts texts, metas or keys and leaves the vectors (an absent attrs word
 keeps the live one; in a dense generation a changed word is refused, because vector filters test the copy in the
-dense entry). Deletes stay unscoped. The Worker's `/upsert` takes `scope: "dense"` (it writes no segments).
+dense entry), `"edges"` (`"scope": "edges"`) replaces the [edges](edges.md) and leaves the rest. No `scope` hides the
+edges too. Deletes stay unscoped. The Worker's `/upsert` takes `scope: "dense"` (it writes no segments).
 
 The rules above apply per view: slabs and deltas use the sets without a scope or scoped `dense` (`tombFor`,
 `tombForDelta`); segments, docs, `get`, `resolveKeys` and `listKeys` the sets without a scope or scoped `lexical`
-(`tombForSegment`, `tombHides`). Dropping is per side too (`tombDroppable`): a lexical set goes once no segment
+(`tombForSegment`, `tombHides`); the edges of a segment the sets without a scope or scoped `edges` (`tombForEdges`).
+Dropping is per side too (`tombDroppable`): a lexical set goes once no segment
 predates it (segment compaction drops those, and in a generation without a dense index the unscoped ones as well),
-a dense set once no delta or written slab predates it and it holds no build id (the dense compaction), an unscoped
-set when both hold. A revision with a scoped set lists `"features": ["scoped-tombstones"]` (inherited); readers
+a dense set once no delta or written slab predates it and it holds no build id (the dense compaction), an `edges`
+set like a lexical one (any older segment keeps it, also one without edges: a simple rule that is never wrong), an unscoped set when all hold. A revision with a scoped set lists `"features": ["scoped-tombstones"]` (inherited); readers
 refuse a manifest naming a feature they do not know (TS and Python SDKs from 0.2.1, the Worker). Readers before
 0.2.1 do not check `features`: they would apply a scoped set to both sides, hiding too much (a document's text after
 a vector-only upsert, its vector after a text-only one), never too little. Upgrade readers before writing scoped
-upserts.
+upserts. A revision of a generation with edges lists the feature `"edges"`, from the first write of edges on.
 
 ### Merging tombstone sets
 
@@ -200,7 +202,7 @@ sets (inseam, 2026-11-14: 2,531 sets at rev 2,803), and every cold open and ever
 each. The SDK's dense compaction (`index.compact`, TypeScript) therefore replaces, at its commit, runs of sets that
 no reader can tell apart by one set with the union of their ids (`tombMergeRuns` in `sdk/ts/src/compact.ts`).
 
-**The rule.** Sets s1 < s2 < ... < sn of one scope (absent, `dense` or `lexical`) can be replaced by
+**The rule.** Sets s1 < s2 < ... < sn of one scope (absent, `dense`, `lexical` or `edges`) can be replaced by
 `{rev: sn, key, count: |union|, scope}` exactly when the revision being committed has no data object of a side they
 hide whose filter picks some of them and not the others:
 
@@ -209,6 +211,7 @@ hide whose filter picks some of them and not the others:
   rev-0 slabs by every set, so they never tell sets apart). Empty slabs count too, since `tombDroppable` waits for
   them.
 - lexical view (no scope, or `lexical`): no lexical/docs segment with addedRev in [s1, sn).
+- edges view (no scope, or `edges`): the same as the lexical view.
 
 Then every filter a reader builds (`tombFor`, `tombForDelta`, `tombForSegment`, and `tombHides`, whose `maxRev` per
 id only ever is compared with segment addedRevs) is the same union before and after, so every query, `get`,

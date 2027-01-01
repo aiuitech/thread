@@ -351,6 +351,51 @@ async function buildUnikeys(store: BlobStore): Promise<Built> {
 }
 
 /**
+ * `edges`: edges written with their documents and alone, replaced, kept by a write of the text and hidden by a delete,
+ * over five segments (the pinned revision), then a bounded and a full compaction and one more write on top.
+ */
+async function buildEdges(store: BlobStore): Promise<Built> {
+	await createLexicalGeneration({ store, gen: "ed", lex: { text: true, bucketKeys: 4 } });
+	const index = await thread.open({ store, cache: false, refreshInterval: 0 });
+	const k = (i: number) => (i % 7 === 3 ? `n/\uFF3A${i}` : i % 7 === 5 ? `n/\u{1F600}${i}` : `n/${i}.md`);
+	const N = 60;
+	const of = (i: number) => [
+		{ type: "cites", target: k((i * 7 + 1) % N), ...(i % 3 ? { meta: `line ${i % 4}` } : {}) },
+		{ type: "part-of", target: "hub" },
+		...(i % 2 ? [{ type: "cites", target: k((i * 3) % N) }, { type: "same-as", target: `https://example.com/${i % 5}` }] : []),
+	];
+	const range = (a: number, b: number) => Array.from({ length: b - a }, (_, i) => a + i);
+	const put = (is: number[]) => index.upsert({ keys: is.map(k), texts: is.map(textOf), edges: is.map((i) => (i % 10 === 9 ? null : of(i))) });
+	await put(range(0, 30));
+	await put(range(30, N));
+	await index.upsert({ keys: [4, 5, 6].map(k), edges: [[{ type: "cites", target: k(50), meta: "new" }], [], of(6)], scope: "edges" });
+	await index.upsert({ keys: [7, 8].map(k), texts: ["seven again", "eight again"], scope: "lexical" });
+	await index.upsert({ keys: [11].map(k), texts: ["eleven has none"] });
+	await index.upsert({ keys: [12].map(k), edges: [[]], scope: "edges" });
+	await index.deleteKeys([k(20), k(33)]);
+	const requests = (): Req[] => [
+		{ kind: "neighbors", keys: [0, 4, 5, 6, 7, 9, 11, 12, 20, 33, 41].map(k) },
+		{ kind: "neighbors", keys: [k(1), k(50), "hub", "https://example.com/1", "nobody"], direction: "in" },
+		{ kind: "neighbors", keys: ["hub"], direction: "in", limit: 7, after: { type: "part-of", key: k(3) } },
+		{ kind: "neighbors", keys: ["hub", k(3)], direction: "in", limit: 5, types: ["part-of", "none"] },
+		{ kind: "edgeCounts", keys: ["hub", k(1), k(4), k(20), "nobody"] },
+		{ kind: "edgeCounts", keys: ["hub", k(1), k(4), k(20), "nobody"], exact: true },
+		{ kind: "traverse", keys: [k(0)], steps: 3, types: ["cites"] },
+		{ kind: "traverse", keys: [k(1), k(2)], steps: 2, direction: "both", maxDegree: 20 },
+		{ kind: "traverse", keys: ["https://example.com/2"], steps: 3, direction: "both", limit: 5, maxFrontier: 4 },
+		{ kind: "get", keys: [k(4), k(7), k(11), k(20)], text: true },
+		{ kind: "lexical", text: "again budget", topK: 6 },
+	];
+	const pinned = [{ rev: index.rev, cases: requests() }];
+	await index.compactSegments({ maxInputBytes: 4000 });
+	await index.compactSegments();
+	await index.upsert({ keys: [0, 1].map(k), edges: [[{ type: "cites", target: "hub" }], of(2)], scope: "edges" });
+	const rev = index.rev;
+	index.close();
+	return { gen: "ed", rev, cases: requests(), pinned, keyword: { text: "budget", topK: 5 }, dense: null };
+}
+
+/**
  * `v1`: a format-1 generation (int8 slabs, no rerank tier) with a slabs table and payloads. No SDK writes one today
  * (compaction needs format 2), so the slabs of a format-2 index are written again as format 1.
  *
@@ -397,7 +442,7 @@ async function buildV1(store: BlobStore, slabsTable = true): Promise<Built> {
 	return { gen: "v1", rev: 0, cases, pinned: [], keyword: null, dense: { vector: row(v, DIM, 5), topK: 5 } };
 }
 
-const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys, v1: (s) => buildV1(s), "v1-no-table": (s) => buildV1(s, false) };
+const BUILDERS: Record<string, (store: BlobStore) => Promise<Built>> = { hybrid: buildHybrid, lexical: buildLexical, sq4: buildSq4, unikeys: buildUnikeys, edges: buildEdges, v1: (s) => buildV1(s), "v1-no-table": (s) => buildV1(s, false) };
 
 async function writeFixture(name: string): Promise<void> {
 	const dir = fixtureDir(name);

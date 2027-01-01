@@ -4,6 +4,22 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
+## Unreleased
+
+- **Edges: typed links between documents, readable from both ends** (TypeScript, Python, Rust and the CLI).
+  `upsert({ keys, edges })` links a document to other keys or to any string, and `scope: "edges"` changes the links
+  alone. `neighbors` gives the edges out of or into a key, `edgeCounts` their number by type with one small read,
+  also for a node with a million of them, and `traverse` walks up to 8 steps from many keys,
+  over one index or several (`others`). They are in a new `edges` section of the segments, about 11 bytes for each edge with both directions. Two steps from 100 keys
+  take 13 ms on an open index of 5 million edges, and 78 ms with the same edges over 11 indexes. A search reads none of it
+  ([docs/edges.md](docs/edges.md)).
+- **An index with edges needs this version everywhere.** The first write of edges adds the feature `"edges"` to
+  the manifest, and older SDKs refuse that index. An index without edges does not change: every SDK reads
+  and writes it as before, with the same bytes.
+- **For a program that merges segments itself** (`merge_segments` of the wasm module, `thread seg merge`): a segment with
+  edges needs the hidden ids of its edges too, and a merge without them is refused.
+- The wasm module grows from 865 KB to 1,120 KB.
+
 ## 0.2.17 (2026-12-29)
 
 - **The Rust SDK compacts the dense side.** `Writer::compact` folds delta segments into slabs, splits cells that grew

@@ -18,7 +18,8 @@ manifest.
 ```jsonc
 {
   "v": 1,
-  "op": "query",                 // query | search | lexical | open | get | listKeys | upsert | delete
+  "op": "query",                 // query | search | lexical | open | get | listKeys | neighbors |
+                                 // edgeCounts | traverse | upsert | delete
   "sdk": "ts",                   // ts | py | worker
   "at": 1794146206821,           // start, ms since the epoch
   "ms": 3.12,                    // wall time of the operation
@@ -68,6 +69,7 @@ manifest.
 | `open` | `pack` (no start), `current`, `prefetch`, `manifest`, `slabs`, `base` (children `fetch`, `build`) | none |
 | `get` | `keys`, `docs` | none |
 | `listKeys` | `keys` | none |
+| `neighbors`, `edgeCounts`, `traverse` | `edges` (every segment, side by side) | none |
 | `upsert`, `delete` | `commit` (objects and the manifest CAS), `useRevision` (switching the index to the new revision) | none; counters are the result's numeric fields |
 | Worker `query` | `gen`, `load`, `route`, `phase1` (children `fetch`, `delta`, `scanAndMerge`), `phase2` | none (io-only clock) |
 
@@ -83,6 +85,8 @@ Spans need not tile the operation: gaps are host work between steps (parsing, bu
 | open | `index.openTrace` | `index.open_trace` | |
 | get | `r.trace` | the sink only (the result is a plain dict) | |
 | listKeys | `page.trace` | `page.trace` | |
+| traverse | `r.trace` | `r.trace` | |
+| neighbors, edgeCounts | `r.trace` | the sink only (the result is a plain dict) | |
 | upsert / delete | `r.trace` | `r.trace` | |
 | per-read events | `query(v, { traceEvents: true })`, `search({ dense: { traceEvents: true } })` | `query(v, trace_events=True)` | |
 

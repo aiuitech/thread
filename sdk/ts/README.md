@@ -375,6 +375,11 @@ await index.deleteKeys(["s3://b/c.bin"]);                                // { co
 // one side only: a vector for an existing key (text, meta, key untouched), or new text without the vector
 await index.upsert({ keys: ["s3://b/a.bin"], vectors: [emb], scope: "dense" });
 await index.upsert({ keys: ["s3://b/a.bin"], texts: ["host:cdn-2"], metas: ["A2"], scope: "lexical" });
+// edges: typed links from a document to any string, readable from both ends (docs/edges.md)
+await index.upsert({ keys: ["s3://b/a.bin"], edges: [[{ type: "cites", target: "s3://b/c.bin", meta: "line 4" }]], scope: "edges" });
+await index.neighbors(["s3://b/c.bin"], { direction: "in", types: ["cites"], limit: 100 });   // { nodes: Map<key, { edges: [{ type, key, meta? }], more, next? }> }
+await index.edgeCounts(["s3://b/c.bin"]);                                // { counts: Map<key, { out: {type: n}, in: {type: n}, exact }> }
+await index.traverse(["s3://b/a.bin"], { steps: 2, direction: "both" }); // { nodes: [{ key, step, paths, via }], stopped, steps }; others: [ix2] walks several indexes as one
 // long texts: chunked into windows of `words` words (default 200) sharing `overlap` (default 0), one document per chunk keyed `k#i`
 // with the parent's meta/attrs; `embed` is called once with the chunk texts and returns their vectors (r.chunks = { documents, count, stale })
 await index.upsert({ keys: ["docs/a.md"], texts: [longText], metas: ["A"], chunk: { words: 200, overlap: 20 }, embed: async (texts) => embedAll(texts) });
@@ -414,7 +419,8 @@ revision); the rule, the key scheme and the limits are in [docs/chunking.md](../
 hides only older dense copies (keys must exist; no segment, so docs, texts and keys stay; `texts` only feed the
 embedder; no `metas`/`chunk`), `"lexical"` writes the segment and a set that hides only older lexical copies (no
 `vectors`/`payloads`/`embed`/`chunk`; absent `attrs` keep the live word, a changed word is refused in a dense
-generation). Deletes stay unscoped. Scoped sets mark the manifest `features: ["scoped-tombstones"]`, which readers
+generation), `"edges"` the edges alone (`keys` and `edges` only; keys must exist). With `"both"`, a document written
+without `edges` has none afterwards. Deletes stay unscoped. Scoped sets mark the manifest `features: ["scoped-tombstones"]`, which readers
 before 0.2.1 ignore ([docs/update-path.md](../../docs/update-path.md#scoped-tombstone-sets-one-sided-updates)).
 `createGeneration` (also `createGeneration(thread.wasm, opts)` and the Worker's `POST /create`) publishes rev 0
 with one empty cell for `embedding` (or a bare `dim`), `lex` (default `{}`; `null` for ids only), `attrs`, a
