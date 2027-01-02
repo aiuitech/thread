@@ -4,7 +4,7 @@ Versions are shared by the npm package `@aiuitech/thread-sdk`, the PyPI package 
 (`Cargo.toml` workspace version). A release is a `v<version>` tag; `.github/workflows/release.yml` builds the wasm
 from source, runs every check and publishes.
 
-## Unreleased
+## 0.2.18 (2027-01-01)
 
 - **Edges: typed links between documents, readable from both ends** (TypeScript, Python, Rust and the CLI).
   `upsert({ keys, edges })` links a document to other keys or to any string, and `scope: "edges"` changes the links
