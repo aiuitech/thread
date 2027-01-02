@@ -144,3 +144,19 @@ def test_several_indexes_are_walked_as_one_graph():
     two.close()
     with pytest.raises(ThreadError, match="closed"):
         one.traverse(["a"], others=[two])
+
+
+def test_a_key_with_edges_keeps_its_id():
+    store = MemoryBlobStore()
+    create_lexical_generation(store, "g")
+    with open_index(store) as ix:
+        ix.upsert([7], keys=["a"], texts=["one"], edges=[[("cites", "b")]])
+        with pytest.raises(ThreadError, match='"a" names id 7'):
+            ix.upsert([8], keys=["a"], texts=["one"])
+        with pytest.raises(ThreadError, match='"c" names no document'):
+            ix.upsert([7], keys=["c"], texts=["one"], scope="lexical")
+        ix.upsert([7], keys=["a"], texts=["again"], scope="lexical")
+        assert len(ix.neighbors(["a"])["a"].edges) == 1
+        ix.delete_keys(["a"])
+        ix.upsert([8], keys=["a"], texts=["one"])
+        assert ix.neighbors(["a"])["a"].edges == []

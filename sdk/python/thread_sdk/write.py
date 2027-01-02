@@ -779,6 +779,17 @@ def upsert(ctx: WriterContext, ids: Iterable[int] | None, vectors: Any = None, *
             next_id = base_next + st["allocated"]  # the allocation took the next ids of this head
         else:
             next_id = max(next_id, max(batch.ids) + 1)
+            has_edges = FEATURE_EDGES in (manifest.get("features") or [])
+            if batch.keys is not None and scope != "dense" and has_edges and st["ids_rev"] != rev:
+                # An edge starts at a key and is hidden by the id it was written with. A key that moves to another id
+                # would keep the edges of the old one, and nothing could hide them any more.
+                found = ctx.resolve_keys(manifest, batch.keys)
+                for k, i in zip(batch.keys, batch.ids):
+                    if found.get(k) != i and (scope == "lexical" or k in found):
+                        names = f"names id {found[k]}" if k in found else "names no document (write it whole first)"
+                        raise ThreadError(f"the index has edges, and a key with edges keeps its id: {json.dumps(k)} {names}; "
+                                          "give keys without ids, or delete the document first", 400)
+                st["ids_rev"] = rev
         if next_id != base_next or manifest.get("nextId") is not None:
             nxt["nextId"] = next_id
         if scope == "lexical" and st["attrs_rev"] != rev:
@@ -1058,7 +1069,7 @@ def compact_segments(ctx: WriterContext, max_input_bytes: int | None = None) -> 
             tomb = build_tomb_state([(t["rev"], ids) for t, ids in applied],
                                     [t.get("scope") for t, _ in applied]) if applied else None
             tombs = [tomb_for_segment(tomb, s["addedRev"]) if tomb else None for s in segs]
-            edge_tombs = [tomb_for_edges(tomb, s["addedRev"]) if tomb else None for s in segs]
+            edge_tombs = [tomb_for_edges(tomb, s["addedRev"]) if tomb and s.get("edges") else None for s in segs]
             # A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
             # says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
             # oldest segment has nothing before it. The answer can change with the head, so a retry asks again.

@@ -1054,25 +1054,28 @@ impl SegmentReader {
     }
 
     /// Step 1 of an `EdgeWalk`. `directions` 1 = out, 2 = in, 3 = both.
-    #[pyo3(signature = (names, directions, types = None))]
+    #[pyo3(signature = (names, directions, types, tombstones, max_degree))]
     fn edges_starts(
         &self,
         py: Python<'_>,
         names: Vec<String>,
         directions: u32,
         types: Option<Vec<String>>,
+        tombstones: Option<Buf>,
+        max_degree: u32,
     ) -> PyResult<EdgeStarts> {
         let ds = directions_of(directions)?;
+        let tomb = Tombstones::from_bytes(opt_slice(&tombstones)).map_err(value_err)?;
         let types = types.as_deref().map(str_refs);
         self.run(py, |st| {
             let names = str_refs(&names);
-            st.with_edges(|e| e.starts(&names, ds, types.as_deref()))
+            st.with_edges(|e| e.starts(&names, ds, types.as_deref(), Some(&tomb), max_degree))
         })
         .map(EdgeStarts)
     }
 
     /// Step 2: the nodes one edge away, without the edges of the documents in `tombstones`.
-    #[pyo3(signature = (names, directions, types, tombstones, hashed))]
+    #[pyo3(signature = (names, directions, types, tombstones))]
     fn edges_reach(
         &self,
         py: Python<'_>,
@@ -1080,14 +1083,13 @@ impl SegmentReader {
         directions: u32,
         types: Option<Vec<String>>,
         tombstones: Option<Buf>,
-        hashed: bool,
     ) -> PyResult<EdgeReached> {
         let ds = directions_of(directions)?;
         let tomb = Tombstones::from_bytes(opt_slice(&tombstones)).map_err(value_err)?;
         let types = types.as_deref().map(str_refs);
         self.run(py, |st| {
             let names = str_refs(&names);
-            st.with_edges(|e| e.reach(&names, ds, types.as_deref(), Some(&tomb), hashed))
+            st.with_edges(|e| e.reach(&names, ds, types.as_deref(), Some(&tomb)))
         })
         .map(EdgeReached)
     }

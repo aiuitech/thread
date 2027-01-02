@@ -93,7 +93,10 @@ export interface TraverseOptions {
 	limit?: number;
 	/** Most nodes that a step starts from (default 1,000, at most 10,000): those that most edges lead to. */
 	maxFrontier?: number;
-	/** A node with more edges than this (default 1,000, at most 100,000) is returned but not followed. */
+	/**
+	 * A node with more edges than this (default 1,000, at most 100,000) is returned but not followed. Hidden edges do
+	 * not count, except those in to a node that has more than four times this number with them.
+	 */
 	maxDegree?: number;
 	/**
 	 * Other open indexes (of the same `Thread`) to walk together with this one: a key names the same node in each of
@@ -113,7 +116,7 @@ export interface TraversedNode {
 }
 
 export interface TraverseResult {
-	/** By step; within a step, the nodes that most edges lead to come first. Never a start key. */
+	/** By step; within a step, the nodes that most edges lead to come first, then by key. Never a start key. */
 	nodes: TraversedNode[];
 	/** The nodes that were not followed because they have more than `maxDegree` edges. */
 	stopped: { key: string; edges: number }[];
@@ -238,17 +241,16 @@ export async function traverse(indexes: readonly LexIndex[], keysIn: readonly st
 		if (!alive()) throw new ThreadError("the wasm instance was reset during a traversal");
 		return out;
 	};
-	const walk = own(new indexes[0].w.EdgeWalk(keys, segs.length, steps, limit, maxFrontier, maxDegree));
+	const walk = own(new indexes[0].w.EdgeWalk(keys, steps, limit, maxFrontier, maxDegree));
 	try {
 		for (;;) {
 			const frontier = walk.frontier();
-			for (const s of await all((r) => own(r.edges_starts(frontier, directions, types)))) {
+			for (const s of await all((r, i) => own(r.edges_starts(frontier, directions, types, segs[i].tomb, maxDegree)))) {
 				walk.add_starts(s);
 				release(s);
 			}
 			const follow = walk.follow();
-			const hashed = walk.hashed();
-			(await all((r, i) => own(r.edges_reach(follow, directions, types, segs[i].tomb, hashed)))).forEach((x, i) => {
+			(await all((r, i) => own(r.edges_reach(follow, directions, types, segs[i].tomb)))).forEach((x, i) => {
 				walk.absorb(i, x);
 				release(x);
 			});

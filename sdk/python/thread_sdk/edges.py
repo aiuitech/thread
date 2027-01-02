@@ -245,13 +245,13 @@ def traverse(indexes: Sequence[LexIndex], keys_in: Iterable[str], direction: str
     reads = _Reads(indexes[0], io, trace, indexes[1:])
     if not reads.segs:
         return TraverseResult()
-    walk = _native.EdgeWalk(keys, len(reads.segs), steps, limit, max_frontier, max_degree)
+    walk = _native.EdgeWalk(keys, steps, limit, max_frontier, max_degree)
     while True:
         frontier = walk.frontier()
-        for s in reads.ask(lambda r, _: r.edges_starts(frontier, mask, types), True):
+        for s in reads.ask(lambda r, i: r.edges_starts(frontier, mask, types, reads.tombs[i], max_degree), True):
             walk.add_starts(s)
-        follow, hashed = walk.follow(), walk.hashed()
-        for i, x in enumerate(reads.ask(lambda r, i: r.edges_reach(follow, mask, types, reads.tombs[i], hashed), True)):
+        follow = walk.follow()
+        for i, x in enumerate(reads.ask(lambda r, i: r.edges_reach(follow, mask, types, reads.tombs[i]), True)):
             walk.absorb(i, x)
         walk.close_step()
         wanted = [walk.wanted(i) for i in range(len(reads.segs))]

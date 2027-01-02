@@ -225,6 +225,55 @@ describe("edges", () => {
 		ix.close();
 	});
 
+	it("follows a node by its live edges, and breaks ties in the same way in any number of segments", async () => {
+		const { ix } = await fresh("live");
+		const many = Array.from({ length: 12 }, (_, i) => `t${i}`);
+		await ix.upsert({ keys: ["a", "b"], edges: [[cites("old")], many.map((t) => cites(t))] });
+		await ix.upsert({ keys: many, edges: many.map((t) => [cites(`${t}-next`)]) });
+		await ix.upsert({ keys: ["a"], edges: [[cites("new")]] });
+		// One live edge out of `a`, and one into `new`; the replaced one does not count.
+		const one = await ix.traverse(["a"], { maxDegree: 1 });
+		expect([one.nodes.map((n) => n.key), one.stopped]).toEqual([["new"], []]);
+		for (let i = 0; i < 3; i++) await ix.upsert({ keys: ["x", "y"], edges: [[cites("c")], [cites("c")]] });
+		const into = { direction: "in", maxDegree: 2 } as const;
+		expect((await ix.traverse(["c"], into)).nodes.map((n) => n.key)).toEqual(["x", "y"]);
+		const walk = async () => (await ix.traverse(["b"], { steps: 2, maxFrontier: 3, limit: 4 })).nodes.map((n) => [n.step, n.key]);
+		const before = await walk();
+		await ix.compactSegments();
+		expect(ix.manifest.segments).toHaveLength(1);
+		expect(await walk()).toEqual(before);
+		expect((await ix.traverse(["c"], into)).stopped).toEqual([]);
+		ix.close();
+	});
+
+	it("gives a page of the edges into a node after most of its documents are gone", async () => {
+		const { store, ix } = await fresh("gone");
+		const keys = Array.from({ length: 24_000 }, (_, i) => `s${String(i).padStart(5, "0")}`);
+		for (let i = 0; i < keys.length; i += 4000) await ix.upsert({ keys: keys.slice(i, i + 4000), edges: keys.slice(i, i + 4000).map(() => [cites("hub")]) });
+		await ix.compactSegments();
+		for (let i = 0; i < 20_000; i += 4000) await ix.deleteKeys(keys.slice(i, i + 4000));
+		// Cold, and only what is asked for in each round.
+		const cold = await thread.open({ store, cache: false });
+		for (const limit of [1, 100]) expect((await cold.neighbors(["hub"], { direction: "in", limit })).nodes.get("hub")!.edges.map((e) => e.key)).toEqual(keys.slice(20_000, 20_000 + limit));
+		cold.close();
+		ix.close();
+	});
+
+	it("does not let a key with edges move to another id", async () => {
+		const { ix } = await fresh("moved");
+		await ix.upsert({ ids: [7, 9], keys: ["a", "z"], texts: ["one", "two"], edges: [[cites("b")], null] });
+		const rev = ix.rev;
+		await expect(ix.upsert({ ids: [8], keys: ["a"], texts: ["one"] })).rejects.toThrow(/keeps its id: "a" names id 7/);
+		await expect(ix.upsert({ ids: [7], keys: ["c"], texts: ["one"], scope: "lexical" })).rejects.toThrow(/"c" names no document/);
+		expect(ix.rev).toBe(rev);
+		await ix.upsert({ ids: [7], keys: ["a"], texts: ["again"], scope: "lexical" });
+		expect(await list(ix, "a")).toEqual(["cites:b"]);
+		await ix.deleteKeys(["a"]);
+		await ix.upsert({ ids: [8], keys: ["a"], texts: ["one"] });
+		expect(await list(ix, "a")).toEqual([]);
+		ix.close();
+	});
+
 	it("walks several indexes as one graph", async () => {
 		const r = rng(5);
 		const all = await fresh("all");

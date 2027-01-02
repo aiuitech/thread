@@ -254,3 +254,31 @@ fn several_indexes_are_walked_as_one_graph() {
         assert_eq!(got.steps, want.steps);
     }
 }
+
+#[test]
+fn a_key_with_edges_keeps_its_id() {
+    let (store, w) = setup();
+    let at = |id: u32, key: &str, scope: UpsertScope| UpsertInput {
+        ids: Some(vec![id]),
+        texts: Some(vec![Some("one".into())]),
+        scope,
+        ..keyed(&[key])
+    };
+    let first = UpsertInput {
+        edges: Some(vec![vec![edge("cites", "b")]]),
+        ..at(7, "a", UpsertScope::Both)
+    };
+    block_on(w.upsert(first)).unwrap();
+    for (input, why) in [
+        (at(8, "a", UpsertScope::Both), "\"a\" names id 7"),
+        (at(7, "c", UpsertScope::Lexical), "\"c\" names no document"),
+    ] {
+        let e = block_on(w.upsert(input)).expect_err(why).to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    block_on(w.upsert(at(7, "a", UpsertScope::Lexical))).unwrap();
+    assert_eq!(linked(&open(&store), "a", Direction::Out).len(), 1);
+    block_on(w.delete_keys(&["a".into()])).unwrap();
+    block_on(w.upsert(at(8, "a", UpsertScope::Both))).unwrap();
+    assert!(linked(&open(&store), "a", Direction::Out).is_empty());
+}

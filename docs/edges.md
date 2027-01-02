@@ -104,7 +104,8 @@ near.nodes[0];
 ```
 
 `paths` is the number of edges that lead to the node in the step that found it. Within a step the nodes with the most
-paths come first. A node comes back once, at the step that first reached it, and a start key never comes back.
+paths come first; nodes with the same number come in an order that is always the same (sorted by key in the result).
+A node comes back once, at the step that first reached it, and a start key never comes back.
 
 Three limits keep a walk small:
 
@@ -115,7 +116,9 @@ Three limits keep a walk small:
 | `maxDegree` | 1,000 | A node with more edges than this is returned but not followed. It is listed in `stopped`. |
 
 `maxDegree` matters most. When half of your documents point to one node, that node says little about any of them, and a
-walk through it would reach everything.
+walk through it would reach everything. Edges that a replace or a delete has hidden do not count. There is one
+exception: when a segment holds more than four times `maxDegree` edges into a node, the walk does not read that list, and
+counts its hidden edges too until the next compaction.
 
 ### Edges over several indexes
 
@@ -145,19 +148,19 @@ edges, and one node that 50,000 documents point to. The targets are random, whic
 
 | One index | Warm | Cold, nearby store | Cold, bucket | Requests |
 |---|---:|---:|---:|---:|
-| Counts of the node with 50,000 edges | 0.02 ms | 13 ms | 69 ms | 3 |
-| Its first 100 edges | 0.1 ms | 23 ms | 131 ms | 6 |
-| Edges of 100 documents | 6 ms | 96 ms | 556 ms | 760 |
-| 1 step from 100 documents | 1.5 ms | 30 ms | 175 ms | 162 |
-| 2 steps from 100 documents | 13 ms | 114 ms | 639 ms | 848 |
-| 2 steps, both directions | 14 ms | 93 ms | 516 ms | 669 |
+| Counts of the node with 50,000 edges | 0.01 ms | 13 ms | 71 ms | 3 |
+| Its first 100 edges | 0.1 ms | 24 ms | 137 ms | 6 |
+| Edges of 100 documents | 5 ms | 101 ms | 568 ms | 742 |
+| 1 step from 100 documents | 2 ms | 38 ms | 210 ms | 171 |
+| 2 steps from 100 documents | 14 ms | 220 ms | 1,206 ms | 1,512 |
+| 2 steps, both directions | 17 ms | 232 ms | 1,241 ms | 1,575 |
 
 | 2 steps from 100 documents | Warm | Cold, nearby store | Cold, bucket | Requests |
 |---|---:|---:|---:|---:|
-| One index | 13 ms | 114 ms | 639 ms | 848 |
-| One index with 10 later writes, not compacted | 33 ms | 220 ms | 1,165 ms | 1,582 |
-| The same documents over 11 indexes | 78 ms | 165 ms | 616 ms | 5,556 |
-| 11 indexes, 32 MB of memory for each segment | 55 ms | 160 ms | 623 ms | 5,556 |
+| One index | 14 ms | 220 ms | 1,206 ms | 1,512 |
+| One index with 10 later writes, not compacted | 29 ms | 232 ms | 1,195 ms | 1,545 |
+| The same documents over 11 indexes | 80 ms | 134 ms | 485 ms | 4,544 |
+| 11 indexes, 32 MB of memory for each segment | 46 ms | 141 ms | 493 ms | 4,544 |
 
 What to do with these numbers:
 
@@ -178,6 +181,9 @@ Edges cost a search nothing: no search reads them.
 - **Old SDKs refuse an index with edges.** The first write of edges puts a feature flag in the manifest. An SDK that
   does not know edges stops with a clear error, because it would lose them in a compaction. Update every
   reader and writer first.
+- **A key with edges keeps its id.** This matters only when you give `ids` and `keys` together. In an index with edges,
+  such an upsert is refused (400) when a key already names another id: the edges of the old id would stay on the key.
+  Give the keys alone, or delete the document first. With `scope: "lexical"` each key must already name its id.
 - **Edges are not ranked and not searched.** `search` does not look at them. Give the result of `traverse` to your own
   ranking.
 - **No edge has a weight.** Put a number in `meta` if you need one, and read it yourself.
@@ -214,14 +220,17 @@ ordinal. A walk goes from segment to segment with the hashes and reads names onl
 returns. Two names with the same hash would be one node to a walk; at 10 million nodes the chance that any two share
 one is about 1 in 370,000. `others` works in the same way: the segments of all the indexes are one list.
 
-Every read asks all segments side by side and joins the answers, so the result does not depend on how many
-segments there are. A full compaction makes it one segment again.
+The hash also decides which nodes a limit keeps when they have the same number of paths. So the result does not depend
+on how many segments there are, and a compaction does not change it. This costs a read of the hash column, also in an
+index with one segment. It is about half of the time of a cold walk there.
+
+Every read asks all segments side by side and joins the answers. A full compaction makes it one segment again.
 
 ### A walk, read by read
 
 Each step is a few rounds: the entries of the nodes, then the long lists, then the hashes of the nodes that they name.
 A walk touches many small places, so the SDKs join ranges that are near each other until a round is about 64 reads for a
-segment, as long as the bytes stay within twice what was asked for, or 512 KiB.
+segment, as long as the bytes stay within twice what was asked for, or 4 MiB.
 
 ### Edges are a third side of a document
 

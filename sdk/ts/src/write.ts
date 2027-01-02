@@ -365,6 +365,8 @@ export function checkStrings(name: "texts" | "metas", a: readonly unknown[] | nu
 	}
 }
 
+const movedKey = (key: string, id: number | undefined) => `the index has edges, and a key with edges keeps its id: ${JSON.stringify(key)} ${id === undefined ? "names no document (write it whole first)" : `names id ${id}`}; give keys without ids, or delete the document first`;
+
 /** The edges of a batch, checked here so that a bad one is a 400 and not a failed commit. */
 function checkEdges(edges: UpsertInput["edges"], keys: readonly string[] | null, n: number): (readonly Edge[])[] | null {
 	if (edges === undefined) return null;
@@ -779,7 +781,17 @@ export async function upsert(ctx: WriterContext, inputIn: UpsertInput): Promise<
 					st.idsRev = rev;
 				}
 				nextId = baseNext + st.allocated; // the allocation took the next ids of this head
-			} else for (const id of batch.ids) if (id >= nextId) nextId = id + 1;
+			} else {
+				for (const id of batch.ids) if (id >= nextId) nextId = id + 1;
+				if (batch.keys && scope !== "dense" && manifest.features?.includes(FEATURE_EDGES) && st.idsRev !== rev) {
+					// An edge starts at a key and is hidden by the id it was written with. A key that moves to another
+					// id would keep the edges of the old one, and nothing could hide them any more.
+					const found = await ctx.resolveKeys(manifest, batch.keys);
+					const moved = batch.keys.find((k, i) => (scope === "lexical" ? found.get(k) !== batch.ids[i] : found.has(k) && found.get(k) !== batch.ids[i]));
+					if (moved !== undefined) throw new ThreadError(movedKey(moved, found.get(moved)), 400);
+					st.idsRev = rev;
+				}
+			}
 			if (scope === "lexical" && st.attrsRev !== rev) {
 				// Absent attrs keep the live word; in a dense generation a changed word is refused, since the dense
 				// entry (where vector filters test it) keeps the old one.
@@ -972,7 +984,7 @@ export async function compactSegments(ctx: WriterContext, opts: { maxInputBytes?
 			const tombSets = allSets.filter((t) => t.rev <= addedRev);
 			const tomb = tombSets.length ? buildTombState(tombSets) : null;
 			const tombBufs = segs.map((s) => (tomb ? tombForSegment(tomb, s.addedRev) : new Uint8Array(0)));
-			const edgeBufs = segs.map((s) => (tomb ? tombForEdges(tomb, s.addedRev) : new Uint8Array(0)));
+			const edgeBufs = segs.map((s) => (tomb && s.edges ? tombForEdges(tomb, s.addedRev) : new Uint8Array(0)));
 			// A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and nothing
 			// says any more that it is absent: do not merge the run when an older copy before it is live. A run from the
 			// oldest segment has nothing before it. The answer can change with the head, so a retry asks again.

@@ -11,14 +11,16 @@ from source, runs every check and publishes.
   alone. `neighbors` gives the edges out of or into a key, `edgeCounts` their number by type with one small read,
   also for a node with a million of them, and `traverse` walks up to 8 steps from many keys,
   over one index or several (`others`). They are in a new `edges` section of the segments, about 11 bytes for each edge with both directions. Two steps from 100 keys
-  take 13 ms on an open index of 5 million edges, and 78 ms with the same edges over 11 indexes. A search reads none of it
+  take 14 ms on an open index of 5 million edges, and 80 ms with the same edges over 11 indexes. A search reads none of it
   ([docs/edges.md](docs/edges.md)).
 - **An index with edges needs this version everywhere.** The first write of edges adds the feature `"edges"` to
   the manifest, and older SDKs refuse that index. An index without edges does not change: every SDK reads
   and writes it as before, with the same bytes.
 - **For a program that merges segments itself** (`merge_segments` of the wasm module, `thread seg merge`): a segment with
   edges needs the hidden ids of its edges too, and a merge without them is refused.
-- The wasm module grows from 865 KB to 1,120 KB.
+- **In an index with edges, a key keeps its id.** An upsert that gives `ids` and `keys` is refused when a key already
+  names another id. An upsert with keys alone does not change.
+- The wasm module grows from 865 KB to 1,134 KB.
 
 ## 0.2.17 (2026-12-29)
 

@@ -37,6 +37,8 @@ pub const PLAN_GAP: u64 = 4096;
 pub const MAX_LIST_KEYS: usize = 10_000;
 /// Fetch rounds per call before a segment call gives up.
 const MAX_ROUNDS: usize = 8;
+/// The same for a read over the edges: a page of a long list can have to pass many hidden edges.
+const EDGE_MAX_ROUNDS: usize = 24;
 /// About how many reads one round over the edges of a segment makes ([`coalesce_to`]).
 const EDGE_ROUND_READS: usize = 64;
 /// Bytes beyond the resident parts a segment keeps before it evicts them.
@@ -79,12 +81,12 @@ fn coalesce(ranges: &[Range], max_gap: u64) -> Vec<Range> {
 }
 
 /// [`coalesce`] with a wider gap while there are more than `max` ranges: a round of hundreds of small reads waits for
-/// the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KiB). The
+/// the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 4 MiB). The
 /// TypeScript reader has the same rule.
 fn coalesce_to(ranges: &[Range], max: usize) -> Vec<Range> {
     let total = |rs: &[Range]| rs.iter().map(|r| r.len).sum::<u64>();
     let mut out = coalesce(ranges, PLAN_GAP);
-    let most = (2 * total(&out)).max(512 * 1024);
+    let most = (2 * total(&out)).max(4 * 1024 * 1024);
     let mut gap = PLAN_GAP * 2;
     while out.len() > max {
         let wider = coalesce(&out, gap);
@@ -533,6 +535,11 @@ impl LexSegment {
         max_ranges: Option<usize>,
         f: impl Fn(&Held) -> Step<T>,
     ) -> Result<T> {
+        let most = if max_ranges.is_some() {
+            EDGE_MAX_ROUNDS
+        } else {
+            MAX_ROUNDS
+        };
         let mut round = 0;
         loop {
             let step = {
@@ -547,9 +554,9 @@ impl LexSegment {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
                 Err(Stop::Missing(ranges)) => {
-                    if round >= MAX_ROUNDS {
+                    if round >= most {
                         return Err(Error::corrupt(format!(
-                            "{}: still missing {} range(s) after {MAX_ROUNDS} rounds",
+                            "{}: still missing {} range(s) after {most} rounds",
                             self.key,
                             ranges.len()
                         )));

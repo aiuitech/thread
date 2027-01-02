@@ -335,7 +335,6 @@ pub(crate) async fn traverse(
     let mut io = LexIo::default();
     let mut walk = Traversal::new(
         &keys,
-        segs.len(),
         core::TraverseOptions {
             steps: opts.steps,
             limit: opts.limit,
@@ -346,8 +345,15 @@ pub(crate) async fn traverse(
     loop {
         let frontier = walk.frontier().to_vec();
         let names: Vec<&str> = frontier.iter().map(String::as_str).collect();
-        for s in ask(&segs, &mut io, true, |e, _| {
-            e.starts(&names, directions, kinds.as_deref())
+        for s in ask(&segs, &mut io, true, |e, i| {
+            let hidden = segs[i].1.as_deref();
+            e.starts(
+                &names,
+                directions,
+                kinds.as_deref(),
+                hidden,
+                opts.max_degree,
+            )
         })
         .await?
         {
@@ -355,10 +361,9 @@ pub(crate) async fn traverse(
         }
         let follow = walk.follow();
         let names: Vec<&str> = follow.iter().map(String::as_str).collect();
-        let hashed = walk.hashed();
         let reached = ask(&segs, &mut io, true, |e, i| {
             let hidden = segs[i].1.as_deref();
-            e.reach(&names, directions, kinds.as_deref(), hidden, hashed)
+            e.reach(&names, directions, kinds.as_deref(), hidden)
         })
         .await?;
         for (i, r) in reached.iter().enumerate() {

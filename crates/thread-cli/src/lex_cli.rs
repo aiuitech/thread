@@ -19,14 +19,15 @@
 //! any JSON value stored as its text). Field names change with `--id-field` etc. `thread <command> --help` prints
 //! each command's options; `USAGE` the overview.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
-use thread_core::edges::{traverse, Direction, TraverseOptions};
+use thread_core::edges::{traverse, Direction, Edge, Edges, TraverseOptions};
 use thread_core::lex::{Lengths, LexParams, QueryTerm, Stats};
 use thread_core::segment::{self, MergeInput, Segment, SegmentBuilder, SegmentOptions};
+use thread_core::source::ByteSource;
 use thread_core::tokenize::{Tokenizer, TokenizerConfig};
 use thread_core::tomb::Tombstones;
 use thread_core::topk::Hit;
@@ -47,7 +48,7 @@ impl Args {
             if let Some(name) = a.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
                     flags.insert(k.to_string(), v.to_string());
-                } else if matches!(name, "no-docs" | "with-docs" | "help")
+                } else if matches!(name, "no-docs" | "with-docs" | "help" | "list" | "counts")
                     || args.get(i + 1).is_none_or(|n| n.starts_with("--"))
                 {
                     // boolean flags, and value flags given without a value (`--text` at the end
@@ -146,6 +147,28 @@ fn meta_string(v: &Value) -> String {
     }
 }
 
+/// The `edges` of a row: `[{"type": .., "target": .., "meta"?: ..}, ..]`.
+fn edges_of(v: &Value) -> Result<Vec<Edge<'_>>, String> {
+    let rows = match v.get("edges") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(rows)) => rows,
+        Some(_) => return err("`edges` must be a list"),
+    };
+    rows.iter()
+        .map(|e| {
+            let part = |k: &str| e.get(k).and_then(Value::as_str);
+            let (Some(kind), Some(target)) = (part("type"), part("target")) else {
+                return err("an edge needs a `type` and a `target`, both strings");
+            };
+            let meta = match e.get("meta") {
+                None | Some(Value::Null) => "",
+                Some(m) => m.as_str().ok_or("the `meta` of an edge must be a string")?,
+            };
+            Ok(Edge { kind, target, meta })
+        })
+        .collect()
+}
+
 pub fn build(a: &Args) -> Result<Value, String> {
     let t0 = Instant::now();
     let out = a.get("out").ok_or("--out <file.thread> is required")?;
@@ -211,6 +234,13 @@ pub fn build(a: &Args) -> Result<Value, String> {
             Some(Value::String(k)) => Some(k.clone()),
             Some(_) => return err(format!("{docs_path}:{}: {key_f:?} must be a string", i + 1)),
         };
+        let at = |e: &dyn std::fmt::Display| format!("{docs_path}:{}: {e}", i + 1);
+        let edges = edges_of(&v).map_err(|e| at(&e))?;
+        if !edges.is_empty() && (chunking || key.is_none() || !opts.keys) {
+            return err(at(
+                &"edges need --keys and a key for the document, and no chunks",
+            ));
+        }
         if chunking {
             let whole = text.unwrap_or_default();
             for c in crate::chunk::chunk_text(&whole, chunk_words, chunk_overlap)? {
@@ -225,7 +255,10 @@ pub fn build(a: &Args) -> Result<Value, String> {
             }
         } else {
             b.add_keyed(id, key.as_deref(), text.as_deref(), meta.as_deref(), attrs)
-                .map_err(|e| format!("{docs_path}:{}: {e}", i + 1))?;
+                .map_err(|e| at(&e))?;
+            if let (Some(key), false) = (&key, edges.is_empty()) {
+                b.add_edges(id, key, &edges).map_err(|e| at(&e))?;
+            }
         }
         rows += 1;
     }
@@ -368,7 +401,62 @@ pub fn keys(a: &Args) -> Result<Value, String> {
     Ok(Value::Object(o))
 }
 
-/// The nodes around the nodes `--node a,b` over the `edges` sections of one or more segments.
+/// The edges of each node, in (type, key) order, joined over the segments.
+fn list_edges(
+    inputs: &[(&Edges<impl ByteSource>, Option<&Tombstones>)],
+    nodes: &[&str],
+    direction: Direction,
+    types: Option<&[&str]>,
+    after: Option<(&str, &str)>,
+    limit: usize,
+) -> Result<Value, String> {
+    let pages = (inputs.iter())
+        .map(|(e, hidden)| e.neighbors(nodes, direction, types, after, limit, *hidden))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut out = Map::new();
+    for (i, node) in nodes.iter().enumerate() {
+        // Each page has the first `limit` of its segment, so the first `limit` of all are among them.
+        let mut edges: Vec<_> = pages.iter().flat_map(|p| &p[i].edges).collect();
+        edges.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        let more = edges.len() > limit || pages.iter().any(|p| p[i].more);
+        let rows: Vec<Value> = (edges.iter().take(limit))
+            .map(|e| match e.meta.as_str() {
+                "" => json!({"type": e.kind, "key": e.name}),
+                m => json!({"type": e.kind, "key": e.name, "meta": m}),
+            })
+            .collect();
+        out.insert(node.to_string(), json!({"edges": rows, "more": more}));
+    }
+    Ok(Value::Object(out))
+}
+
+/// The number of edges of each node by type, without the hidden ones.
+fn count_edges(
+    inputs: &[(&Edges<impl ByteSource>, Option<&Tombstones>)],
+    nodes: &[&str],
+) -> Result<Value, String> {
+    let mut sums = vec![[BTreeMap::<String, u64>::new(), BTreeMap::new()]; nodes.len()];
+    for (e, hidden) in inputs {
+        let counts = e.counts(nodes, *hidden, true).map_err(|e| e.to_string())?;
+        for (sum, c) in sums.iter_mut().zip(counts) {
+            let Some(c) = c else { continue };
+            for (side, rows) in sum.iter_mut().zip([c.out, c.inn]) {
+                for (kind, n) in rows {
+                    *side.entry(kind).or_default() += u64::from(n);
+                }
+            }
+        }
+    }
+    let rows = nodes.iter().zip(sums);
+    Ok(rows
+        .map(|(n, [out, inn])| (n.to_string(), json!({"out": out, "in": inn})))
+        .collect::<Map<_, _>>()
+        .into())
+}
+
+/// The nodes around the nodes `--node a,b` over the `edges` sections of one or more segments, or with `--list` and
+/// `--counts` the edges of these nodes.
 pub fn edges(a: &Args) -> Result<Value, String> {
     let t0 = Instant::now();
     let segs = open_all(&a.positional)?;
@@ -409,6 +497,29 @@ pub fn edges(a: &Args) -> Result<Value, String> {
         ..TraverseOptions::default()
     };
     let types = list("types");
+    let elapsed = || t0.elapsed().as_secs_f64() * 1000.0;
+    if a.flag("counts") {
+        return Ok(json!({"counts": count_edges(&inputs, &nodes)?, "elapsed_ms": elapsed()}));
+    }
+    if a.flag("list") {
+        let &[direction] = directions else {
+            return err("--list: --direction is out or in");
+        };
+        let after = match (a.get("after-type"), a.get("after-key")) {
+            (Some(t), Some(k)) if nodes.len() == 1 => Some((t, k)),
+            (None, None) => None,
+            _ => return err("--after-type and --after-key go together, with one node"),
+        };
+        let edges = list_edges(
+            &inputs,
+            &nodes,
+            direction,
+            types.as_deref(),
+            after,
+            opts.limit,
+        )?;
+        return Ok(json!({"edges": edges, "elapsed_ms": elapsed()}));
+    }
     let r =
         traverse(&inputs, &nodes, directions, types.as_deref(), opts).map_err(|e| e.to_string())?;
     let way = |d| match d {
@@ -421,9 +532,7 @@ pub fn edges(a: &Args) -> Result<Value, String> {
     let stopped: Vec<Value> = (r.stopped.iter())
         .map(|(k, n)| json!({"key": k, "edges": n}))
         .collect();
-    Ok(
-        json!({"nodes": found, "stopped": stopped, "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0}),
-    )
+    Ok(json!({"nodes": found, "stopped": stopped, "elapsed_ms": elapsed()}))
 }
 
 struct Opened {
@@ -636,7 +745,7 @@ pub const USAGE: &str = "  thread seg build   --out seg.thread --docs docs.jsonl
   thread seg search  --text \"query\" [--k 10] [--with-docs] [--tombstones a.u32,-] seg.thread [more ...]
   thread seg merge   --out base.thread [--tombstones ...] seg.thread [more ...]   compact segments into one
   thread seg keys    [--get k1,k2] [--prefix p --after k --limit n] [--tombstones ...] seg.thread [more ...]
-  thread seg edges   --node k1,k2 [--direction out|in|both] [--steps n] [--tombstones ...] seg.thread [more ...]
+  thread seg edges   --node k1,k2 [--list|--counts|--steps n] [--direction out|in|both] seg.thread [more ...]
   thread tokenize    [--tokenizer json|file] \"text\" [\"text\" ...]      the index's tokenizer
   thread chunk       [--words 200] [--overlap 0] [--file path] [\"text\" ...]  flat word-window chunks of a text
   (every command prints one JSON object on stdout; `thread <command> --help` lists its options)";
@@ -667,7 +776,8 @@ THREADIX container an upsert writes to idx/{gen}/seg/{seq}.thread. Prints {path,
   --out <file>             the segment to write (required)
   --docs <file.jsonl>      one JSON object per line (required): an integer `id` in [0, 2^32 - 1), a `text`
                            (string; absent = an empty document) and an optional `meta` (a string, or any JSON
-                           value stored as its text); blank lines are skipped
+                           value stored as its text); blank lines are skipped. With --keys, `edges` links the document:
+                           [{\"type\": \"cites\", \"target\": \"another key\", \"meta\": \"optional\"}] (docs/edges.md)
   --id-field <name>        the id field (default `id`)
   --text-field <name>      the text field (default `text`)
   --meta-field <name>      the metadata field (default `meta`)
@@ -721,6 +831,10 @@ The nodes that the edges of one or more segments lead to from the given nodes, s
 {nodes: [{key, step, paths, via: {key, type, direction}}], stopped: [{key, edges}]}.
 
   --node <k1,k2>           the nodes to start from (required)
+  --list                   the edges of the nodes instead: {edges: {node: {edges: [{type, key, meta?}], more}}}, in the
+                           order of type and key, --limit for each node; for the next page of one node give the last edge:
+                           --after-type <t> --after-key <k>
+  --counts                 their number by type instead, without hidden edges: {counts: {node: {out, in}}}
   --direction out|in|both  follow the edges that start at a node (default), that point to it, or both
   --types <a,b>            only edges of these types
   --steps <n>              steps from the start (default 1)
@@ -808,5 +922,46 @@ fn run_json(cmd: &str, rest: &[String]) -> Result<Value, String> {
             }
         }
         other => err(format!("unknown command {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Args {
+        Args::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_built_segment_lists_counts_and_pages_its_edges() {
+        let dir = std::env::temp_dir().join(format!("thread-cli-edges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let (docs, seg) = (at("d.jsonl"), at("s.thread"));
+        let rows = [
+            r#"{"id":1,"key":"a","text":"one","edges":[{"type":"cites","target":"b","meta":"line 4"}]}"#,
+            r#"{"id":2,"key":"b","text":"two","edges":[{"type":"cites","target":"b"}]}"#,
+        ];
+        std::fs::write(&docs, rows.join("\n")).unwrap();
+        build(&args(&["--out", &seg, "--docs", &docs, "--keys"])).unwrap();
+        let e = build(&args(&["--out", &seg, "--docs", &docs])).unwrap_err();
+        assert!(e.contains("d.jsonl:1: edges need --keys"), "{e}");
+
+        // `--list` and `--counts` take no value, so the file after them is the segment.
+        let out = edges(&args(&["--node", "a", "--list", &seg])).unwrap();
+        let want = json!([{"type": "cites", "key": "b", "meta": "line 4"}]);
+        assert_eq!(out["edges"]["a"], json!({"edges": want, "more": false}));
+        let page = ["--node", "b", "--direction", "in", "--limit", "1", "--list"];
+        let first = edges(&args(&[&page[..], &[&seg]].concat())).unwrap();
+        assert_eq!(first["edges"]["b"]["edges"][0]["key"], "a");
+        assert_eq!(first["edges"]["b"]["more"], true);
+        let after = ["--after-type", "cites", "--after-key", "a", &seg];
+        let second = edges(&args(&[&page[..], &after].concat())).unwrap();
+        assert_eq!(second["edges"]["b"]["edges"][0]["key"], "b");
+        let counts = edges(&args(&["--node", "b", "--counts", &seg])).unwrap();
+        let want = json!({"out": {"cites": 1}, "in": {"cites": 2}});
+        assert_eq!(counts["counts"]["b"], want);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

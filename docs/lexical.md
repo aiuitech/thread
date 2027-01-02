@@ -390,7 +390,7 @@ thread seg build --out seg.thread --docs docs.jsonl [--tokenizer '{"stemmer":nul
 thread seg inspect seg.thread
 thread seg search --text "deploy failed" --k 10 --with-docs [--tombstones dead.u32,-] seg.thread older.thread
 thread seg keys --get "s3://b/a,s3://b/c" --prefix "s3://b/" [--after k] [--limit 100] seg1.thread seg2.thread
-thread seg edges --node "s3://b/a" [--direction out|in|both] [--steps 2] [--types cites] seg1.thread seg2.thread
+thread seg edges --node "s3://b/a" [--direction out|in|both] [--steps 2] [--types cites] seg1.thread seg2.thread   # or --list, --counts
 thread seg merge --out base.thread [--tombstones a.u32,b.u32] [--edge-tombstones c.u32,d.u32] seg1.thread seg2.thread
 thread tokenize [--tokenizer '{"identifiers":"both"}'] "INC-12345 failed"
 thread chunk [--words 200] [--overlap 0] [--file report.txt] "a long text ..."    # flat word windows, see chunking.md
@@ -398,7 +398,7 @@ thread seg build --out seg.thread --docs docs.jsonl --chunk-words 200 --chunk-ov
 ```
 
 `docs.jsonl` is one object per line with an integer `id`, a `text`, an optional `attrs` (the u32 attribute word),
-an optional `meta` (a string, or any JSON value stored as its text) and, with `--keys`, a string `key`. A segment file built here is byte-for-byte what an upsert writes, so a corpus can be
+an optional `meta` (a string, or any JSON value stored as its text) and, with `--keys`, a string `key` and its `edges` (`[{"type", "target", "meta"}]`). A segment file built here is byte-for-byte what an upsert writes, so a corpus can be
 indexed locally and uploaded as `idx/{gen}/seg/base.0.thread` with a matching `segments` entry in rev 0.
 
 ## Not done

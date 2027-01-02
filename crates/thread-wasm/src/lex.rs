@@ -1369,27 +1369,29 @@ impl SegmentReader {
         names: Vec<String>,
         directions: u32,
         kinds: Option<Vec<String>>,
+        tomb: &[u8],
+        max_degree: u32,
     ) -> Result<EdgeStarts, JsValue> {
         let ds = directions_of(directions)?;
+        let tomb = Tombstones::from_bytes(tomb).map_err(|e| arg_error(e.to_string()))?;
         let (names, kinds) = (str_refs(&names), kinds.as_deref().map(str_refs));
-        self.with_edges(|e| e.starts(&names, ds, kinds.as_deref()))
+        self.with_edges(|e| e.starts(&names, ds, kinds.as_deref(), Some(&tomb), max_degree))
             .map(EdgeStarts)
     }
 
     /// Step 2: the nodes one edge away from the names, without the edges of the documents in
-    /// `tomb`. `hashed` is that of the walk.
+    /// `tomb`.
     pub fn edges_reach(
         &mut self,
         names: Vec<String>,
         directions: u32,
         kinds: Option<Vec<String>>,
         tomb: &[u8],
-        hashed: bool,
     ) -> Result<EdgeReached, JsValue> {
         let ds = directions_of(directions)?;
         let tomb = Tombstones::from_bytes(tomb).map_err(|e| arg_error(e.to_string()))?;
         let (names, kinds) = (str_refs(&names), kinds.as_deref().map(str_refs));
-        self.with_edges(|e| e.reach(&names, ds, kinds.as_deref(), Some(&tomb), hashed))
+        self.with_edges(|e| e.reach(&names, ds, kinds.as_deref(), Some(&tomb)))
             .map(EdgeReached)
     }
 
@@ -1438,7 +1440,6 @@ impl EdgeWalk {
     #[wasm_bindgen(constructor)]
     pub fn new(
         seeds: Vec<String>,
-        segments: u32,
         steps: u32,
         limit: u32,
         max_frontier: u32,
@@ -1451,11 +1452,8 @@ impl EdgeWalk {
             max_degree,
         };
         EdgeWalk {
-            t: Traversal::new(&str_refs(&seeds), segments as usize, opts),
+            t: Traversal::new(&str_refs(&seeds), opts),
         }
-    }
-    pub fn hashed(&self) -> bool {
-        self.t.hashed()
     }
     pub fn frontier(&self) -> Vec<String> {
         self.t.frontier().to_vec()

@@ -116,7 +116,7 @@ fn walk(
         steps,
         ..TraverseOptions::default()
     };
-    let mut t = Traversal::new(seeds, parts.len(), opts);
+    let mut t = Traversal::new(seeds, opts);
     let mut total = (0u32, 0usize, 0u64);
     macro_rules! each {
         ($f:expr) => {{
@@ -137,13 +137,12 @@ fn walk(
     loop {
         let front: Vec<String> = t.frontier().to_vec();
         let names: Vec<&str> = front.iter().map(String::as_str).collect();
-        for s in each!(|_, e: &Edges<&Prefetched>| e.starts(&names, ds, None)) {
+        for s in each!(|_, e: &Edges<&Prefetched>| e.starts(&names, ds, None, None, 1000)) {
             t.add_starts(&s);
         }
         let follow = t.follow();
         let names: Vec<&str> = follow.iter().map(String::as_str).collect();
-        let hashed = t.hashed();
-        for (i, r) in each!(|_, e: &Edges<&Prefetched>| e.reach(&names, ds, None, None, hashed))
+        for (i, r) in each!(|_, e: &Edges<&Prefetched>| e.reach(&names, ds, None, None))
             .iter()
             .enumerate()
         {

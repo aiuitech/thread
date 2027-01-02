@@ -2376,6 +2376,32 @@ impl Writer {
                         next_id = u64::from(id) + 1;
                     }
                 }
+                let features = head.json.get("features").and_then(JsonValue::as_array);
+                let has_edges =
+                    features.is_some_and(|f| f.iter().any(|f| f.as_str() == Some(EDGES)));
+                if let Some(ks) = b
+                    .keys
+                    .clone()
+                    .filter(|_| has_edges && scope != UpsertScope::Dense && ids_rev != Some(rev))
+                {
+                    // An edge starts at a key and is hidden by the id it was written with. A key that moves to another
+                    // id would keep the edges of the old one, and nothing could hide them any more.
+                    let found = self.index(&mut head).await?.resolve_keys(&ks).await?;
+                    for (k, id) in ks.iter().zip(&b.ids) {
+                        let names = match found.get(k) {
+                            Some(was) if was != id => format!("names id {was}"),
+                            None if scope == UpsertScope::Lexical => {
+                                "names no document (write it whole first)".into()
+                            }
+                            _ => continue,
+                        };
+                        return Err(Error::invalid(format!(
+                            "the index has edges, and a key with edges keeps its id: {} {names}; give keys without ids, or delete the document first",
+                            JsonValue::string(k.as_str()).to_json()
+                        )));
+                    }
+                    ids_rev = Some(rev);
+                }
             }
             if scope == UpsertScope::Lexical && attrs_rev != Some(rev) {
                 let has_dense = head.manifest.has_dense();
@@ -2878,7 +2904,10 @@ impl Writer {
                     .collect();
                 let edge_skips: Vec<Option<Arc<Tombstones>>> = segs
                     .iter()
-                    .map(|s| tomb.for_edges(f(s, "addedRev") as u64))
+                    .map(|s| match s.get("edges").and_then(JsonValue::as_bool) {
+                        Some(true) => tomb.for_edges(f(s, "addedRev") as u64),
+                        _ => None,
+                    })
                     .collect();
                 // A set up to addedRev can hide the newest copy of a key too. The merge then leaves the key out, and
                 // nothing says any more that it is absent: do not merge the run when an older copy before it is live. A

@@ -51,11 +51,15 @@ def coalesce(ranges: Iterable[tuple[int, int]], max_gap: int = PLAN_GAP) -> list
     return [(o, n) for o, n in out]
 
 
+#: Most rounds of one read over the edges of a segment: a page of a long list can have to pass many hidden edges.
+EDGE_MAX_ROUNDS = 24
+
+
 def coalesce_to(ranges: Iterable[tuple[int, int]], most_ranges: int) -> list[tuple[int, int]]:
     """`coalesce` with a wider gap while there are more than `most_ranges`: a round of hundreds of small reads waits
-    for the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KiB)."""
+    for the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 4 MiB)."""
     out = coalesce(ranges)
-    most = max(2 * sum(n for _, n in out), 512 * 1024)
+    most = max(2 * sum(n for _, n in out), 4 * 1024 * 1024)
     gap = PLAN_GAP * 2
     while len(out) > most_ranges:
         wider = coalesce(out, gap)
@@ -186,13 +190,14 @@ class LexSegment:
             most_ranges: int | None = None, keep: bool = False) -> T:
         """Calls `fn` until it stops raising `MissingRanges`, fetching what it asks for (in about `most_ranges` reads
         a round, `coalesce_to`). `keep`: hold the bytes over the budget too, until the next `trim`."""
+        most_rounds = EDGE_MAX_ROUNDS if most_ranges else self.max_rounds
         round = 0
         while True:
             try:
                 v = fn()
             except MissingRanges as e:
-                if round >= self.max_rounds:
-                    raise ThreadError(f"{self.key}: still missing {len(e.ranges)} range(s) after {self.max_rounds} rounds") from e
+                if round >= most_rounds:
+                    raise ThreadError(f"{self.key}: still missing {len(e.ranges)} range(s) after {most_rounds} rounds") from e
                 self._fetch(coalesce_to(e.ranges, most_ranges) if most_ranges else e.ranges, io, trace, resident)
                 round += 1
                 continue

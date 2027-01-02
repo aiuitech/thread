@@ -82,14 +82,18 @@ export function coalesce(ranges: readonly Range[], maxGap = PLAN_GAP): Range[] {
 	return out;
 }
 
+/** Most rounds of one read over the edges of a segment. */
+const EDGE_MAX_ROUNDS = 24;
+
 /**
  * `coalesce` with a wider gap while there are more than `max` ranges: a round of hundreds of small reads waits for
- * the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 512 KB).
+ * the connections, not for the bytes. It stops before the bytes pass twice those asked for (or 4 MB: ids and hashes
+ * are small and far apart).
  */
 export function coalesceTo(ranges: readonly Range[], max: number): Range[] {
 	const total = (rs: readonly Range[]) => rs.reduce((n, r) => n + r.len, 0);
 	let out = coalesce(ranges);
-	const most = Math.max(2 * total(out), 512 * 1024);
+	const most = Math.max(2 * total(out), 4 * 1024 * 1024);
 	for (let gap = PLAN_GAP * 2; out.length > max; gap *= 2) {
 		const wider = coalesce(out, gap);
 		if (total(wider) > most) break;
@@ -459,8 +463,13 @@ export class LexSegment {
 		io.rounds += 1;
 	}
 
-	/** Calls `fn` until it stops throwing `MissingRanges`, fetching what it asks for (in about `maxRanges` reads, see `coalesceTo`). */
+	/**
+	 * Calls `fn` until it stops throwing `MissingRanges`, fetching what it asks for. `maxRanges`: a read over the
+	 * edges, in about that many reads a round (`coalesceTo`) and in more rounds (a page of a long list can have to pass
+	 * many hidden edges).
+	 */
 	async run<T>(fn: () => T, io: LexIo, trace?: BlobTrace, resident = false, skipTrim = false, signal?: { aborted: boolean }, maxRanges?: number): Promise<T> {
+		const most = maxRanges ? EDGE_MAX_ROUNDS : this.maxRounds;
 		for (let round = 0; ; round++) {
 			if (signal?.aborted) throw new ThreadError("aborted");
 			try {
@@ -469,7 +478,7 @@ export class LexSegment {
 				return v;
 			} catch (e) {
 				if (!isMissingRanges(e)) throw e;
-				if (round >= this.maxRounds) throw new ThreadError(`${this.ref.key}: still missing ${e.ranges.length} range(s) after ${this.maxRounds} rounds`);
+				if (round >= most) throw new ThreadError(`${this.ref.key}: still missing ${e.ranges.length} range(s) after ${most} rounds`);
 				await this.fetch(maxRanges ? coalesceTo(e.ranges, maxRanges) : e.ranges, io, trace, resident, undefined, signal);
 			}
 		}

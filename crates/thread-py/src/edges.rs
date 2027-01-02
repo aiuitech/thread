@@ -58,7 +58,6 @@ impl EdgeWalk {
     #[new]
     fn new(
         seeds: Vec<String>,
-        segments: usize,
         steps: u32,
         limit: usize,
         max_frontier: usize,
@@ -71,11 +70,8 @@ impl EdgeWalk {
             max_degree,
         };
         EdgeWalk {
-            t: Some(Traversal::new(&str_refs(&seeds), segments, opts)),
+            t: Some(Traversal::new(&str_refs(&seeds), opts)),
         }
-    }
-    fn hashed(&mut self) -> PyResult<bool> {
-        Ok(self.walk()?.hashed())
     }
     fn frontier(&mut self) -> PyResult<Vec<String>> {
         Ok(self.walk()?.frontier().to_vec())

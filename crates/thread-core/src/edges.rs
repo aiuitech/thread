@@ -813,8 +813,6 @@ pub struct Counts {
 pub struct Starts {
     /// The edges of each node in the directions and kinds asked for (0 without an entry).
     pub degrees: Vec<u32>,
-    /// Its ordinal (`None`: no entry).
-    pub ords: Vec<Option<u32>>,
 }
 
 /// What [`Edges::reach`] found in one segment.
@@ -827,7 +825,7 @@ pub struct Reached {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReachedNode {
-    /// The identity: [`name_hash`], or the ordinal when one segment answers alone.
+    /// The identity: [`name_hash`].
     pub key: u64,
     pub ord: u32,
     /// Edges that lead here from the start nodes.
@@ -1407,7 +1405,8 @@ impl<S: ByteSource> Edges<S> {
                         items.truncate(limit);
                         return Ok((items, more));
                     }
-                    take = take.saturating_mul(4);
+                    // Each time around is two rounds that wait for each other, so few and large ones.
+                    take = take.saturating_mul(16);
                 }
             };
             if let Some(l) = g.take(one())? {
@@ -1532,58 +1531,77 @@ impl<S: ByteSource> Edges<S> {
         Ok(out)
     }
 
-    /// The edges of each node in the given directions and kinds, as one number a node, counted like
-    /// [`Edges::counts`] without `exact`. One round.
+    /// The edges of each node in the given directions and kinds, as one number a node, without those
+    /// of `hidden` documents. Only a list of edges in that is longer than four times `max_degree` is
+    /// not read for that: its number can be too high. Rounds: the entries; with hidden documents,
+    /// the lists and then the ids of their sources, which [`Edges::reach`] needs too.
     pub fn starts(
         &self,
         names: &[&str],
         directions: &[Direction],
         filter: Option<&[&str]>,
+        hidden: Option<&Tombstones>,
+        max_degree: u32,
     ) -> Result<Starts, SourceError> {
+        let hidden = hidden.filter(|t| !t.is_empty());
         if self.nodes == 0 {
             return Ok(Starts {
                 degrees: vec![0; names.len()],
-                ords: vec![None; names.len()],
             });
         }
         let takes = match filter {
             Some(_) => self.kind_filter(&self.kinds()?, filter)?,
             None => None,
         };
+        let want = |k: u32| match &takes {
+            Some(t) => t.get(k as usize).copied().unwrap_or(false),
+            None => true,
+        };
+        let mut g = Gather::default();
         let mut out = Starts::default();
         for node in self.find(names)? {
             let mut n = 0u32;
-            if let Some(node) = &node {
-                for &d in directions {
-                    n = n.saturating_add(match (&takes, node.side(d)) {
-                        (_, Side::Empty) => 0,
-                        (None, Side::Inline { edges, .. } | Side::Spilled { edges, .. }) => *edges,
-                        (Some(t), _) => self
-                            .side_counts(node, d)?
-                            .iter()
-                            .filter(|(k, _)| t.get(*k as usize).copied().unwrap_or(false))
-                            .map(|(_, n)| n)
-                            .sum(),
-                    });
+            for &d in directions {
+                let Some(node) = &node else { break };
+                let gone = hidden.zip(node.id).is_some_and(|(t, id)| t.contains(id));
+                if d == Direction::Out && gone {
+                    continue;
                 }
+                let all = match (&takes, node.side(d)) {
+                    (_, Side::Empty) => 0,
+                    (None, Side::Inline { edges, .. } | Side::Spilled { edges, .. }) => *edges,
+                    (Some(_), _) => (self.side_counts(node, d)?.iter())
+                        .filter(|(k, _)| want(*k))
+                        .map(|(_, n)| n)
+                        .sum(),
+                };
+                n = n.saturating_add(match hidden {
+                    Some(t) if d == Direction::In && all > 0 && all / 4 <= max_degree => {
+                        let live = || -> Result<u32, SourceError> {
+                            let (items, _) = self.list(node, d, &want, (0, 0), usize::MAX)?;
+                            let live = self.live_sources(items.iter().map(|i| i.ord), t)?;
+                            Ok(items.iter().filter(|i| live.contains(&i.ord)).count() as u32)
+                        };
+                        g.take(live())?.unwrap_or(0)
+                    }
+                    _ => all,
+                });
             }
             out.degrees.push(n);
-            out.ords.push(node.map(|n| n.ord));
         }
+        g.done()?;
         Ok(out)
     }
 
     /// Every node one edge away from the start nodes, each once, with how many edges lead to it.
-    /// Names are not read. `hashed` gives the nodes the identity that other segments share (and
-    /// reads a column for it); else the identity is the ordinal. Rounds: the entries; the long
-    /// lists; the columns.
+    /// Names are not read: a node comes with its hash, which is its identity in every segment.
+    /// Rounds: the entries; the long lists; the columns.
     pub fn reach(
         &self,
         names: &[&str],
         directions: &[Direction],
         filter: Option<&[&str]>,
         hidden: Option<&Tombstones>,
-        hashed: bool,
     ) -> Result<Reached, SourceError> {
         let hidden = hidden.filter(|t| !t.is_empty());
         if self.nodes == 0 || names.is_empty() {
@@ -1629,7 +1647,7 @@ impl<S: ByteSource> Edges<S> {
             match nodes.last_mut() {
                 Some(n) if n.ord == ord => n.paths += 1,
                 _ => nodes.push(ReachedNode {
-                    key: ord as u64,
+                    key: 0,
                     ord,
                     paths: 1,
                     from,
@@ -1638,10 +1656,8 @@ impl<S: ByteSource> Edges<S> {
                 }),
             }
         }
-        if hashed {
-            let ords: Vec<u32> = nodes.iter().map(|n| n.ord).collect();
-            g.take(self.column(self.hashes, 8, &ords, |i, b| nodes[i].key = u64_at(b, 0)))?;
-        }
+        let ords: Vec<u32> = nodes.iter().map(|n| n.ord).collect();
+        g.take(self.column(self.hashes, 8, &ords, |i, b| nodes[i].key = u64_at(b, 0)))?;
         g.done()?;
         Ok(Reached { nodes, kinds })
     }
@@ -1727,7 +1743,7 @@ struct Candidate {
 /// 1. [`frontier`](Self::frontier): the names to start from. Ask every segment for their
 ///    [`Edges::starts`] and give each answer to [`add_starts`](Self::add_starts).
 /// 2. [`follow`](Self::follow): the names to follow. Ask every segment for [`Edges::reach`]
-///    (`hashed` from [`hashed`](Self::hashed)) and give each answer to [`absorb`](Self::absorb).
+///    and give each answer to [`absorb`](Self::absorb).
 /// 3. [`close_step`](Self::close_step), then for each segment the names of
 ///    [`wanted`](Self::wanted) to [`set_names`](Self::set_names).
 /// 4. [`next_step`](Self::next_step): whether there is another step.
@@ -1735,7 +1751,6 @@ struct Candidate {
 /// [`finish`](Self::finish) gives the result. [`traverse`] does all this over sources in memory.
 pub struct Traversal {
     opts: TraverseOptions,
-    segments: usize,
     step: u32,
     frontier: Vec<String>,
     degrees: Vec<u32>,
@@ -1752,24 +1767,19 @@ pub struct Traversal {
 }
 
 impl Traversal {
-    pub fn new(seeds: &[&str], segments: usize, opts: TraverseOptions) -> Traversal {
+    pub fn new(seeds: &[&str], opts: TraverseOptions) -> Traversal {
         let mut seen = HashSet::new();
         let frontier: Vec<String> = seeds
             .iter()
             .filter(|s| seen.insert(**s))
             .map(|s| s.to_string())
             .collect();
-        // A node has one identity for the whole walk: its hash, or its ordinal when one segment
-        // answers alone (`add_starts` gives those of the seeds).
-        let visited = match segments > 1 {
-            true => frontier.iter().map(|n| name_hash(n.as_bytes())).collect(),
-            false => HashSet::new(),
-        };
+        // A node has one identity for the whole walk, the same for any number of segments: its hash.
+        let visited = frontier.iter().map(|n| name_hash(n.as_bytes())).collect();
         Traversal {
             degrees: vec![0; frontier.len()],
             frontier,
             opts,
-            segments,
             step: 1,
             following: Vec::new(),
             visited,
@@ -1783,11 +1793,6 @@ impl Traversal {
         }
     }
 
-    /// Whether the segments must name nodes by hash: more than one answers.
-    pub fn hashed(&self) -> bool {
-        self.segments > 1
-    }
-
     pub fn frontier(&self) -> &[String] {
         &self.frontier
     }
@@ -1795,10 +1800,6 @@ impl Traversal {
     pub fn add_starts(&mut self, s: &Starts) {
         for (d, x) in self.degrees.iter_mut().zip(&s.degrees) {
             *d = d.saturating_add(*x);
-        }
-        if !self.hashed() {
-            self.visited
-                .extend(s.ords.iter().flatten().map(|&o| o as u64));
         }
     }
 
@@ -1861,7 +1862,8 @@ impl Traversal {
         }
     }
 
-    /// Ends the step: ranks what it found and decides which names are needed.
+    /// Ends the step: ranks what it found and decides which names are needed. Nodes with the same
+    /// number of paths are in the order of their hash, which does not depend on the segments.
     pub fn close_step(&mut self) {
         let mut new: Vec<(u64, Candidate)> = self
             .found
@@ -1904,7 +1906,11 @@ impl Traversal {
 
     /// Records the step; true when there is another one to do.
     pub fn next_step(&mut self) -> bool {
-        for (c, name) in self.ranked.iter().zip(&self.names).take(self.opts.limit) {
+        let mut best: Vec<_> = (self.ranked.iter().zip(&self.names))
+            .take(self.opts.limit)
+            .collect();
+        best.sort_by(|(a, x), (b, y)| b.paths.cmp(&a.paths).then_with(|| x.cmp(y)));
+        for (c, name) in best {
             self.result.nodes.push(TraversedNode {
                 name: name.clone(),
                 step: self.step,
@@ -1936,13 +1942,13 @@ pub fn traverse<S: ByteSource>(
     filter: Option<&[&str]>,
     opts: TraverseOptions,
 ) -> Result<Traversed, SourceError> {
-    let mut t = Traversal::new(seeds, segments.len(), opts);
+    let mut t = Traversal::new(seeds, opts.clone());
     loop {
         let starts: Vec<Starts> = {
             let names: Vec<&str> = t.frontier().iter().map(String::as_str).collect();
             segments
                 .iter()
-                .map(|(e, _)| e.starts(&names, directions, filter))
+                .map(|(e, hidden)| e.starts(&names, directions, filter, *hidden, opts.max_degree))
                 .collect::<Result<_, _>>()?
         };
         for s in &starts {
@@ -1951,7 +1957,7 @@ pub fn traverse<S: ByteSource>(
         let follow = t.follow();
         let names: Vec<&str> = follow.iter().map(String::as_str).collect();
         for (i, (e, hidden)) in segments.iter().enumerate() {
-            let r = e.reach(&names, directions, filter, *hidden, t.hashed())?;
+            let r = e.reach(&names, directions, filter, *hidden)?;
             t.absorb(i, &r);
         }
         t.close_step();
@@ -2664,15 +2670,13 @@ mod tests {
         assert!(rounds <= 7, "{rounds}");
         assert!(read < 120_000, "{read} of {}", bytes.len());
         let both = [Direction::Out, Direction::In];
-        for hashed in [false, true] {
+        {
             let (r, rounds, _) = paged(&bytes, &mut held(), |e| {
-                e.reach(&[&one, &hub], &both, None, Some(&t), hashed)
+                e.reach(&[&one, &hub], &both, None, Some(&t))
             });
             assert_eq!(
                 r,
-                whole
-                    .reach(&[&one, &hub], &both, None, Some(&t), hashed)
-                    .unwrap()
+                whole.reach(&[&one, &hub], &both, None, Some(&t)).unwrap()
             );
             assert!(rounds <= 4, "{rounds}");
         }
@@ -2747,7 +2751,7 @@ mod tests {
                 Some(&t),
             );
             let _ = e.counts(&refs, Some(&t), true);
-            let _ = e.reach(&refs, &both, Some(&["cites"]), Some(&t), true);
+            let _ = e.reach(&refs, &both, Some(&["cites"]), Some(&t));
             let _ = merge(&[(&e, Some(&t))]);
         };
         std::thread::scope(|s| {
